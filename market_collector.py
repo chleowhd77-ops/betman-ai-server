@@ -1,0 +1,1163 @@
+# -*- coding: utf-8 -*-
+"""D.J SPORTS ANALYTICS — Lossless Multi-Market Collector & Board Intent Decoder.
+
+Clean modular replacement (File 2 of 8):
+- Collects ALL Betman Proto markets without loss:
+  * 1X2 (`일반 승 / 무 / 패`)
+  * All 3-way integer handicaps (`H -1.0`, `H -2.0`, `H -3.0`, `H +1.0`, `H +2.0`, ...)
+  * All 2-way fractional handicaps (`H -1.5`, `H -2.5`, `H -3.5`, `H +1.5`, `H +2.5`, `H +3.5` where draw is None)
+  * All Under/Over goal lines (`1.5`, `2.5`, `3.5`, `4.5`, ...)
+  * Toto 14 (`축구 승무패 14경기` + vote distribution)
+- Eliminates Osaka server `betman.co.kr` connection hangs by using fast UTF-8/CP949 Wisetoto AJAX endpoints
+  by default (with optional direct Betman JSON parsing when `DJ_ALLOW_DIRECT_BETMAN=1`).
+- Fixes the post-deadline odds-wipe bug: closed/started matches NEVER overwrite previously collected
+  `1x2`, `handicap_markets`, or `totals_markets` with `None` or `[]`.
+- Tracks Betman opening -> current odds movement per selection and decodes Betman's handicap line intent
+  (`+1.0` 0:2 bait vs home resistance, single `-1.0` 1-goal guard, `-2.0/-3.5` blowout open).
+"""
+from __future__ import annotations
+
+import html
+import json
+import math
+import os
+import re
+import tempfile
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import requests
+
+from config import KST, WORK_DIR, normalize_alias_key
+
+WISETOTO_BASE_URL: str = "https://www.wisetoto.com"
+BETMAN_DATA_PATH: Path = WORK_DIR / "betman_data.json"
+TOTO14_RAW_PATH: Path = WORK_DIR / "wisetoto_toto14_raw.json"
+LIVE_RETENTION_HOURS: int = 36
+PROTO_MIN_SCRAPE_ROWS: int = 1
+
+
+# ---------------------------------------------------------------------------
+# 1. Time, Numeric & Atomic File Helpers
+# ---------------------------------------------------------------------------
+def _safe_float(value: Any, default: Optional[float] = None) -> Optional[float]:
+    if value is None or value == "":
+        return default
+    try:
+        fv = float(value)
+        return fv if (math.isfinite(fv) and fv > 0.0) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _valid_odd(value: Any) -> Optional[float]:
+    fv = _safe_float(value, None)
+    return round(fv, 3) if (fv is not None and fv > 1.0) else None
+
+
+def parse_kst_kickoff(raw_time: Any, *, now_dt: Optional[datetime] = None) -> Optional[datetime]:
+    """Parse Betman/Wisetoto/ISO match time strings into timezone-aware KST datetime."""
+    s = str(raw_time or "").strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return (dt.replace(tzinfo=KST) if dt.tzinfo is None else dt.astimezone(KST))
+    except Exception:
+        pass
+
+    m_full = re.search(r"(20\d{2}|\d{2})[.\-/](\d{1,2})[.\-/](\d{1,2})\D+(\d{1,2}):(\d{2})", s)
+    if m_full:
+        yr = int(m_full.group(1))
+        if yr < 100:
+            yr += 2000
+        try:
+            return datetime(
+                yr, int(m_full.group(2)), int(m_full.group(3)),
+                int(m_full.group(4)), int(m_full.group(5)), tzinfo=KST,
+            )
+        except ValueError:
+            return None
+
+    m_short = re.search(r"(\d{1,2})[.\-/](\d{1,2})\D+(\d{1,2}):(\d{2})", s)
+    if m_short:
+        ref = now_dt or datetime.now(KST)
+        try:
+            cand = datetime(
+                ref.year, int(m_short.group(1)), int(m_short.group(2)),
+                int(m_short.group(3)), int(m_short.group(4)), tzinfo=KST,
+            )
+            if (cand - ref).days < -180:
+                cand = cand.replace(year=ref.year + 1)
+            elif (cand - ref).days > 180:
+                cand = cand.replace(year=ref.year - 1)
+            return cand
+        except ValueError:
+            return None
+    return None
+
+
+def parse_kst_timestamp(raw_time: Any, *, now_dt: Optional[datetime] = None) -> Optional[float]:
+    dt = parse_kst_kickoff(raw_time, now_dt=now_dt)
+    return dt.timestamp() if dt is not None else None
+
+
+def canonical_match_signature(record: Dict[str, Any]) -> str:
+    """Stable match key `(YYYY-MM-DDTHH:MM|home_norm|away_norm)` immune to sub-market ID shifts."""
+    hm = normalize_alias_key(record.get("home"))
+    aw = normalize_alias_key(record.get("away"))
+    dt = parse_kst_kickoff(record.get("match_time") or record.get("time"))
+    t_key = dt.strftime("%Y-%m-%dT%H:%M") if dt else str(record.get("match_time") or record.get("time") or "").strip()
+    return f"{t_key}|{hm}|{aw}"
+
+
+def atomic_write_json(path: Path | str, payload: Any) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, ensure_ascii=False, indent=2)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, target)
+    except Exception:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+        raise
+
+
+def read_json_safe(path: Path | str, default: Any = None) -> Any:
+    p = Path(path)
+    if not p.is_file():
+        return default
+    try:
+        return json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+    except Exception:
+        return default
+
+
+# ---------------------------------------------------------------------------
+# 2. Wisetoto Lossless Multi-Market Scraper (Proto + Toto14)
+# ---------------------------------------------------------------------------
+def _get_decoded_html(session: requests.Session, url: str, **kwargs: Any) -> str:
+    kwargs.setdefault("timeout", 12)
+    resp = session.get(url, **kwargs)
+    resp.raise_for_status()
+    raw = resp.content
+    for enc in ("utf-8", "cp949", "euc-kr"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+_AUX_LINE_SKIP_RE = re.compile(r"전반|후반|sum|홀짝|핸디캡\s*외|1h|2h", re.IGNORECASE)
+
+
+def _normalize_handicap_markets(markets: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Deduplicate by line, preserve 2-way fractional (`draw=None`) & 3-way integer lines, sorted cleanly."""
+    by_line: Dict[float, Dict[str, Any]] = {}
+    for raw_m in (markets or []):
+        if not isinstance(raw_m, dict):
+            continue
+        raw_line = raw_m.get("line")
+        if raw_line is None:
+            raw_line = raw_m.get("base") if raw_m.get("base") is not None else raw_m.get("handicap_base")
+        try:
+            ln = round(float(raw_line), 2)
+        except (TypeError, ValueError):
+            continue
+        if abs(ln) < 1e-9 or not math.isfinite(ln):
+            continue
+
+        hh = _valid_odd(raw_m.get("home") if raw_m.get("home") is not None else raw_m.get("odd_h"))
+        hd = _valid_odd(raw_m.get("draw") if raw_m.get("draw") is not None else raw_m.get("odd_d"))
+        ha = _valid_odd(raw_m.get("away") if raw_m.get("away") is not None else raw_m.get("odd_a"))
+        if hh is None and ha is None:
+            continue
+
+        is_fractional = abs(ln - round(ln)) > 1e-9
+        if is_fractional:
+            hd = None
+
+        entry: Dict[str, Any] = {
+            "source_market_id": str(raw_m.get("source_market_id") or ""),
+            "line": ln,
+            "home": hh,
+            "draw": hd,
+            "away": ha,
+            "is_two_way": bool(is_fractional or hd is None),
+            "odds_source": str(raw_m.get("odds_source") or "betman"),
+        }
+        for op_k in ("opening_home", "opening_draw", "opening_away"):
+            if _valid_odd(raw_m.get(op_k)) is not None:
+                entry[op_k] = _valid_odd(raw_m.get(op_k))
+        by_line[ln] = entry
+
+    return sorted(by_line.values(), key=lambda x: (abs(float(x["line"])), float(x["line"])))
+
+
+def _normalize_totals_markets(markets: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Deduplicate Under/Over markets by goal line (`1.5`, `2.5`, `3.5`, `4.5`, ...) sorted ascending."""
+    by_line: Dict[float, Dict[str, Any]] = {}
+    for raw_t in (markets or []):
+        if not isinstance(raw_t, dict):
+            continue
+        raw_line = raw_t.get("line")
+        if raw_line is None:
+            raw_line = raw_t.get("base") if raw_t.get("base") is not None else raw_t.get("totals_base")
+        try:
+            ln = round(float(raw_line), 2)
+        except (TypeError, ValueError):
+            continue
+        if ln <= 0.0 or not math.isfinite(ln):
+            continue
+
+        uu = _valid_odd(raw_t.get("under") if raw_t.get("under") is not None else raw_t.get("uo_under"))
+        uo = _valid_odd(raw_t.get("over") if raw_t.get("over") is not None else raw_t.get("uo_over"))
+        if uu is None and uo is None:
+            continue
+
+        entry: Dict[str, Any] = {
+            "source_market_id": str(raw_t.get("source_market_id") or ""),
+            "line": ln,
+            "under": uu,
+            "over": uo,
+            "odds_source": str(raw_t.get("odds_source") or "betman"),
+        }
+        for op_k in ("opening_under", "opening_over"):
+            if _valid_odd(raw_t.get(op_k)) is not None:
+                entry[op_k] = _valid_odd(raw_t.get(op_k))
+        by_line[ln] = entry
+
+    return sorted(by_line.values(), key=lambda x: float(x["line"]))
+
+
+def _sync_primary_summary_fields(rec: Dict[str, Any]) -> Dict[str, Any]:
+    """Populate top-level `handi_*` and `uo_*` from full `handicap_markets` & `totals_markets` lists."""
+    h_list = _normalize_handicap_markets(rec.get("handicap_markets") or [])
+    if not h_list and rec.get("handi_base") not in (None, "", 0, "0"):
+        h_list = _normalize_handicap_markets([
+            {
+                "line": rec.get("handi_base"),
+                "home": rec.get("handi_h"),
+                "draw": rec.get("handi_d"),
+                "away": rec.get("handi_a"),
+                "odds_source": "betman",
+            }
+        ])
+    rec["handicap_markets"] = h_list
+    if h_list:
+        # Primary line = smallest |line| (typically ±1.0), keeping UI card summary consistent
+        prim_h = h_list[0]
+        rec["handi_base"] = prim_h["line"]
+        rec["handi_h"] = prim_h["home"]
+        rec["handi_d"] = prim_h["draw"]
+        rec["handi_a"] = prim_h["away"]
+    else:
+        rec["handi_base"] = None
+        rec["handi_h"] = None
+        rec["handi_d"] = None
+        rec["handi_a"] = None
+
+    t_list = _normalize_totals_markets(rec.get("totals_markets") or [])
+    if not t_list and rec.get("uo_base") not in (None, "", 0, "0"):
+        t_list = _normalize_totals_markets([
+            {
+                "line": rec.get("uo_base"),
+                "under": rec.get("uo_under"),
+                "over": rec.get("uo_over"),
+                "odds_source": "betman",
+            }
+        ])
+    rec["totals_markets"] = t_list
+    if t_list:
+        # Prefer the most balanced U/O line (or 2.5 if tied) as card summary
+        scored_t = sorted(
+            t_list,
+            key=lambda tm: (
+                abs((tm.get("under") or 9.9) - (tm.get("over") or 9.9)),
+                abs(float(tm["line"]) - 2.5),
+            ),
+        )
+        prim_t = scored_t[0]
+        rec["uo_base"] = prim_t["line"]
+        rec["uo_under"] = prim_t["under"]
+        rec["uo_over"] = prim_t["over"]
+    else:
+        rec["uo_base"] = None
+        rec["uo_under"] = None
+        rec["uo_over"] = None
+
+    return rec
+
+
+def parse_wisetoto_proto_html(html_text: str, game_year: str) -> List[Dict[str, Any]]:
+    """Parse Wisetoto Proto list HTML into multi-market match dicts (including ±3.5 2-way handicaps)."""
+    ys = str(game_year)[-2:]
+    gm: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+    order_keys: List[Tuple[str, str, str]] = []
+    base_nulls = (
+        "odd_h", "odd_d", "odd_a",
+        "handi_h", "handi_d", "handi_a", "handi_base",
+        "uo_under", "uo_over", "uo_base",
+    )
+
+    for ul in re.findall(r"<ul[^>]*>[\s\S]*?</ul>", html_text):
+        if 'class="a3 sc"' not in ul:
+            continue
+        no = re.findall(r'"a1">(\d+)<', ul)
+        tm = re.findall(r'"a2">([^<]+)<', ul)
+        lg = re.findall(r'"a4">([^<]+)<', ul)
+        ln_matches = re.findall(r'"(hm|hp|un)"[^>]*>([^<]*)<', ul)
+        ts = re.findall(r"tr\(\s*'(\d+)',\s*'(\d+)',\s*'([^']+)',\s*'([ha])'\s*\)\">([^<]+)<", ul)
+        if not (no and tm and len(ts) >= 2):
+            continue
+
+        ln_cls = ln_matches[0][0] if ln_matches else ""
+        lt = html.unescape(ln_matches[0][1] if ln_matches else "").strip()
+        if _AUX_LINE_SKIP_RE.search(lt):
+            continue
+
+        hi = next((t for t in ts if t[3] == "h"), ts[0])
+        ai = next((t for t in ts if t[3] == "a"), ts[-1])
+        hn = html.unescape(hi[4]).strip()
+        an = html.unescape(ai[4]).strip()
+        if not hn or not an:
+            continue
+
+        dt = f"{ys}.{html.unescape(tm[0]).strip().replace('(', ' (')}"
+        dt = re.sub(r"\s+", " ", dt).strip()
+        gk = (hi[2], hn, an)
+        if gk not in gm:
+            lgs = re.sub(r"\s+", "", html.unescape(lg[0] if lg else "축구"))
+            gm[gk] = {
+                **dict.fromkeys(base_nulls),
+                "id": no[0],
+                "league": lgs,
+                "time": dt,
+                "match_time": dt,
+                "deadline_time": (dt.split()[-1] + " 마감") if dt else "",
+                "home": hn,
+                "away": an,
+                "handicap_markets": [],
+                "totals_markets": [],
+            }
+            order_keys.append(gk)
+
+        rec = gm[gk]
+        # Extract full-time (`hf == 'n'`) quotes; supports both active and settled (`d5`) rows if `rs(...)` present
+        rm = {
+            (c, u, h): float(v)
+            for c, u, h, hf, v in re.findall(
+                r"rs\([^)]*'sc',\s*'([wdl])',\s*'([uo]?)',\s*'([ynu])',\s*'([yn])'\s*\)\"[^>]*>([0-9.]+)<",
+                ul,
+            )
+            if hf == "n"
+        }
+
+        is_hcap_row = (ln_cls in ("hm", "hp")) or lt.upper().startswith("H")
+        is_uo_row = (ln_cls == "un") or lt.upper().startswith("U")
+
+        if not is_hcap_row and not is_uo_row and lt == "":
+            rec["id"] = no[0]  # Canonical 1X2 matchSeq ID
+            oh, od, oa = _valid_odd(rm.get(("w", "", "n"))), _valid_odd(rm.get(("d", "", "n"))), _valid_odd(rm.get(("l", "", "n")))
+            if oh or oa:
+                rec["odd_h"], rec["odd_d"], rec["odd_a"] = oh, od, oa
+        elif is_hcap_row:
+            mh = re.search(r"[+-]?\d+(?:\.\d+)?", lt)
+            if mh:
+                hb = float(mh.group(0))
+                if ln_cls == "hm" and hb > 0:
+                    hb = -hb
+                elif ln_cls == "hp" and hb < 0:
+                    hb = abs(hb)
+                hh = _valid_odd(rm.get(("w", "", "y")))
+                hd2 = _valid_odd(rm.get(("d", "", "y")))
+                ha = _valid_odd(rm.get(("l", "", "y")))
+                if hh or ha:
+                    rec["handicap_markets"].append(
+                        {
+                            "source_market_id": no[0],
+                            "line": hb,
+                            "home": hh,
+                            "draw": None if abs(hb - round(hb)) > 1e-9 else hd2,
+                            "away": ha,
+                            "is_two_way": bool(abs(hb - round(hb)) > 1e-9 or hd2 is None),
+                            "odds_source": "betman",
+                        }
+                    )
+        elif is_uo_row:
+            mu = re.search(r"\d+(?:\.\d+)?", lt)
+            if mu:
+                ub = float(mu.group(0))
+                uu = _valid_odd(rm.get(("w", "u", "u")))
+                uo = _valid_odd(rm.get(("l", "u", "u")))
+                if uu or uo:
+                    rec["totals_markets"].append(
+                        {
+                            "source_market_id": no[0],
+                            "line": ub,
+                            "under": uu,
+                            "over": uo,
+                            "odds_source": "betman",
+                        }
+                    )
+
+    results: List[Dict[str, Any]] = []
+    for gk in order_keys:
+        rec = _sync_primary_summary_fields(gm[gk])
+        if rec["odd_h"] or rec["handicap_markets"] or rec["totals_markets"]:
+            results.append(rec)
+    return results
+
+
+def fetch_proto(session: Optional[requests.Session] = None) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    """Fetch current Betman Proto round via Wisetoto AJAX (fast, UTF-8 safe, Osaka-compatible)."""
+    own_session = session is None
+    s = session or requests.Session()
+    try:
+        hd = {"User-Agent": "Mozilla/5.0", "Referer": f"{WISETOTO_BASE_URL}/index.htm?tab_type=proto"}
+        ix = _get_decoded_html(s, hd["Referer"], headers=hd, timeout=12).replace(" ", "")
+        m = re.search(
+            r"get_gameinfo_body\('proto','pt1','(\d{4})','(\d+)','[^']*','[^']*','(\d+)'",
+            ix,
+        )
+        if not m:
+            raise RuntimeError("와이즈토토 프로토 회차 파라미터를 찾지 못했습니다.")
+        gy, gr, gs = m.groups()
+        u1 = (
+            f"{WISETOTO_BASE_URL}/util/gameinfo/get_proto_list.htm"
+            f"?game_category=pt1&game_year={gy}&game_round={gr}&game_info_master_seq={gs}&sports=sc&tab_type=proto"
+        )
+        tx = _get_decoded_html(s, u1, headers={**hd, "X-Requested-With": "XMLHttpRequest"}, timeout=15)
+        matches = parse_wisetoto_proto_html(tx, gy)
+        gts = f"{gy[-2:]}{int(gr):04d}"
+        meta = {
+            "gm_id": "G101",
+            "gm_ts": gts,
+            "round_id": gts,
+            "display_round": str(int(gr)),
+            "url": u1,
+        }
+        return meta, matches
+    finally:
+        if own_session:
+            s.close()
+
+
+def fetch_toto14(session: Optional[requests.Session] = None) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Fetch current Betman Soccer Toto 14 round & vote percentages via Wisetoto AJAX."""
+    own_session = session is None
+    s = session or requests.Session()
+    try:
+        hd = {"User-Agent": "Mozilla/5.0", "Referer": f"{WISETOTO_BASE_URL}/index.htm?tab_type=toto"}
+        ix = _get_decoded_html(
+            s, f"{WISETOTO_BASE_URL}/index.htm?tab_type=toto&game_type=sc&game_category=sc1",
+            headers=hd, timeout=12,
+        )
+        m = re.search(
+            r"get_gameinfo_body\('toto'\s*,\s*'sc1'\s*,\s*'(\d{4})'\s*,\s*'(\d+)'\s*,\s*'[^']*'\s*,\s*'[^']*'\s*,\s*'(\d+)'",
+            ix.replace(" ", ""),
+        )
+        if not m:
+            return None, []
+        gy, gr, gs = m.groups()
+        ys = gy[-2:]
+        gts = f"{ys}{int(gr):04d}"
+        u1 = (
+            f"{WISETOTO_BASE_URL}/util/gameinfo/get_toto_list.htm"
+            f"?game_category=sc1&game_year={gy}&game_round={gr}&game_info_master_seq={gs}"
+        )
+        tx = _get_decoded_html(s, u1, headers={**hd, "X-Requested-With": "XMLHttpRequest"}, timeout=15)
+        out: List[Dict[str, Any]] = []
+        for blk in re.split(r'(?=<div\b[^>]*\bid=["\']line\d+["\'])', tx, flags=re.I):
+            mi = re.search(r'class=["\']sub1_1["\'][^>]*>\s*(\d+)\s*<', blk, flags=re.I)
+            if not mi:
+                continue
+            num = int(mi.group(1))
+            if not (1 <= num <= 14) or any(x["num"] == num for x in out):
+                continue
+            mh = re.search(r'id=["\']home_team_info_\d+["\'][\s\S]*?<a[^>]*>([^<]+)<', blk, flags=re.I)
+            ma = re.search(r'id=["\']away_team_info_\d+["\'][\s\S]*?<a[^>]*>([^<]+)<', blk, flags=re.I)
+            if not (mh and ma):
+                continue
+            hm = html.unescape(mh.group(1)).strip()
+            aw = html.unescape(ma.group(1)).strip()
+            mlg = re.search(r'class=["\']sub2_1["\'][^>]*>([^<]+)<', blk, flags=re.I)
+            mtm = re.search(r'class=["\']sub_bet["\'][^>]*>([^<]+)<', blk, flags=re.I)
+            lg = html.unescape(mlg.group(1)).strip() if mlg else "축구"
+            dt = f"{ys}.{mtm.group(1).strip()}" if mtm else ""
+            pcts = [float(x) for x in re.findall(r"(\d{1,3}(?:\.\d+)?)\s*%", blk)[:3]]
+            while len(pcts) < 3:
+                pcts.append(0.0)
+            out.append(
+                {
+                    "num": num,
+                    "game_no": num,
+                    "id": f"G011_{gts}_{num:02d}",
+                    "round_id": str(int(gr)),
+                    "gm_ts": gts,
+                    "league": lg,
+                    "home": hm,
+                    "away": aw,
+                    "time": dt,
+                    "match_time": dt,
+                    "vote_h": pcts[0],
+                    "vote_d": pcts[1],
+                    "vote_a": pcts[2],
+                    "votes": pcts,
+                }
+            )
+        out.sort(key=lambda r: int(r["num"]))
+        meta = {
+            "gm_id": "G011",
+            "gm_ts": gts,
+            "round_id": str(int(gr)),
+            "display_round": str(int(gr)),
+            "url": u1,
+        }
+        return meta, out
+    finally:
+        if own_session:
+            s.close()
+
+
+# ---------------------------------------------------------------------------
+# 3. Non-Destructive Market Merger (Prevents Post-Deadline Odds Disappearance)
+# ---------------------------------------------------------------------------
+def _merge_single_proto_match(fresh: Dict[str, Any], prev: Dict[str, Any]) -> Dict[str, Any]:
+    """Merge fresh scrape with previous snapshot without ever erasing closed odds or opening prices."""
+    merged = dict(prev)
+    # Keep canonical 1X2 match ID (usually smaller integer than handicap/totals sub-IDs)
+    f_id, p_id = str(fresh.get("id") or ""), str(prev.get("id") or "")
+    if p_id.isdigit() and f_id.isdigit():
+        merged["id"] = p_id if int(p_id) <= int(f_id) else f_id
+    else:
+        merged["id"] = f_id or p_id
+
+    for meta_k in ("league", "time", "match_time", "deadline_time", "home", "away", "fixture_id", "api_fixture_id"):
+        if fresh.get(meta_k) not in (None, ""):
+            merged[meta_k] = fresh[meta_k]
+
+    # 1) 1X2 Odds + Opening Price Tracking
+    for k_cur, k_open in (("odd_h", "opening_odd_h"), ("odd_d", "opening_odd_d"), ("odd_a", "opening_odd_a")):
+        p_cur = _valid_odd(prev.get(k_cur))
+        p_open = _valid_odd(prev.get(k_open)) or p_cur
+        f_cur = _valid_odd(fresh.get(k_cur))
+        if p_open is not None:
+            merged[k_open] = p_open
+        elif f_cur is not None:
+            merged[k_open] = f_cur
+        merged[k_cur] = f_cur if f_cur is not None else p_cur
+
+    # 2) Handicap Markets (Line-by-Line Merge)
+    prev_h_by_line = {float(m["line"]): m for m in _normalize_handicap_markets(prev.get("handicap_markets") or [])}
+    fresh_h_by_line = {float(m["line"]): m for m in _normalize_handicap_markets(fresh.get("handicap_markets") or [])}
+    all_h_lines = sorted(set(prev_h_by_line.keys()) | set(fresh_h_by_line.keys()), key=lambda x: (abs(x), x))
+    merged_h_list: List[Dict[str, Any]] = []
+    for ln in all_h_lines:
+        pm = prev_h_by_line.get(ln) or {}
+        fm = fresh_h_by_line.get(ln) or {}
+        is_frac = abs(ln - round(ln)) > 1e-9
+        hm_out: Dict[str, Any] = {
+            "source_market_id": str(fm.get("source_market_id") or pm.get("source_market_id") or ""),
+            "line": ln,
+            "home": _valid_odd(fm.get("home")) or _valid_odd(pm.get("home")),
+            "draw": None if is_frac else (_valid_odd(fm.get("draw")) or _valid_odd(pm.get("draw"))),
+            "away": _valid_odd(fm.get("away")) or _valid_odd(pm.get("away")),
+            "is_two_way": bool(is_frac or (fm.get("draw") is None and pm.get("draw") is None)),
+            "odds_source": str(fm.get("odds_source") or pm.get("odds_source") or "betman"),
+        }
+        for side_k, op_k in (("home", "opening_home"), ("draw", "opening_draw"), ("away", "opening_away")):
+            op_val = _valid_odd(pm.get(op_k)) or _valid_odd(pm.get(side_k)) or _valid_odd(fm.get(side_k))
+            if op_val is not None and not (is_frac and side_k == "draw"):
+                hm_out[op_k] = op_val
+        if hm_out["home"] or hm_out["away"]:
+            merged_h_list.append(hm_out)
+    merged["handicap_markets"] = merged_h_list
+
+    # 3) Totals Markets (Line-by-Line Merge)
+    prev_t_by_line = {float(m["line"]): m for m in _normalize_totals_markets(prev.get("totals_markets") or [])}
+    fresh_t_by_line = {float(m["line"]): m for m in _normalize_totals_markets(fresh.get("totals_markets") or [])}
+    all_t_lines = sorted(set(prev_t_by_line.keys()) | set(fresh_t_by_line.keys()))
+    merged_t_list: List[Dict[str, Any]] = []
+    for ln in all_t_lines:
+        pt = prev_t_by_line.get(ln) or {}
+        ft = fresh_t_by_line.get(ln) or {}
+        tm_out: Dict[str, Any] = {
+            "source_market_id": str(ft.get("source_market_id") or pt.get("source_market_id") or ""),
+            "line": ln,
+            "under": _valid_odd(ft.get("under")) or _valid_odd(pt.get("under")),
+            "over": _valid_odd(ft.get("over")) or _valid_odd(pt.get("over")),
+            "odds_source": str(ft.get("odds_source") or pt.get("odds_source") or "betman"),
+        }
+        for side_k, op_k in (("under", "opening_under"), ("over", "opening_over")):
+            op_val = _valid_odd(pt.get(op_k)) or _valid_odd(pt.get(side_k)) or _valid_odd(ft.get(side_k))
+            if op_val is not None:
+                tm_out[op_k] = op_val
+        if tm_out["under"] or tm_out["over"]:
+            merged_t_list.append(tm_out)
+    merged["totals_markets"] = merged_t_list
+    merged.pop("retained_from_last_good", None)
+    return _sync_primary_summary_fields(merged)
+
+
+def _seed_opening_prices(rec: Dict[str, Any]) -> Dict[str, Any]:
+    out = dict(rec)
+    for k_cur, k_open in (("odd_h", "opening_odd_h"), ("odd_d", "opening_odd_d"), ("odd_a", "opening_odd_a")):
+        cur = _valid_odd(out.get(k_cur))
+        if cur is not None and _valid_odd(out.get(k_open)) is None:
+            out[k_open] = cur
+    h_list = _normalize_handicap_markets(out.get("handicap_markets") or [])
+    for hm in h_list:
+        for sk, ok in (("home", "opening_home"), ("draw", "opening_draw"), ("away", "opening_away")):
+            if hm.get(sk) is not None and hm.get(ok) is None:
+                hm[ok] = hm[sk]
+    out["handicap_markets"] = h_list
+
+    t_list = _normalize_totals_markets(out.get("totals_markets") or [])
+    for tm in t_list:
+        for sk, ok in (("under", "opening_under"), ("over", "opening_over")):
+            if tm.get(sk) is not None and tm.get(ok) is None:
+                tm[ok] = tm[sk]
+    out["totals_markets"] = t_list
+    return _sync_primary_summary_fields(out)
+
+
+def merge_proto_preserving_odds(
+    fresh_records: Sequence[Dict[str, Any]],
+    previous_records: Sequence[Dict[str, Any]],
+    *,
+    now_dt: Optional[datetime] = None,
+    retention_hours: int = LIVE_RETENTION_HOURS,
+) -> List[Dict[str, Any]]:
+    """Merge fresh Proto rows with previous snapshot while preserving pre-match odds on closed/live games."""
+    ref_now = now_dt or datetime.now(KST)
+    prev_by_sig: Dict[str, Dict[str, Any]] = {}
+    prev_by_id: Dict[str, Dict[str, Any]] = {}
+    for pr in (previous_records or []):
+        if not isinstance(pr, dict) or not pr.get("home") or not pr.get("away"):
+            continue
+        sig = canonical_match_signature(pr)
+        prev_by_sig[sig] = pr
+        if pr.get("id"):
+            prev_by_id[str(pr["id"])] = pr
+
+    merged_out: List[Dict[str, Any]] = []
+    used_sigs: set[str] = set()
+    used_ids: set[str] = set()
+
+    for fr in (fresh_records or []):
+        if not isinstance(fr, dict) or not fr.get("home") or not fr.get("away"):
+            continue
+        sig = canonical_match_signature(fr)
+        fid_s = str(fr.get("id") or "")
+        prev_match = prev_by_sig.get(sig) or (prev_by_id.get(fid_s) if fid_s else None)
+        if prev_match is not None:
+            item = _merge_single_proto_match(fr, prev_match)
+        else:
+            item = _seed_opening_prices(fr)
+        merged_out.append(item)
+        used_sigs.add(canonical_match_signature(item))
+        if item.get("id"):
+            used_ids.add(str(item["id"]))
+
+    for pr in (previous_records or []):
+        if not isinstance(pr, dict) or not pr.get("home") or not pr.get("away"):
+            continue
+        sig = canonical_match_signature(pr)
+        pid_s = str(pr.get("id") or "")
+        if sig in used_sigs or (pid_s and pid_s in used_ids):
+            continue
+        ko = parse_kst_kickoff(pr.get("match_time") or pr.get("time"), now_dt=ref_now)
+        if ko is not None and ref_now <= ko + timedelta(hours=2 + retention_hours):
+            retained = _seed_opening_prices(pr)
+            retained["retained_from_last_good"] = True
+            merged_out.append(retained)
+            used_sigs.add(sig)
+            if pid_s:
+                used_ids.add(pid_s)
+
+    merged_out.sort(
+        key=lambda r: (
+            int(r["id"]) if str(r.get("id") or "").isdigit() else 999999,
+            str(r.get("match_time") or ""),
+        )
+    )
+    return merged_out
+
+
+# ---------------------------------------------------------------------------
+# 4. De-Vigging, Candidate Option Builder & Betman Board Design-Intent Decoder
+# ---------------------------------------------------------------------------
+def devig_probabilities(odds: Sequence[Optional[float]]) -> Tuple[List[float], float]:
+    """Remove Betman bookmaker vig to obtain true implied market probabilities + payout rate."""
+    valid_inv = [(1.0 / o) if (o is not None and o > 1.0) else 0.0 for o in odds]
+    sum_inv = sum(valid_inv)
+    if sum_inv <= 1e-9:
+        return [0.0 for _ in odds], 0.0
+    probs = [round(iv / sum_inv, 4) for iv in valid_inv]
+    payout = round(1.0 / sum_inv, 4)
+    return probs, payout
+
+
+def _format_line_str(line_val: float, *, signed: bool) -> str:
+    is_int = abs(line_val - round(line_val)) < 1e-9
+    if signed:
+        return f"{int(round(line_val)):+d}" if is_int else f"{line_val:+.1f}"
+    return f"{int(round(line_val))}" if is_int else f"{line_val:.1f}"
+
+
+def build_offered_options(bm: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Convert ALL Betman markets (1X2, ±1/±2/±3.5 handicaps, multi-line U/O) into candidate options.
+
+    ZERO suppression: every open or preserved Betman option is emitted cleanly with fair probability
+    and opening -> current drift metadata.
+    """
+    rec = _sync_primary_summary_fields(dict(bm or {}))
+    options: List[Dict[str, Any]] = []
+    seen: set[Tuple[str, str, Optional[float]]] = set()
+
+    # 1) 1X2 Market
+    oh, od, oa = _valid_odd(rec.get("odd_h")), _valid_odd(rec.get("odd_d")), _valid_odd(rec.get("odd_a"))
+    p_1x2, pay_1x2 = devig_probabilities([oh, od, oa])
+    for idx, (side, lbl, cur_o, op_k) in enumerate((
+        ("home", "일반 승", oh, "opening_odd_h"),
+        ("draw", "일반 무", od, "opening_odd_d"),
+        ("away", "일반 패", oa, "opening_odd_a"),
+    )):
+        if cur_o is None:
+            continue
+        seen.add(("1x2", side, None))
+        op_o = _valid_odd(rec.get(op_k)) or cur_o
+        drift = round(cur_o - op_o, 3)
+        options.append({
+            "option_id": f"1x2_{side}",
+            "source_candidate_index": len(options),
+            "market_key": "1x2",
+            "selection_side": side,
+            "line": None,
+            "is_two_way": False,
+            "label": lbl,
+            "raw_pick": lbl,
+            "decimal_odds": cur_o,
+            "observed_decimal_price": cur_o,
+            "opening_odds": op_o,
+            "odds_drift": drift,
+            "betman_steam_drop": bool(drift <= -0.04),
+            "betman_reverse_rise": bool(drift >= 0.05),
+            "betman_fair_prob": p_1x2[idx],
+            "payout_rate": pay_1x2,
+            "source_product": {"market_key": "1x2", "selection_side": side, "raw_pick": lbl},
+        })
+
+    # 2) All Handicap Lines (3-way integer & 2-way fractional like ±3.5)
+    for hm in (rec.get("handicap_markets") or []):
+        ln = float(hm["line"])
+        l_str = _format_line_str(ln, signed=True)
+        hh, hd, ha = _valid_odd(hm.get("home")), _valid_odd(hm.get("draw")), _valid_odd(hm.get("away"))
+        is_2way = bool(hm.get("is_two_way") or abs(ln - round(ln)) > 1e-9 or hd is None)
+        if is_2way:
+            p_2w, pay_h = devig_probabilities([hh, ha])
+            probs_h = [p_2w[0], 0.0, p_2w[1]]
+        else:
+            probs_h, pay_h = devig_probabilities([hh, hd, ha])
+
+        for idx, (side, stxt, cur_o, op_k) in enumerate((
+            ("home", "핸디승", hh, "opening_home"),
+            ("draw", "핸디무", None if is_2way else hd, "opening_draw"),
+            ("away", "핸디패", ha, "opening_away"),
+        )):
+            if cur_o is None or ("handicap", side, ln) in seen:
+                continue
+            seen.add(("handicap", side, ln))
+            op_o = _valid_odd(hm.get(op_k)) or cur_o
+            drift = round(cur_o - op_o, 3)
+            lbl = f"홈 {l_str} {stxt}"
+            options.append({
+                "option_id": f"hcap_{l_str}_{side}",
+                "source_candidate_index": len(options),
+                "market_key": "handicap",
+                "selection_side": side,
+                "line": ln,
+                "is_two_way": is_2way,
+                "label": lbl,
+                "raw_pick": lbl,
+                "decimal_odds": cur_o,
+                "observed_decimal_price": cur_o,
+                "opening_odds": op_o,
+                "odds_drift": drift,
+                "betman_steam_drop": bool(drift <= -0.04),
+                "betman_reverse_rise": bool(drift >= 0.05),
+                "betman_fair_prob": probs_h[idx],
+                "payout_rate": pay_h,
+                "source_market_id": hm.get("source_market_id"),
+                "source_product": {
+                    "market_key": "handicap",
+                    "selection_side": side,
+                    "handicap_base": ln,
+                    "is_two_way": is_2way,
+                    "raw_pick": lbl,
+                },
+            })
+
+    # 3) All Under/Over Goal Lines (`1.5`, `2.5`, `3.5`, `4.5`, ...)
+    for tm in (rec.get("totals_markets") or []):
+        ln = float(tm["line"])
+        l_str = _format_line_str(ln, signed=False)
+        uu, uo = _valid_odd(tm.get("under")), _valid_odd(tm.get("over"))
+        probs_t, pay_t = devig_probabilities([uu, uo])
+        for idx, (side, stxt, cur_o, op_k) in enumerate((
+            ("under", "언더", uu, "opening_under"),
+            ("over", "오버", uo, "opening_over"),
+        )):
+            if cur_o is None or ("totals", side, ln) in seen:
+                continue
+            seen.add(("totals", side, ln))
+            op_o = _valid_odd(tm.get(op_k)) or cur_o
+            drift = round(cur_o - op_o, 3)
+            lbl = f"{l_str} {stxt}"
+            options.append({
+                "option_id": f"tot_{l_str}_{side}",
+                "source_candidate_index": len(options),
+                "market_key": "totals",
+                "selection_side": side,
+                "line": ln,
+                "is_two_way": True,
+                "label": lbl,
+                "raw_pick": lbl,
+                "decimal_odds": cur_o,
+                "observed_decimal_price": cur_o,
+                "opening_odds": op_o,
+                "odds_drift": drift,
+                "betman_steam_drop": bool(drift <= -0.04),
+                "betman_reverse_rise": bool(drift >= 0.05),
+                "betman_fair_prob": probs_t[idx],
+                "payout_rate": pay_t,
+                "source_market_id": tm.get("source_market_id"),
+                "source_product": {
+                    "market_key": "totals",
+                    "selection_side": side,
+                    "totals_base": ln,
+                    "raw_pick": lbl,
+                },
+            })
+
+    return options
+
+
+def analyze_betman_board(bm: Dict[str, Any]) -> Dict[str, Any]:
+    """Decode WHY Betman opened specific handicap & totals lines (Market Structure Intelligence).
+
+    Key structural regimes used by `logic_brain.py`:
+    - `DEEP_HOME_MINUS_OPEN`: `-2.0` / `-3.5` opened on home -> Betman acknowledges blowout class gap;
+      unlocks deep minus-handicap honey-pot evaluation alongside easy `일반 승`.
+    - `DEEP_AWAY_MINUS_OPEN`: `+2.0` / `+3.5` opened on home -> Away blowout class gap open.
+    - `SINGLE_HOME_MINUS1_GUARD`: Only `-1.0` opened on home favorite -> Betman guards against exact
+      1-goal win (`1:0`, `2:1`) or draw; warns against blind `-1.0 핸승` and tests `+1.0 핸패`.
+    - `HOME_PLUS1_BAIT_OR_RESIST`: Single `+1.0` opened on home underdog -> Classic duality:
+      either `0:2` away-win bait tempting home backers OR genuine home resistance/upset spot.
+    """
+    opts = build_offered_options(bm)
+    odds_1x2: Dict[str, float] = {}
+    fair_1x2: Dict[str, float] = {}
+    drift_1x2: Dict[str, float] = {}
+    hcap_by_line: Dict[float, Dict[str, Any]] = {}
+    tot_by_line: Dict[float, Dict[str, Any]] = {}
+
+    for o in opts:
+        mk = o["market_key"]
+        sd = o["selection_side"]
+        od = o["decimal_odds"]
+        ln = o["line"]
+        if mk == "1x2":
+            odds_1x2[sd] = od
+            fair_1x2[sd] = o["betman_fair_prob"]
+            drift_1x2[sd] = o["odds_drift"]
+        elif mk == "handicap" and ln is not None:
+            slot = hcap_by_line.setdefault(ln, {"is_two_way": o["is_two_way"], "odds": {}, "fair": {}, "drift": {}})
+            slot["odds"][sd] = od
+            slot["fair"][sd] = o["betman_fair_prob"]
+            slot["drift"][sd] = o["odds_drift"]
+        elif mk == "totals" and ln is not None:
+            tslot = tot_by_line.setdefault(ln, {"odds": {}, "fair": {}, "drift": {}})
+            tslot["odds"][sd] = od
+            tslot["fair"][sd] = o["betman_fair_prob"]
+            tslot["drift"][sd] = o["odds_drift"]
+
+    h_lines = sorted(hcap_by_line.keys())
+    neg_lines = [x for x in h_lines if x < 0.0]
+    pos_lines = [x for x in h_lines if x > 0.0]
+    deepest_minus = min(neg_lines) if neg_lines else 0.0
+    deepest_plus = max(pos_lines) if pos_lines else 0.0
+    has_fractional_hcap = any(abs(x - round(x)) > 1e-9 for x in h_lines)
+
+    oh = odds_1x2.get("home", 0.0)
+    oa = odds_1x2.get("away", 0.0)
+
+    h1_away_odd = (hcap_by_line.get(-1.0) or {}).get("odds", {}).get("away", 0.0)
+    h2_home_odd = (hcap_by_line.get(-2.0) or {}).get("odds", {}).get("home", 99.0)
+    p1_home_odd = (hcap_by_line.get(1.0) or {}).get("odds", {}).get("home", 0.0)
+    p2_away_odd = (hcap_by_line.get(2.0) or {}).get("odds", {}).get("away", 99.0)
+
+    if deepest_minus <= -2.0 and (
+        deepest_minus <= -2.5 or (0.0 < oh <= 1.60) or h2_home_odd <= 4.50
+    ):
+        regime = "DEEP_HOME_MINUS_OPEN"
+        board_fav = "home"
+        intent_ko = (
+            f"베트맨 다중 마핸 개방(홈 {deepest_minus:g}까지 개설) — 압도적 체급차·다득점 대승 가능성을 "
+            f"열어둔 배당판(프로토 정석 일반승 + 주전·화력 일치 시 -2/-3.5 꿀타점 검증)"
+        )
+    elif deepest_minus <= -2.0:
+        regime = "BALANCED_MULTI_HCAP_DOG_SHIELD" if (oh >= 1.85 and 0.0 < h1_away_odd <= 1.68) else "MODERATE_HOME_MULTI_MINUS"
+        board_fav = "neutral" if regime == "BALANCED_MULTI_HCAP_DOG_SHIELD" else "home"
+        if regime == "BALANCED_MULTI_HCAP_DOG_SHIELD":
+            intent_ko = (
+                f"백중세 배당({oh:.2f} vs {oa:.2f})에 홈 -1/-2 형식 개설(원정 +1 핸패 {h1_away_odd:.2f} 정배) — "
+                f"홈 대승 판이 아닌 접전·원정 저항 우위 배당판(원정 +1 핸패 방어력 및 역배 검증)"
+            )
+        else:
+            intent_ko = (
+                f"중배당 홈 우세({oh:.2f}) 속 -1/-2 개설 — 1골차 신승과 2골차 완승 갈림길 스탯 검증 구간"
+            )
+    elif deepest_plus >= 2.0 and (
+        deepest_plus >= 2.5 or (0.0 < oa <= 1.60) or p2_away_odd <= 4.50
+    ):
+        regime = "DEEP_AWAY_MINUS_OPEN"
+        board_fav = "away"
+        intent_ko = (
+            f"베트맨 원정 다중 마핸 개방(홈 +{deepest_plus:g}까지 개설) — 원정 강팀 대승 가능성을 "
+            f"열어둔 배당판(프로토 정석 일반패 + 원정 다득점 마핸 검증)"
+        )
+    elif deepest_plus >= 2.0:
+        regime = "BALANCED_PLUS_HCAP_HOME_SHIELD" if (oa >= 1.85 and 0.0 < p1_home_odd <= 1.68) else "MODERATE_AWAY_MULTI_MINUS"
+        board_fav = "neutral" if regime == "BALANCED_PLUS_HCAP_HOME_SHIELD" else "away"
+        intent_ko = (
+            f"원정 근소 우세({oa:.2f}) 속 홈 +1/+2 개설 — 홈 +1 핸승({p1_home_odd:.2f}) 저항력 및 미끼 여부 검증 구간"
+        )
+    elif neg_lines == [-1.0] and not pos_lines:
+        # Distinguish strong home fav (`odd_h <= 1.75`) vs balanced/slight home lean (`odd_h > 1.75`, e.g., Coventry 2.09 or Korea W 2.26)
+        if oh >= 1.85 and h1_away_odd <= 1.65:
+            regime = "SINGLE_HOME_MINUS1_DOG_SHIELD"
+            board_fav = "neutral"
+            intent_ko = (
+                f"팽팽한 배당({oh:.2f} vs {oa:.2f})에 홈 -1.0 단독 개설(원정 +1 핸패 {h1_away_odd:.2f}) — "
+                f"1골차 이내 접전·무승부·역배 가능성이 높아 원정 +1 핸디패 방어력이 돋보이는 배당판"
+            )
+        else:
+            regime = "SINGLE_HOME_MINUS1_GUARD"
+            board_fav = "home"
+            intent_ko = (
+                f"홈 정배({oh:.2f})이나 -2.0 없이 -1.0 단독 개설 — 베트맨이 1:0·2:1 한 골 차 신승 또는 "
+                f"무승부 가능성을 경계하는 배당판(유효슈팅·결정력 압도 시에만 마핸 진입)"
+            )
+    elif pos_lines == [1.0] and not neg_lines:
+        regime = "HOME_PLUS1_BAIT_OR_RESIST"
+        board_fav = "away"
+        intent_ko = (
+            f"원정 우세({oa:.2f}) 속 홈 +1.0 단독 개설 — 0:2 완패를 숨긴 플핸 유혹 미끼인지, "
+            f"홈 전술·유효슈팅 저력으로 버티거나 뒤집는 실전 플핸/역배 판인지 스탯 교차검증 필수"
+        )
+    elif neg_lines and pos_lines:
+        regime = "DUAL_SIGN_HANDICAP"
+        board_fav = "home" if (oh > 1.0 and oa > 1.0 and oh < oa) else "away"
+        intent_ko = f"양방향 핸디캡 개설({h_lines}) — 스코어 편차 가능 구간"
+    else:
+        regime = "NO_HANDICAP_1X2_ONLY"
+        if oh > 1.0 and oa > 1.0:
+            board_fav = "home" if oh * 1.25 <= oa else ("away" if oa * 1.25 <= oh else "neutral")
+        else:
+            board_fav = "neutral"
+        intent_ko = "핸디캡 미개설(승무패 단독 또는 오픈 대기 구간)"
+
+    # Totals line intent
+    t_lines = sorted(tot_by_line.keys())
+    max_tline = max(t_lines) if t_lines else 0.0
+    main_tline = 2.5
+    tot_lean = "neutral"
+    tot_intent_ko = ""
+    if tot_by_line:
+        ranked_t = sorted(
+            tot_by_line.items(),
+            key=lambda kv: abs(kv[1]["odds"].get("under", 9.9) - kv[1]["odds"].get("over", 9.9)),
+        )
+        main_tline, main_tv = ranked_t[0]
+        uu = main_tv["odds"].get("under", 0.0)
+        uo = main_tv["odds"].get("over", 0.0)
+        ov_drift = main_tv["drift"].get("over", 0.0)
+        un_drift = main_tv["drift"].get("under", 0.0)
+        if main_tline >= 3.5 and uo > 1.0 and uo <= uu + 0.08:
+            tot_lean = "over"
+            tot_intent_ko = f"고기준점 {main_tline:g} 다득점 난타전 개방(오버 {uo:.2f})"
+        elif main_tline >= 3.5 and uu > 1.0 and uu + 0.15 < uo:
+            tot_lean = "under"
+            tot_intent_ko = f"기준점 {main_tline:g} 상향 후 언더({uu:.2f}) 정배 방어(컵대회·관리 경기 체크)"
+        elif uo > 1.0 and uu > 1.0 and uo + 0.08 < uu:
+            tot_lean = "over"
+            tot_intent_ko = f"{main_tline:g} 오버({uo:.2f}) 우세 흐름"
+        elif uu > 1.0 and uo > 1.0 and uu + 0.08 < uo:
+            tot_lean = "under"
+            tot_intent_ko = f"{main_tline:g} 언더({uu:.2f}) 저득점 방어 흐름"
+        else:
+            tot_intent_ko = f"{main_tline:g} 기준 언더({uu:.2f})·오버({uo:.2f}) 균형"
+        if ov_drift <= -0.04:
+            tot_lean = "over"
+            tot_intent_ko += f" · 베트맨 오버 배당하락({ov_drift:+.2f})"
+        elif un_drift <= -0.04:
+            tot_lean = "under"
+            tot_intent_ko += f" · 베트맨 언더 배당하락({un_drift:+.2f})"
+
+    has_1x2 = len(odds_1x2) >= 2
+    has_hcap = len(hcap_by_line) >= 1
+    has_totals = len(tot_by_line) >= 1
+
+    return {
+        "regime": regime,
+        "board_fav": board_fav,
+        "intent_ko": intent_ko,
+        "odds_1x2": odds_1x2,
+        "fair_1x2": fair_1x2,
+        "drift_1x2": drift_1x2,
+        "handicap_lines": h_lines,
+        "deepest_minus": deepest_minus,
+        "deepest_plus": deepest_plus,
+        "has_fractional_handicap": has_fractional_hcap,
+        "hcap_by_line": hcap_by_line,
+        "totals_lines": t_lines,
+        "main_totals_line": main_tline,
+        "max_totals_line": max_tline,
+        "tot_lean": tot_lean,
+        "tot_intent_ko": tot_intent_ko,
+        "tot_by_line": tot_by_line,
+        "full_markets_open": bool(has_1x2 and has_hcap and has_totals),
+        "has_1x2": has_1x2,
+        "has_handicap": has_hcap,
+        "has_totals": has_totals,
+        "offered_options": opts,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 5. Master Collection Entrypoint (`betman_data.json` + `wisetoto_toto14_raw.json`)
+# ---------------------------------------------------------------------------
+def collect_and_save_betman_data(
+    out_path: Optional[Path | str] = None,
+    *,
+    session: Optional[requests.Session] = None,
+) -> Dict[str, Any]:
+    """Scrape fresh Proto & Toto14 markets, merge non-destructively, and save `betman_data.json`."""
+    target_path = Path(out_path) if out_path else BETMAN_DATA_PATH
+    old_data = read_json_safe(target_path, {})
+    if not isinstance(old_data, dict):
+        old_data = {}
+
+    old_proto = old_data.get("proto_matches") if isinstance(old_data.get("proto_matches"), list) else []
+    old_toto_prim = old_data.get("toto_14_matches") if isinstance(old_data.get("toto_14_matches"), list) else []
+    old_toto_ret = old_data.get("toto_14_retained_matches") if isinstance(old_data.get("toto_14_retained_matches"), list) else []
+    old_status = old_data.get("source_status") if isinstance(old_data.get("source_status"), dict) else {}
+    old_proto_st = old_status.get("proto") if isinstance(old_status.get("proto"), dict) else {}
+    old_toto_st = old_status.get("toto14") if isinstance(old_status.get("toto14"), dict) else {}
+
+    now_dt = datetime.now(KST)
+    now_iso = now_dt.isoformat(timespec="seconds")
+
+    own_session = session is None
+    s = session or requests.Session()
+    proto_meta: Dict[str, Any] = {}
+    fresh_proto: List[Dict[str, Any]] = []
+    proto_ok = False
+    proto_err = ""
+
+    toto_meta: Optional[Dict[str, Any]] = None
+    fresh_toto: List[Dict[str, Any]] = []
+    toto_ok = False
+    toto_err = ""
+
+    try:
+        try:
+            proto_meta, fresh_proto = fetch_proto(s)
+            proto_ok = len(fresh_proto) >= PROTO_MIN_SCRAPE_ROWS
+        except Exception as e:
+            proto_err = f"{type(e).__name__}: {e}"
+
+        try:
+            toto_meta, fresh_toto = fetch_toto14(s)
+            toto_ok = len(fresh_toto) == 14
+            if toto_ok and target_path == BETMAN_DATA_PATH:
+                atomic_write_json(TOTO14_RAW_PATH, fresh_toto)
+        except Exception as e:
+            toto_err = f"{type(e).__name__}: {e}"
+    finally:
+        if own_session:
+            s.close()
+
+    final_proto = merge_proto_preserving_odds(
+        fresh_proto if proto_ok else [],
+        old_proto,
+        now_dt=now_dt,
+    )
+
+    if toto_ok:
+        final_toto = sorted(fresh_toto, key=lambda r: int(r.get("num") or 0))
+    else:
+        final_toto = sorted(old_toto_prim, key=lambda r: int(r.get("num") or 0)) if len(old_toto_prim) == 14 else list(old_toto_prim)
+
+    final_toto_ids = {str(r.get("id")) for r in final_toto if isinstance(r, dict)}
+    retained_toto = []
+    for r in (old_toto_prim + old_toto_ret):
+        if not isinstance(r, dict) or str(r.get("id")) in final_toto_ids:
+            continue
+        ko = parse_kst_kickoff(r.get("match_time") or r.get("time"), now_dt=now_dt)
+        if ko is not None and now_dt <= ko + timedelta(hours=2 + LIVE_RETENTION_HOURS):
+            retained_toto.append({**r, "retained_from_last_good": True})
+            final_toto_ids.add(str(r.get("id")))
+
+    result_payload: Dict[str, Any] = {
+        "proto_matches": final_proto,
+        "toto_14_matches": final_toto,
+        "toto_14_retained_matches": retained_toto,
+        "collected_at": now_iso,
+        "source_status": {
+            "proto": {
+                "fresh": proto_ok,
+                "fresh_count": len(fresh_proto),
+                "published_count": len(final_proto),
+                "round_id": proto_meta.get("round_id") if proto_ok else old_proto_st.get("round_id"),
+                "display_round": proto_meta.get("display_round") if proto_ok else old_proto_st.get("display_round"),
+                "last_success_at": now_iso if proto_ok else old_proto_st.get("last_success_at"),
+                "last_attempt_at": now_iso,
+                "last_error": "" if proto_ok else proto_err[:500],
+            },
+            "toto14": {
+                "fresh": toto_ok,
+                "fresh_count": len(fresh_toto),
+                "published_count": len(final_toto),
+                "retained_lifecycle_count": len(retained_toto),
+                "round_id": (toto_meta or {}).get("round_id") if toto_ok else old_toto_st.get("round_id"),
+                "gm_ts": (toto_meta or {}).get("gm_ts") if toto_ok else old_toto_st.get("gm_ts"),
+                "last_success_at": now_iso if toto_ok else old_toto_st.get("last_success_at"),
+                "last_attempt_at": now_iso,
+                "last_error": "" if toto_ok else toto_err[:500],
+            },
+        },
+    }
+    atomic_write_json(target_path, result_payload)
+    return result_payload
+
+
+def load_betman_data(path: Optional[Path | str] = None) -> Dict[str, Any]:
+    target = Path(path) if path else BETMAN_DATA_PATH
+    data = read_json_safe(target, {})
+    if not isinstance(data, dict):
+        return {"proto_matches": [], "toto_14_matches": [], "toto_14_retained_matches": [], "source_status": {}}
+    data["proto_matches"] = [_sync_primary_summary_fields(dict(m)) for m in (data.get("proto_matches") or []) if isinstance(m, dict)]
+    return data
