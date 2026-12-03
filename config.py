@@ -76,7 +76,7 @@ STRICT_REFEREES: List[str] = ["Taylor", "Hernandez", "Lahoz", "Orsato", "Oliver"
 
 # API-SPORTS Daily Quota & SQLite Settings
 API_DAILY_TOTAL_LIMIT: int = max(100, int(os.getenv("API_DAILY_TOTAL_LIMIT", "7500")))
-API_LIVE_RESERVE: int = max(50, int(os.getenv("API_LIVE_RESERVE", "1500")))
+API_LIVE_RESERVE: int = max(50, int(os.getenv("API_LIVE_RESERVE", "2500")))
 API_ANALYSIS_SOFT_LIMIT: int = max(50, API_DAILY_TOTAL_LIMIT - API_LIVE_RESERVE)
 API_MIN_REQUEST_INTERVAL: float = max(0.0, float(os.getenv("API_MIN_REQUEST_INTERVAL", "0.22")))
 SQLITE_BUSY_TIMEOUT_MS: int = max(5000, min(60000, int(os.getenv("SQLITE_BUSY_TIMEOUT_MS", "30000"))))
@@ -163,7 +163,7 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "LA 갤럭시": "LA Galaxy",
     "LAFC": "Los Angeles FC",
     "LASK": "LASK Linz",
-    "L소피아": "Lokomotiv Sofia",
+    "L소피아": "Levski Sofia",
     "L포즈난": "Lech Poznan",
     "NK첼레": "NK Celje",
     "OFI크레": "OFI Crete",
@@ -179,7 +179,7 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "RCD에스파뇰": "Espanyol",
     "RC랑스": "Lens",
     "RC셀타데비고": "Celta Vigo",
-    "RC스트라": "Racing Santander II",
+    "RC스트라": "Strasbourg",
     "RC스트라스부르": "Strasbourg",
     "SC캄뷔르": "Cambuur",
     "SC코린티안스": "Corinthians",
@@ -288,7 +288,7 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "로마": "Roma",
     "루가노": "FC Lugano",
     "르망FC": "Le Mans",
-    "르아브르": "Portugalete",
+    "르아브르": "Le Havre",
     "르아브르AC": "Le Havre",
     "리가FC": "Riga FC",
     "리버풀": "Liverpool",
@@ -435,7 +435,7 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "스완지C": "Swansea",
     "스타드 렌": "Rennes",
     "스타드 브레스투아29": "Brest",
-    "스타드렌": "WSG Wattens",
+    "스타드렌": "Rennes",
     "스토크 시티": "Stoke City",
     "스토크C": "Stoke City",
     "스파로테": "Sparta Rotterdam",
@@ -641,7 +641,7 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "페네르바흐체": "Fenerbahce",
     "페네르바흐체SK": "Fenerbahce",
     "페렌츠바": "Ferencvaros",
-    "페예노르": "Penya Encarnada",
+    "페예노르": "Feyenoord",
     "페예노르트": "Feyenoord",
     "포르튀나 시타르트": "Fortuna Sittard",
     "포츠머스": "Portsmouth",
@@ -955,9 +955,9 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "logo": "https://media.api-sports.io/football/teams/2766.png"
     },
     "FC 안양": {
-        "id": 2986,
+        "id": 2748,
         "name": "FC Anyang",
-        "logo": "https://media.api-sports.io/football/teams/2986.png"
+        "logo": "https://media.api-sports.io/football/teams/2748.png"
     },
     "FC댈러스": {
         "id": 1597,
@@ -1070,14 +1070,14 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "logo": "https://media.api-sports.io/football/teams/197.png"
     },
     "RC랑스": {
-        "id": 28105,
-        "name": "RC Alcobendas",
-        "logo": "https://media.api-sports.io/football/teams/28105.png"
+        "id": 116,
+        "name": "Lens",
+        "logo": "https://media.api-sports.io/football/teams/116.png"
     },
     "RC스트라": {
-        "id": 9643,
-        "name": "Racing Santander II",
-        "logo": "https://media.api-sports.io/football/teams/9643.png"
+        "id": 95,
+        "name": "Strasbourg",
+        "logo": "https://media.api-sports.io/football/teams/95.png"
     },
     "SE파우메": {
         "id": 121,
@@ -1195,14 +1195,14 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "logo": "https://media.api-sports.io/football/teams/2768.png"
     },
     "김천상무 프로축구단": {
-        "id": 2978,
-        "name": "Gimcheon Sangmu",
-        "logo": "https://media.api-sports.io/football/teams/2978.png"
+        "id": 2768,
+        "name": "Gimcheon Sangmu FC",
+        "logo": "https://media.api-sports.io/football/teams/2768.png"
     },
     "김포FC": {
-        "id": 7078,
-        "name": "Gimpo Citizen",
-        "logo": "https://media.api-sports.io/football/teams/7078.png"
+        "id": 10453,
+        "name": "Gimpo FC",
+        "logo": "https://www.kleague.com/assets/images/emblem/emblem_K36%403x.png"
     },
     "김해FC": {
         "id": 7076,
@@ -1260,9 +1260,9 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "logo": "https://media.api-sports.io/football/teams/2747.png"
     },
     "대전 하나시티즌": {
-        "id": 2985,
+        "id": 2750,
         "name": "Daejeon Citizen",
-        "logo": "https://media.api-sports.io/football/teams/2985.png"
+        "logo": "https://media.api-sports.io/football/teams/2750.png"
     },
     "대전하나": {
         "id": 2750,
@@ -1350,9 +1350,9 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "logo": "https://media.api-sports.io/football/teams/606.png"
     },
     "르아브르": {
-        "id": 9408,
-        "name": "Portugalete",
-        "logo": "https://media.api-sports.io/football/teams/9408.png"
+        "id": 111,
+        "name": "Le Havre",
+        "logo": "https://media.api-sports.io/football/teams/111.png"
     },
     "리버풀": {
         "id": 40,
@@ -1515,9 +1515,9 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "logo": "https://media.api-sports.io/football/teams/68.png"
     },
     "부산 아이파크": {
-        "id": 2990,
+        "id": 2752,
         "name": "Busan I Park",
-        "logo": "https://media.api-sports.io/football/teams/2990.png"
+        "logo": "https://media.api-sports.io/football/teams/2752.png"
     },
     "부산아이": {
         "id": 2752,
@@ -1530,9 +1530,9 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "logo": "https://media.api-sports.io/football/teams/2745.png"
     },
     "부천FC 1995": {
-        "id": 2984,
+        "id": 2745,
         "name": "Bucheon FC 1995",
-        "logo": "https://media.api-sports.io/football/teams/2984.png"
+        "logo": "https://media.api-sports.io/football/teams/2745.png"
     },
     "브라가": {
         "id": 217,
@@ -1630,9 +1630,9 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "logo": "https://media.api-sports.io/football/teams/174.png"
     },
     "서울 이랜드": {
-        "id": 2987,
-        "name": "Seoul E-Land",
-        "logo": "https://media.api-sports.io/football/teams/2987.png"
+        "id": 2749,
+        "name": "Seoul E-Land FC",
+        "logo": "https://media.api-sports.io/football/teams/2749.png"
     },
     "서울FC": {
         "id": 2766,
@@ -1645,9 +1645,9 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "logo": "https://media.api-sports.io/football/teams/2749.png"
     },
     "서울이랜드": {
-        "id": 2987,
-        "name": "Seoul E-Land",
-        "logo": "https://media.api-sports.io/football/teams/2987.png"
+        "id": 2749,
+        "name": "Seoul E-Land FC",
+        "logo": "https://media.api-sports.io/football/teams/2749.png"
     },
     "선덜랜드": {
         "id": 746,
@@ -1680,9 +1680,9 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "logo": "https://media.api-sports.io/football/teams/247.png"
     },
     "셰필드U": {
-        "id": 1380,
-        "name": "Macclesfield",
-        "logo": "https://media.api-sports.io/football/teams/1380.png"
+        "id": 62,
+        "name": "Sheffield Utd",
+        "logo": "https://media.api-sports.io/football/teams/62.png"
     },
     "소시에다": {
         "id": 548,
@@ -1695,9 +1695,9 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "logo": "https://media.api-sports.io/football/teams/284.png"
     },
     "수원 삼성블루윙즈": {
-        "id": 2976,
-        "name": "Suwon Samsung",
-        "logo": "https://media.api-sports.io/football/teams/2976.png"
+        "id": 2765,
+        "name": "Suwon Bluewings",
+        "logo": "https://media.api-sports.io/football/teams/2765.png"
     },
     "수원FC": {
         "id": 2756,
@@ -1720,9 +1720,9 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "logo": "https://media.api-sports.io/football/teams/76.png"
     },
     "스타드렌": {
-        "id": 1398,
-        "name": "WSG Wattens",
-        "logo": "https://media.api-sports.io/football/teams/1398.png"
+        "id": 94,
+        "name": "Rennes",
+        "logo": "https://media.api-sports.io/football/teams/94.png"
     },
     "스토크C": {
         "id": 75,
@@ -1950,14 +1950,14 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "logo": "https://media.api-sports.io/football/teams/287.png"
     },
     "울산 HDFC": {
-        "id": 2975,
-        "name": "Ulsan Hyundai",
-        "logo": "https://media.api-sports.io/football/teams/2975.png"
+        "id": 2767,
+        "name": "Ulsan Hyundai FC",
+        "logo": "https://media.api-sports.io/football/teams/2767.png"
     },
     "울산HD": {
-        "id": 2975,
-        "name": "Ulsan Hyundai",
-        "logo": "https://media.api-sports.io/football/teams/2975.png"
+        "id": 2767,
+        "name": "Ulsan Hyundai FC",
+        "logo": "https://media.api-sports.io/football/teams/2767.png"
     },
     "울산HDFC": {
         "id": 2767,
@@ -2005,9 +2005,9 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "logo": "https://media.api-sports.io/football/teams/7127.png"
     },
     "인천 유나이티드": {
-        "id": 2973,
+        "id": 2763,
         "name": "Incheon United",
-        "logo": "https://media.api-sports.io/football/teams/2973.png"
+        "logo": "https://media.api-sports.io/football/teams/2763.png"
     },
     "인천유나": {
         "id": 2763,
@@ -2035,9 +2035,9 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "logo": "https://media.api-sports.io/football/teams/571.png"
     },
     "전남 드래곤즈": {
-        "id": 2988,
+        "id": 2760,
         "name": "Jeonnam Dragons",
-        "logo": "https://media.api-sports.io/football/teams/2988.png"
+        "logo": "https://media.api-sports.io/football/teams/2760.png"
     },
     "전남드래": {
         "id": 2760,
@@ -2045,9 +2045,9 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "logo": "https://media.api-sports.io/football/teams/2760.png"
     },
     "전북 현대모터스": {
-        "id": 2971,
+        "id": 2762,
         "name": "Jeonbuk Motors",
-        "logo": "https://media.api-sports.io/football/teams/2971.png"
+        "logo": "https://media.api-sports.io/football/teams/2762.png"
     },
     "전북현대": {
         "id": 2762,
@@ -2060,19 +2060,19 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "logo": "https://media.api-sports.io/football/teams/495.png"
     },
     "제주": {
-        "id": 2977,
-        "name": "제주",
-        "logo": "https://media.api-sports.io/football/teams/2977.png"
+        "id": 2761,
+        "name": "Jeju United FC",
+        "logo": "https://media.api-sports.io/football/teams/2761.png"
     },
     "제주 SKFC": {
-        "id": 2977,
-        "name": "Jeju United",
-        "logo": "https://media.api-sports.io/football/teams/2977.png"
+        "id": 2761,
+        "name": "Jeju United FC",
+        "logo": "https://media.api-sports.io/football/teams/2761.png"
     },
     "제주 유나이티드": {
-        "id": 2977,
-        "name": "제주 유나이티드",
-        "logo": "https://media.api-sports.io/football/teams/2977.png"
+        "id": 2761,
+        "name": "Jeju United FC",
+        "logo": "https://media.api-sports.io/football/teams/2761.png"
     },
     "제주SKFC": {
         "id": 2761,
@@ -2095,9 +2095,9 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "logo": "https://media.api-sports.io/football/teams/1335.png"
     },
     "천안 시티FC": {
-        "id": 3410,
+        "id": 7060,
         "name": "Cheonan City",
-        "logo": "https://media.api-sports.io/football/teams/3410.png"
+        "logo": "https://media.api-sports.io/football/teams/7060.png"
     },
     "천안시티": {
         "id": 7060,
@@ -2120,9 +2120,9 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "logo": "https://media.api-sports.io/football/teams/3155.png"
     },
     "충북청주": {
-        "id": 7061,
-        "name": "Cheongju",
-        "logo": "https://media.api-sports.io/football/teams/7061.png"
+        "id": 10452,
+        "name": "Chungbuk Cheongju",
+        "logo": "https://www.kleague.com/assets/images/emblem/emblem_K37%403x.png"
     },
     "충북청주 프로축구단": {
         "id": 10452,
@@ -2275,9 +2275,9 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "logo": "https://media.api-sports.io/football/teams/651.png"
     },
     "페예노르": {
-        "id": 3352,
-        "name": "Penya Encarnada",
-        "logo": "https://media.api-sports.io/football/teams/3352.png"
+        "id": 209,
+        "name": "Feyenoord",
+        "logo": "https://media.api-sports.io/football/teams/209.png"
     },
     "포틀팀버": {
         "id": 1617,
@@ -2285,9 +2285,9 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "logo": "https://media.api-sports.io/football/teams/1617.png"
     },
     "포항 스틸러스": {
-        "id": 2974,
+        "id": 2764,
         "name": "Pohang Steelers",
-        "logo": "https://media.api-sports.io/football/teams/2974.png"
+        "logo": "https://media.api-sports.io/football/teams/2764.png"
     },
     "포항스틸": {
         "id": 2764,
@@ -2853,148 +2853,236 @@ GLOBAL_LEAGUE_TIERS: Dict[int, float] = {
 GLOBAL_LEAGUE_TIERS = {int(k): float(v) for k, v in GLOBAL_LEAGUE_TIERS.items()}
 
 CLUB_DIRECT_TIERS: Dict[str, float] = {
-    "레알마드리드": 1.04,
-    "realmadrid": 1.04,
-    "맨시티": 1.04,
-    "맨체스터시티": 1.04,
-    "manchestercity": 1.04,
-    "바이에른뮌헨": 1.03,
-    "바이에른": 1.03,
-    "bayernmunich": 1.03,
-    "바르셀로나": 1.03,
-    "barcelona": 1.03,
-    "리버풀": 1.02,
-    "liverpool": 1.02,
-    "아스널": 1.02,
-    "arsenal": 1.02,
-    "인테르": 1.01,
-    "inter": 1.01,
-    "psg": 1.01,
-    "파리생제르맹": 1.01,
-    "레버쿠젠": 0.99,
-    "leverkusen": 0.99,
-    "at마드": 0.99,
-    "atleticomadrid": 0.99,
-    "도르트문트": 0.97,
-    "첼시": 0.97,
-    "유벤투스": 0.96,
     "ac밀란": 0.96,
-    "나폴리": 0.96,
-    "아탈란타": 0.96,
-    "토트넘": 0.95,
-    "애스턴빌라": 0.95,
-    "뉴캐슬": 0.95,
-    "맨유": 0.94,
-    "브라이턴": 0.94,
-    "스포르팅": 0.93,
-    "벤피카": 0.93,
-    "포르투": 0.92,
-    "psv": 0.92,
-    "페예노르트": 0.91,
-    "아약스": 0.9,
-    "갈라타사라이": 0.9,
-    "페네르바체": 0.89,
-    "마르세유": 0.94,
-    "모나코": 0.94,
-    "릴": 0.93,
-    "리옹": 0.92,
-    "호펜하임": 0.92,
-    "브라가": 0.89,
-    "위니옹sg": 0.88,
-    "클럽브뤼헤": 0.89,
-    "안더레흐트": 0.87,
+    "adelaideunited": 0.8,
+    "apoel": 0.8,
+    "arsenal": 1.02,
+    "astana": 0.73,
+    "as로마": 0.95,
+    "atleticomadrid": 0.99,
+    "at마드": 0.99,
+    "barcelona": 1.03,
+    "bayernmunich": 1.03,
+    "bgpathum": 0.74,
+    "bg빠툼유": 0.74,
+    "borac": 0.7,
+    "bournemouth": 0.94,
+    "brentford": 0.93,
+    "burnley": 0.87,
+    "celje": 0.74,
+    "celtic": 0.87,
+    "cerezoosaka": 0.82,
+    "columbuscrew": 0.85,
+    "crystalpalace": 0.93,
+    "c오사카": 0.82,
+    "egnatia": 0.68,
+    "fccincinnati": 0.84,
+    "fcnoah": 0.68,
+    "fcsb": 0.81,
+    "fcseoul": 0.82,
+    "fcthun": 0.76,
+    "fc도쿄": 0.81,
+    "fc서울": 0.82,
+    "fc신시내": 0.84,
+    "fc안양": 0.78,
+    "fc툰": 0.76,
+    "fulham": 0.94,
+    "gambaosaka": 0.83,
+    "g오사카": 0.83,
+    "h베르세": 0.8,
+    "inter": 1.01,
+    "intermiami": 0.86,
     "kaa헨트": 0.86,
-    "베식타시": 0.87,
-    "알크마르": 0.88,
-    "스파프라": 0.86,
-    "스파르타프라하": 0.86,
-    "슬라비아프라하": 0.87,
-    "빅토리아플젠": 0.85,
-    "올림피아코스": 0.87,
-    "올림피아": 0.84,
-    "파옥": 0.86,
-    "파나티나이코스": 0.85,
-    "츠르베나": 0.84,
+    "kairat": 0.73,
+    "kashimaantlers": 0.84,
+    "kups": 0.71,
+    "kups쿠오": 0.71,
+    "lafc": 0.85,
+    "larne": 0.64,
+    "lechpoznan": 0.82,
+    "leeds": 0.88,
+    "leverkusen": 0.99,
+    "levskisofia": 0.76,
+    "lincolnredimps": 0.48,
+    "lioncity": 0.66,
+    "liverpool": 1.02,
+    "losangelesfc": 0.85,
+    "l소피아": 0.76,
+    "l포즈난": 0.82,
+    "machidazelvia": 0.84,
+    "manchestercity": 1.04,
+    "melbournevictory": 0.77,
+    "nottinghamforest": 0.94,
+    "omonia": 0.79,
+    "petrocub": 0.69,
+    "psg": 1.01,
+    "psv": 0.92,
+    "rbleipzig": 0.97,
+    "rc랑스": 0.92,
+    "realmadrid": 1.04,
+    "shanghaiport": 0.8,
+    "sheffieldutd": 0.87,
+    "stlouiscity": 0.79,
+    "sturmgraz": 0.84,
+    "s그라츠": 0.84,
+    "taipo": 0.58,
+    "tns": 0.6,
+    "universitateacraiova": 0.79,
+    "urawared": 0.83,
+    "u크라이": 0.79,
+    "vikingur": 0.69,
+    "가시마a": 0.84,
+    "가시와r": 0.82,
+    "가와사키": 0.83,
+    "갈라타사라이": 0.9,
+    "강원fc": 0.81,
+    "광주fc": 0.81,
+    "김천상무": 0.82,
+    "나고야g": 0.81,
+    "나폴리": 0.96,
+    "노아": 0.68,
+    "노팅엄f": 0.94,
+    "뉴캐슬": 0.95,
+    "니스": 0.92,
+    "대구fc": 0.79,
+    "대전하나": 0.81,
+    "더뉴세인츠": 0.6,
+    "도르트문트": 0.97,
+    "도쿄베르": 0.81,
+    "디나모민스크": 0.69,
     "디나모자그레브": 0.85,
-    "샤흐타르": 0.85,
     "디나모키이우": 0.83,
-    "보되글림트": 0.85,
+    "라르네": 0.64,
+    "라이언시": 0.66,
+    "라이프치": 0.97,
+    "라치오": 0.95,
+    "레기아": 0.82,
+    "레버쿠젠": 0.99,
+    "레알마드리드": 1.04,
+    "루도고레츠": 0.8,
+    "리버풀": 1.02,
+    "리옹": 0.92,
+    "리즈u": 0.88,
+    "릴": 0.93,
+    "링컨레드": 0.48,
+    "마르세유": 0.94,
+    "마치다z": 0.84,
+    "맨시티": 1.04,
+    "맨유": 0.94,
+    "맨체스터시티": 1.04,
+    "멜버른시티": 0.8,
+    "멜버빅토": 0.77,
+    "모나코": 0.94,
+    "미들즈브": 0.85,
     "미트윌란": 0.85,
-    "코펜하겐": 0.86,
-    "알힐랄": 0.89,
+    "바르셀로나": 1.03,
+    "바이에른": 1.03,
+    "바이에른뮌헨": 1.03,
+    "발카니": 0.69,
+    "밴쿠화이": 0.83,
+    "번리": 0.87,
+    "베식타시": 0.87,
+    "베티스": 0.94,
+    "벤피카": 0.93,
+    "보되글림트": 0.85,
+    "보라츠": 0.7,
+    "본머스": 0.94,
+    "볼로냐": 0.93,
+    "부리람": 0.77,
+    "브라가": 0.89,
+    "브라이턴": 0.94,
+    "브레스투": 0.91,
+    "브렌트퍼": 0.93,
+    "비르투스": 0.4,
+    "비셀고베": 0.85,
+    "비야레알": 0.95,
+    "비킹구르": 0.69,
+    "빅토리아플젠": 0.85,
+    "빌바오": 0.96,
+    "산둥타이": 0.79,
+    "산타콜로마": 0.46,
+    "상하선화": 0.8,
+    "상하하이": 0.8,
+    "샤흐타르": 0.85,
+    "샴록": 0.7,
+    "샴록로버스": 0.7,
+    "선덜랜드": 0.86,
+    "세인시티": 0.79,
+    "센트매리": 0.75,
+    "셀틱": 0.87,
+    "셰필드u": 0.87,
+    "소시에다": 0.94,
+    "수원fc": 0.8,
+    "수원삼성": 0.77,
+    "슈투트가": 0.95,
+    "스타드렌": 0.91,
+    "스파르타프라하": 0.86,
+    "스파프라": 0.86,
+    "스포르팅": 0.93,
+    "슬라비아프라하": 0.87,
+    "시드니fc": 0.8,
+    "시애사운": 0.83,
+    "아스널": 1.02,
+    "아스타나": 0.73,
+    "아약스": 0.9,
+    "아탈란타": 0.96,
+    "안더레흐트": 0.87,
     "알나스르": 0.87,
     "알아흘리": 0.86,
     "알이티하드": 0.86,
-    "전북현대": 0.82,
-    "울산hd": 0.84,
-    "포항": 0.82,
-    "광주fc": 0.81,
-    "비셀고베": 0.85,
-    "히로시마": 0.84,
-    "요코하마fm": 0.83,
-    "가와사키": 0.83,
+    "알크마르": 0.88,
+    "알힐랄": 0.89,
     "애들유나": 0.8,
-    "adelaideunited": 0.8,
-    "시드니fc": 0.8,
-    "멜버른시티": 0.8,
-    "bg빠툼유": 0.74,
-    "bgpathum": 0.74,
-    "부리람": 0.77,
-    "라이언시": 0.66,
-    "lioncity": 0.66,
-    "타이포fc": 0.58,
-    "taipo": 0.58,
-    "킷치": 0.62,
-    "카이라트": 0.73,
-    "kairat": 0.73,
-    "오모니아": 0.79,
-    "omonia": 0.79,
-    "에그나티": 0.68,
-    "egnatia": 0.68,
-    "링컨레드": 0.48,
-    "lincolnredimps": 0.48,
-    "kups쿠오": 0.71,
-    "kups": 0.71,
-    "l소피아": 0.76,
-    "levskisofia": 0.76,
-    "루도고레츠": 0.8,
-    "l포즈난": 0.82,
-    "lechpoznan": 0.82,
+    "애스턴빌라": 0.95,
     "야기엘로니아": 0.81,
-    "레기아": 0.82,
-    "fc툰": 0.76,
-    "fcthun": 0.76,
-    "s그라츠": 0.84,
-    "sturmgraz": 0.84,
-    "h베르세": 0.8,
-    "apoel": 0.8,
-    "u크라이": 0.79,
-    "universitateacraiova": 0.79,
-    "fcsb": 0.81,
-    "클루지": 0.79,
-    "더뉴세인츠": 0.6,
-    "tns": 0.6,
-    "샴록로버스": 0.7,
-    "샴록": 0.7,
-    "라르네": 0.64,
-    "larne": 0.64,
-    "비킹구르": 0.69,
-    "vikingur": 0.69,
-    "페트로쿠브": 0.69,
-    "petrocub": 0.69,
-    "노아": 0.68,
-    "fcnoah": 0.68,
-    "보라츠": 0.7,
-    "borac": 0.7,
+    "에그나티": 0.68,
+    "에버턴": 0.92,
+    "오모니아": 0.79,
+    "올랜시티": 0.82,
+    "올림피아": 0.84,
+    "올림피아코스": 0.87,
+    "요코하마fm": 0.83,
+    "우라와r": 0.83,
+    "울버햄튼": 0.91,
+    "울산hd": 0.84,
+    "웨스트햄": 0.92,
+    "위니옹sg": 0.88,
+    "유벤투스": 0.96,
+    "인천유나": 0.78,
+    "인터마이": 0.86,
+    "인테르": 1.01,
+    "전북현대": 0.82,
+    "제주skfc": 0.8,
+    "조호르dt": 0.79,
+    "청두룽청": 0.79,
     "첼레": 0.74,
-    "celje": 0.74,
-    "아스타나": 0.73,
-    "astana": 0.73,
-    "디나모민스크": 0.69,
-    "발카니": 0.69,
-    "산타콜로마": 0.46,
-    "비르투스": 0.4,
-    "클락스비크": 0.61
+    "첼시": 0.97,
+    "츠르베나": 0.84,
+    "카이라트": 0.73,
+    "코번트리": 0.85,
+    "코펜하겐": 0.86,
+    "콜럼크루": 0.85,
+    "크리스털": 0.93,
+    "클락스비크": 0.61,
+    "클럽브뤼헤": 0.89,
+    "클루지": 0.79,
+    "킷치": 0.62,
+    "타이포fc": 0.58,
+    "토트넘": 0.95,
+    "파나티나이코스": 0.85,
+    "파리생제르맹": 1.01,
+    "파옥": 0.86,
+    "페네르바체": 0.89,
+    "페예노르트": 0.91,
+    "페트로쿠브": 0.69,
+    "포르투": 0.92,
+    "포항": 0.82,
+    "풀럼": 0.94,
+    "프라이부": 0.93,
+    "프랑크푸": 0.95,
+    "피오렌티": 0.94,
+    "호펜하임": 0.92,
+    "히로시마": 0.84
 }
 
 NATIONAL_TEAM_TIERS: Dict[str, float] = {
@@ -3246,6 +3334,16 @@ def infer_team_tier(
         return 0.81
     if "k리그2" in ln_low or "j2" in ln_low:
         return 0.71
+    if "챔피언십" in ln_low or "championship" in ln_low:
+        return 0.86
+    if "에레디비" in ln_low or "프리메이라" in ln_low:
+        return 0.90
+    if "쉬페르" in ln_low or "사우디" in ln_low:
+        return 0.85
+    if "mls" in ln_low or "메이저리그사커" in ln_low:
+        return 0.82
+    if "호주" in ln_low or "a리그" in ln_low or "a-league" in ln_low:
+        return 0.76
     for kw, val in LEAGUE_NAME_HINTS:
         if kw in ln_low:
             return val

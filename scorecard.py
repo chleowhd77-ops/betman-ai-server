@@ -1,19 +1,19 @@
 # -*- coding: utf-8 -*-
-"""D.J SPORTS ANALYTICS — Transparent Official Ledger, Postmortem & Scorecard UI Module.
+"""D.J SPORTS ANALYTICS — Pure Zero-Percent Official Ledger, Postmortem & Scorecard UI Module.
 
 Clean modular replacement (File 7 of 8):
-- Replaces 4 legacy files (`scorecard_core.py`, `scorecard_ui.py`, `scorecard_campaign.py`,
-  `grading_postmortem.py`) + the inline scorecard overrides in `hybrid_local_bridge.py`.
-- 100% compatible with existing `ai_predictions.db`, `locked_initial_picks.json`,
+- ZERO percentage (`%`) figures anywhere in KPI cards, pick labels, badges, or postmortem notes.
+- 100% compatible with existing `ai_predictions.db`, `api_runtime.db`, `locked_initial_picks.json`,
   `dashboard_data.json`, `manager_investment_picks.json`, `live_scores.json`, and `scorecard_epoch.json`.
-- Supports exact 90-minute regulation grading across all Betman markets:
+- Exact 90-minute regulation grading across all Betman markets:
   * Standard 1X2 (`일반 승 / 무 / 패`)
-  * 3-way integer handicaps (`홈 ±1, ±2 핸디승/무/패`)
+  * 3-way integer handicaps (`홈 ±1, ±2, ±3 핸디승/무/패`)
   * 2-way fractional handicaps (`홈 ±1.5, ±2.5, ±3.5 핸디승/패`)
   * Multi-line Under/Over (`1.5, 2.5, 3.5, 4.5 언더/오버`)
   * Soccer Toto 14 single (`단통 승`) and swing double (`복수 승+무`) marks.
-- Role-aware Manager Pick visibility (`admin` -> all, `premium` -> top 2, `tier3` -> top 1)
-  and verified post-match shooting postmortem notes.
+- Strict tier access control (`admin` -> 10, `premium` -> 2, `tier3` -> 1, `paid/free/guest` -> 0),
+  unstarted superseded-lock filtering, real-time in-play score display on pending rows, and verified
+  post-match shooting/xG postmortem notes.
 """
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ import math
 import re
 import sqlite3
 import time
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -38,9 +38,9 @@ from config import (
 from market_collector import atomic_write_json, parse_kst_timestamp, read_json_safe
 from member_system import (
     ROLE_ADMIN,
-    ROLE_PAID,
     ROLE_PREMIUM,
     ROLE_TIER3,
+    get_access_profile,
     normalize_role,
 )
 
@@ -50,19 +50,32 @@ LIVE_SCORES_PATH: Path = WORK_DIR / "live_scores.json"
 DASHBOARD_JSON_PATH: Path = WORK_DIR / "dashboard_data.json"
 MANAGER_JSON_PATH: Path = WORK_DIR / "manager_investment_picks.json"
 
-UNIFIED_ENGINE_LABEL: str = "DJ 하이브리드 AI 공식픽"
+UNIFIED_ENGINE_LABEL: str = "DJ 순수 축구논리 공식픽"
 TRACK_ORDER: Tuple[str, ...] = ("manager", "top3", "proto", "toto14")
 TRACK_TITLES: Dict[str, Tuple[str, str]] = {
-    "manager": ("관리자픽 채점", "언오버 제외 · 실전 데이터·배당흐름 검증 고배당 꿀타점 정산"),
-    "top3": ("오늘의 TOP3 채점", "전 마켓 통합 적중확률 최상위 3선 정산"),
-    "proto": ("프로토 LIVE 채점", "1차 공개 공식픽 고정 · 정규 90분 투명 정산"),
-    "toto14": ("승무패 14 채점", "무억제 순수 승·무·패 단통 및 스윙 복수마킹 정산"),
+    "manager": ("관리자픽 채점", "언더/오버 제외 · 실전 전술·슈팅·선발·배당흐름 검증 고배당 승부처 정산"),
+    "top3": ("오늘의 TOP3 채점", "전 마켓 통합 논리·근거 완결도 최상위 3선 정산"),
+    "proto": ("프로토 LIVE 채점", "전 경기 가장 쉬운 정석 타점 · 정규 90분 투명 정산"),
+    "toto14": ("승무패 14 채점", "무억제 순수 승·무·패 단통 및 초박빙 복수마킹 정산"),
 }
 
 
 # ---------------------------------------------------------------------------
-# 1. Score Parsing, Epoch Management & Postmortem Explanations
+# 1. Text Sanitizer, Score Parsing, Epoch Management & Postmortem Notes
 # ---------------------------------------------------------------------------
+def _strip_percent_tokens(text: Any) -> str:
+    """Remove any legacy `%` tokens from older DB notes or pre-upgrade lock badges."""
+    s = str(text or "").strip()
+    if "%" not in s:
+        return s
+    s = re.sub(r"\s*·?\s*(?:적중확률|실전확률|순수확률\s*1위|확률)\s*[^\]·)]*?\d+(?:\.\d+)?%", "", s)
+    s = re.sub(r"\(\s*[+-]?\d+(?:\.\d+)?%[^)]*\)", "", s)
+    s = re.sub(r"[+-]?\d+(?:\.\d+)?%", "", s)
+    s = re.sub(r"\[\s*\]", "", s)
+    s = re.sub(r"\s*·\s*·\s*", " · ", s)
+    return re.sub(r"\s{2,}", " ", s).strip(" ·-")
+
+
 def parse_score_pair(raw_score: Any) -> Optional[Tuple[int, int]]:
     s = str(raw_score or "").strip().replace(" ", "")
     if not s or s in ("-", "-:-", "None", "null", "PENDING"):
@@ -113,7 +126,7 @@ def settle_pick_status(pick_text: Optional[str], score_str: Optional[str]) -> Tu
     if not s or s.upper() in ("PASS", "PENDING", "-"):
         return None, "PENDING"
 
-    # Check integer totals push (`2.0 오버` on `1:1`)
+    # Integer totals line exact push (`2.0 오버` on `1:1`)
     m_tot = re.search(r"(\d+(?:\.\d+)?)\s*(오버|언더)", s)
     if m_tot:
         ln = float(m_tot.group(1))
@@ -132,7 +145,7 @@ def _load_postmatch_stats_brief(
     fixture_id: Optional[int],
     runtime_conn: Optional[sqlite3.Connection],
 ) -> str:
-    """Read cached post-match official shots on target / xG if present (zero network calls)."""
+    """Read cached post-match official shots on target / xG if present (zero network calls, zero fake 0.00)."""
     fid = int(fixture_id or 0)
     if fid <= 0 or runtime_conn is None:
         return ""
@@ -156,10 +169,13 @@ def _load_postmatch_stats_brief(
             }
             s_v = st_map.get("shots on goal")
             x_v = st_map.get("expected_goals") or st_map.get("expected goals")
-            if s_v is not None:
+            if s_v not in (None, ""):
                 sot.append(str(s_v))
-            if x_v is not None:
-                xg.append(str(x_v))
+            if x_v not in (None, ""):
+                try:
+                    xg.append(f"{float(x_v):.2f}")
+                except (TypeError, ValueError):
+                    pass
         parts = []
         if len(sot) == 2:
             parts.append(f"유효슈팅 {sot[0]}:{sot[1]}")
@@ -177,7 +193,7 @@ def build_postmortem_note(
     *,
     stats_brief: str = "",
 ) -> str:
-    """Generate factual, human-readable settlement note in Korean."""
+    """Generate factual, human-readable 90-minute settlement note in Korean (zero `%`)."""
     pair = parse_score_pair(score_str)
     if pair is None or status_code == "PENDING":
         return "경기 종료 후 정규 90분 스코어 기준 자동 정산됩니다."
@@ -201,17 +217,18 @@ def build_postmortem_note(
     m_hc = re.search(r"([+-]?\d+(?:\.\d+)?)\s*핸디\s*(승|무|패)", pick_text)
     if m_hc:
         hc = float(m_hc.group(1))
+        oc = m_hc.group(2)
         adj = (hg + hc) - ag
-        if abs(hc - round(hc)) < 1e-9 and abs(adj) < 1e-9:
-            return f"정규 90분 {hg}:{ag} → 핸디 적용 동률(핸디무 구간)로 [{pick_text}] 미적중{tail}"
-        return f"정규 90분 {hg}:{ag} (핸디 반영 {adj:+.1f}) → [{pick_text}] 기준 미달{tail}"
+        if abs(hc - round(hc)) < 1e-9 and abs(adj) < 1e-9 and oc != "무":
+            return f"정규 90분 {hg}:{ag} → 핸디 반영 동률(핸디무 구간)로 [{pick_text}] 미적중{tail}"
+        return f"정규 90분 {hg}:{ag} (핸디 반영 {adj:+.1f}) → [{pick_text}] 기준 이탈{tail}"
     if "오버" in pick_text or "언더" in pick_text:
         return f"정규 90분 {hg}:{ag} (합계 {tot}골) → [{pick_text}] 기준 이탈{tail}"
     return f"정규 90분 {hg}:{ag} 종료 → [{pick_text}] 미적중{tail}"
 
 
 # ---------------------------------------------------------------------------
-# 2. Summary Metrics Calculator (Hit Rate, Average Odds, Return Rate & ROI %)
+# 2. Summary Metrics Calculator (Counts, Hit Odds Average & Net Units — Zero `%`)
 # ---------------------------------------------------------------------------
 def summarize_ledger_rows(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     graded = 0
@@ -220,6 +237,7 @@ def summarize_ledger_rows(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     pushes = 0
     pending = 0
     odds_samples: List[float] = []
+    hit_odds_samples: List[float] = []
     staked_units = 0
     returned_units = 0.0
 
@@ -231,6 +249,7 @@ def summarize_ledger_rows(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
             hits += 1
             if od > 1.0:
                 odds_samples.append(od)
+                hit_odds_samples.append(od)
                 staked_units += 1
                 returned_units += od
         elif st_code == "MISS":
@@ -244,10 +263,9 @@ def summarize_ledger_rows(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         else:
             pending += 1
 
-    hit_rate = round((hits / graded) * 100.0, 1) if graded > 0 else 0.0
     avg_odd = round(sum(odds_samples) / len(odds_samples), 2) if odds_samples else None
-    return_rate = round((returned_units / staked_units) * 100.0, 1) if staked_units > 0 else None
-    roi_pct = round(((returned_units - staked_units) / staked_units) * 100.0, 1) if staked_units > 0 else None
+    avg_hit_odd = round(sum(hit_odds_samples) / len(hit_odds_samples), 2) if hit_odds_samples else None
+    net_units = round(returned_units - staked_units, 2) if staked_units > 0 else None
 
     return {
         "total": len(rows),
@@ -256,10 +274,10 @@ def summarize_ledger_rows(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         "misses": misses,
         "pushes": pushes,
         "pending": pending,
-        "hit_rate_pct": hit_rate,
         "avg_odd": avg_odd,
-        "return_rate_pct": return_rate,
-        "roi_pct": roi_pct,
+        "avg_hit_odd": avg_hit_odd,
+        "returned_units": round(returned_units, 2) if staked_units > 0 else None,
+        "net_units": net_units,
     }
 
 
@@ -267,14 +285,18 @@ def summarize_ledger_rows(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
 # 3. Unified 4-Track Ledger Builder (`manager`, `top3`, `proto`, `toto14`)
 # ---------------------------------------------------------------------------
 def _allowed_manager_rank(viewer_role: str) -> int:
-    role = normalize_role(viewer_role)
-    if role == ROLE_ADMIN:
-        return 10
-    if role == ROLE_PREMIUM:
-        return 2
-    if role in {ROLE_TIER3, ROLE_PAID}:
-        return 1
-    return 0
+    """Strictly mirror `member_system.ACCESS_RULES` (`admin`=10, `premium`=2, `tier3`=1, else 0)."""
+    prof = get_access_profile(viewer_role)
+    if not prof.get("show_manager"):
+        return 0
+    return int(prof.get("manager_pick_limit") or 0)
+
+
+def _is_started_ts(ts_val: Optional[float], raw_time: Any, now_ts: float) -> bool:
+    kts = ts_val if (ts_val and ts_val > 1_000_000_000) else parse_kst_timestamp(raw_time)
+    if kts is not None:
+        return float(kts) <= now_ts
+    return True
 
 
 def build_scorecard_ledger(
@@ -289,8 +311,9 @@ def build_scorecard_ledger(
     epoch_path: Optional[Path] = None,
     apply_epoch: bool = True,
 ) -> Dict[str, Any]:
-    """Assemble role-filtered, deduplicated grading ledgers across all 4 tracks."""
+    """Assemble role-filtered, deduplicated, zero-`%` grading ledgers across all 4 tracks."""
     norm_role = normalize_role(viewer_role)
+    now_ts = time.time()
     dd = dashboard_data if isinstance(dashboard_data, dict) else (read_json_safe(DASHBOARD_JSON_PATH, {}) or {})
     mb = manager_data if isinstance(manager_data, dict) else (read_json_safe(MANAGER_JSON_PATH, {}) or {})
     lk = read_json_safe(locks_path or LOCKED_PICKS_PATH, {}) or {}
@@ -301,20 +324,31 @@ def build_scorecard_ledger(
     pr_db = Path(predictions_db) if predictions_db else AI_PREDICTIONS_DB
     rt_db = Path(runtime_db) if runtime_db else API_RUNTIME_DB
 
-    # 1) Map all known final scores by `match_id` and `fixture_id`
+    # 1) Map all known final 90m scores & active in-play live scores by `match_id` and `fixture_id`
     score_map: Dict[str, str] = {}
+    live_inplay_map: Dict[str, str] = {}
     db_proto_rows: List[Dict[str, Any]] = []
     db_toto_rows: List[Dict[str, Any]] = []
 
     if isinstance(ls_doc, dict):
         for k_ls, v_ls in ls_doc.items():
-            if isinstance(v_ls, dict) and v_ls.get("final") is True:
+            if not isinstance(v_ls, dict):
+                continue
+            if v_ls.get("final") is True:
                 sc_raw = v_ls.get("regulation_score") or v_ls.get("score")
                 if parse_score_pair(sc_raw):
                     sc_clean = str(sc_raw).replace(" ", "")
                     score_map[str(k_ls)] = sc_clean
                     if v_ls.get("fixture_id"):
                         score_map[str(v_ls["fixture_id"])] = sc_clean
+            elif v_ls.get("is_live") and v_ls.get("score"):
+                sc_live = str(v_ls["score"]).replace(" ", "")
+                el = v_ls.get("elapsed")
+                st_sh = str(v_ls.get("status") or "LIVE").upper()
+                lv_tag = f"LIVE {sc_live} ({'HT' if st_sh == 'HT' else f'{el}분' if el else st_sh})"
+                live_inplay_map[str(k_ls)] = lv_tag
+                if v_ls.get("fixture_id"):
+                    live_inplay_map[str(v_ls["fixture_id"])] = lv_tag
 
     if pr_db.is_file():
         try:
@@ -356,6 +390,15 @@ def build_scorecard_ledger(
                 return score_map[fs]
             return ""
 
+        def _lookup_live(mid: Any, fid: Any) -> str:
+            ms = str(mid or "").strip()
+            fs = str(fid or "").strip()
+            if ms and ms in live_inplay_map:
+                return live_inplay_map[ms]
+            if fs and fs != "0" and fs in live_inplay_map:
+                return live_inplay_map[fs]
+            return ""
+
         def _make_row(
             *,
             mid: Any,
@@ -367,18 +410,23 @@ def build_scorecard_ledger(
             ts_val: Optional[float],
             pick_text: Any,
             odd: Any,
-            prob_pct: Any = None,
             badge: str = "",
             reason: str = "",
         ) -> Dict[str, Any]:
             pk_s = str(pick_text or "").strip()
             sc_s = _lookup_score(mid, fid)
+            lv_s = "" if sc_s else _lookup_live(mid, fid)
             hit_b, st_code = settle_pick_status(pk_s, sc_s)
             kts = ts_val if (ts_val and ts_val > 1_000_000_000) else parse_kst_timestamp(raw_time)
             st_brief = _load_postmatch_stats_brief(_si_safe(fid), rconn) if st_code in ("HIT", "MISS", "PUSH") else ""
-            pm_note = build_postmortem_note(pk_s, sc_s, st_code, stats_brief=st_brief) if st_code != "PENDING" else (reason or "경기 종료 후 자동 정산")
+            clean_reason = _strip_percent_tokens(reason)
+            clean_badge = _strip_percent_tokens(badge)
+            pm_note = (
+                build_postmortem_note(pk_s, sc_s, st_code, stats_brief=st_brief)
+                if st_code != "PENDING"
+                else (clean_reason or "경기 종료 후 정규 90분 스코어 기준 자동 정산")
+            )
             od_f = float(odd or 0.0) if _is_num(odd) else 0.0
-            pr_f = float(prob_pct or 0.0) if _is_num(prob_pct) else 0.0
             return {
                 "match_id": str(mid or ""),
                 "fixture_id": _si_safe(fid),
@@ -390,11 +438,11 @@ def build_scorecard_ledger(
                 "_ts": kts or 0.0,
                 "pick": pk_s,
                 "odd": round(od_f, 2) if od_f > 1.0 else 0.0,
-                "prob_pct": round(pr_f, 1) if pr_f > 0 else 0.0,
                 "score": sc_s,
+                "live_display": lv_s,
                 "hit": hit_b,
                 "status_code": st_code,
-                "badge": badge,
+                "badge": clean_badge,
                 "note": pm_note,
             }
 
@@ -402,16 +450,17 @@ def build_scorecard_ledger(
         mgr_locks = lk.get("manager_locks") if isinstance(lk.get("manager_locks"), dict) else {}
         top3_locks = lk.get("top3_locks") if isinstance(lk.get("top3_locks"), dict) else {}
 
-        # --- A. Manager Track (Role-Filtered) ---
+        # --- A. Manager Track (Role-Filtered; Unstarted Superseded Locks Excluded) ---
         max_mgr_rk = _allowed_manager_rank(norm_role)
         mgr_rows: List[Dict[str, Any]] = []
         mgr_seen: set[str] = set()
         if max_mgr_rk > 0:
             cur_slate = mb.get("owner_private_slate") or mb.get("manager_analyst_picks") or dd.get("manager_analyst_picks") or []
-            combined_mgr = list(cur_slate) + list(reversed(list(mgr_locks.values())))
-            for m_it in combined_mgr:
-                if not isinstance(m_it, dict):
-                    continue
+            active_mgr_mids = {str(x.get("match_id") or x.get("id") or "") for x in cur_slate if isinstance(x, dict)}
+            combined_mgr: List[Tuple[bool, Dict[str, Any]]] = [(True, x) for x in cur_slate if isinstance(x, dict)] + [
+                (False, x) for x in reversed(list(mgr_locks.values())) if isinstance(x, dict)
+            ]
+            for from_active_slate, m_it in combined_mgr:
                 rk = int(m_it.get("owner_rank") or m_it.get("rank") or 99)
                 if rk > max_mgr_rk:
                     continue
@@ -421,6 +470,11 @@ def build_scorecard_ledger(
                 ukey = mid or f"{hm}_{aw}"
                 if not hm or not pk_s or ukey in mgr_seen:
                     continue
+                ts_m = _sf_safe(m_it.get("kickoff_timestamp") or m_it.get("kickoff_ts"))
+                rt_m = m_it.get("match_time") or m_it.get("kickoff_at") or m_it.get("locked_at")
+                # Ignore unstarted locks that are NOT in the current active slate (revised/cancelled pre-kickoff)
+                if not from_active_slate and mid not in active_mgr_mids and not _is_started_ts(ts_m, rt_m, now_ts) and not _lookup_score(mid, m_it.get("fixture_id")):
+                    continue
                 mgr_seen.add(ukey)
                 mgr_rows.append(_make_row(
                     mid=mid,
@@ -428,11 +482,10 @@ def build_scorecard_ledger(
                     league=m_it.get("league") or m_it.get("competition"),
                     home=hm,
                     away=aw,
-                    raw_time=m_it.get("match_time") or m_it.get("kickoff_at") or m_it.get("locked_at"),
-                    ts_val=_sf_safe(m_it.get("kickoff_timestamp") or m_it.get("kickoff_ts")),
+                    raw_time=rt_m,
+                    ts_val=ts_m,
                     pick_text=pk_s,
                     odd=m_it.get("odd") or m_it.get("decimal_odds"),
-                    prob_pct=m_it.get("probability") or (float(m_it.get("calibrated_probability") or 0) * 100.0),
                     badge=str(m_it.get("role_ko") or m_it.get("stat_badge") or f"PICK #{rk:02d}"),
                     reason=str(m_it.get("reason") or m_it.get("reason_ko") or ""),
                 ))
@@ -440,14 +493,21 @@ def build_scorecard_ledger(
         # --- B. TOP 3 Track ---
         t3_rows: List[Dict[str, Any]] = []
         t3_seen: set[str] = set()
-        for c in list(dd.get("top3") or []) + list(reversed(list(top3_locks.values()))):
-            if not isinstance(c, dict):
-                continue
+        cur_t3 = [x for x in (dd.get("top3") or []) if isinstance(x, dict)]
+        active_t3_mids = {str(x.get("id") or x.get("match_id") or "") for x in cur_t3}
+        combined_t3: List[Tuple[bool, Dict[str, Any]]] = [(True, x) for x in cur_t3] + [
+            (False, x) for x in reversed(list(top3_locks.values())) if isinstance(x, dict)
+        ]
+        for from_active_t3, c in combined_t3:
             mid = str(c.get("id") or c.get("match_id") or "")
             hm, aw = str(c.get("home") or ""), str(c.get("away") or "")
             pk_s = str(c.get("prob_pick") or c.get("raw_pick") or c.get("label") or "").strip()
             ukey = mid or f"{hm}_{aw}"
             if not hm or not pk_s or pk_s.upper() == "PASS" or ukey in t3_seen:
+                continue
+            ts_c = _sf_safe(c.get("kickoff_ts") or c.get("kickoff_timestamp"))
+            rt_c = c.get("match_time") or c.get("time") or c.get("locked_at")
+            if not from_active_t3 and mid not in active_t3_mids and not _is_started_ts(ts_c, rt_c, now_ts) and not _lookup_score(mid, c.get("api_fixture_id") or c.get("fixture_id")):
                 continue
             t3_seen.add(ukey)
             t3_rows.append(_make_row(
@@ -456,11 +516,10 @@ def build_scorecard_ledger(
                 league=c.get("league") or c.get("competition"),
                 home=hm,
                 away=aw,
-                raw_time=c.get("match_time") or c.get("time") or c.get("locked_at"),
-                ts_val=None,
+                raw_time=rt_c,
+                ts_val=ts_c,
                 pick_text=pk_s,
                 odd=c.get("prob_odd") or c.get("odd") or c.get("decimal_odds"),
-                prob_pct=c.get("prob") or (float(c.get("model_prob") or 0) * 100.0),
                 badge=f"TOP #{c.get('top3_rank') or c.get('top_rank') or ''}".strip(),
                 reason=str(c.get("reason") or ""),
             ))
@@ -473,9 +532,19 @@ def build_scorecard_ledger(
                 continue
             mid = str(c.get("id") or c.get("match_id") or "")
             hm, aw = str(c.get("home") or ""), str(c.get("away") or "")
-            # Always prefer locked 1st official pick if frozen!
+            ts_c = _sf_safe(c.get("kickoff_ts"))
+            rt_c = c.get("match_time") or c.get("time")
+            started_c = _is_started_ts(ts_c, rt_c, now_ts)
             lk_p = proto_locks.get(mid) if isinstance(proto_locks.get(mid), dict) else {}
-            pk_s = str(lk_p.get("raw_pick") or lk_p.get("label") or c.get("prob_pick") or c.get("pick") or "").strip()
+
+            # Started match -> frozen lock wins; upcoming match -> latest pre-kickoff pick wins!
+            if started_c and lk_p:
+                pk_s = str(lk_p.get("raw_pick") or lk_p.get("label") or c.get("prob_pick") or c.get("pick") or "").strip()
+                odd_c = lk_p.get("decimal_odds") or c.get("prob_odd") or c.get("odd")
+            else:
+                pk_s = str(c.get("prob_pick") or c.get("pick") or lk_p.get("raw_pick") or "").strip()
+                odd_c = c.get("prob_odd") or c.get("odd") or lk_p.get("decimal_odds")
+
             if not hm or not pk_s or pk_s.upper() == "PASS" or mid in pr_seen:
                 continue
             pr_seen.add(mid)
@@ -485,11 +554,10 @@ def build_scorecard_ledger(
                 league=c.get("league"),
                 home=hm,
                 away=aw,
-                raw_time=c.get("match_time") or c.get("time"),
-                ts_val=None,
+                raw_time=rt_c,
+                ts_val=ts_c,
                 pick_text=pk_s,
-                odd=lk_p.get("decimal_odds") or c.get("prob_odd") or c.get("odd"),
-                prob_pct=(float(lk_p["model_prob"]) * 100.0) if lk_p.get("model_prob") else c.get("prob"),
+                odd=odd_c,
                 badge=str(c.get("stat_badge") or ""),
                 reason=str(c.get("reason") or ""),
             ))
@@ -502,6 +570,10 @@ def build_scorecard_ledger(
             pk_s = str(v_pl.get("raw_pick") or v_pl.get("label") or "").strip()
             if not hm or not pk_s or pk_s.upper() == "PASS" or mid in pr_seen:
                 continue
+            ts_pl = _sf_safe(v_pl.get("kickoff_ts") or v_pl.get("kickoff_timestamp"))
+            rt_pl = v_pl.get("match_time") or v_pl.get("locked_at")
+            if not _is_started_ts(ts_pl, rt_pl, now_ts) and not _lookup_score(mid, v_pl.get("fixture_id")):
+                continue
             pr_seen.add(mid)
             pr_rows.append(_make_row(
                 mid=mid,
@@ -509,11 +581,12 @@ def build_scorecard_ledger(
                 league=v_pl.get("competition"),
                 home=hm,
                 away=aw,
-                raw_time=v_pl.get("locked_at"),
-                ts_val=None,
+                raw_time=rt_pl,
+                ts_val=ts_pl,
                 pick_text=pk_s,
                 odd=v_pl.get("decimal_odds"),
-                prob_pct=float(v_pl.get("model_prob") or 0.0) * 100.0,
+                badge=str(v_pl.get("stat_badge") or ""),
+                reason=str(v_pl.get("reason_ko") or ""),
             ))
 
         for d in db_proto_rows:
@@ -540,7 +613,6 @@ def build_scorecard_ledger(
                 ts_val=None,
                 pick_text=pk_s,
                 odd=od_guess,
-                prob_pct=d.get("prob_pick_prob"),
                 reason=str(d.get("ai_note") or ""),
             ))
 
@@ -568,7 +640,6 @@ def build_scorecard_ledger(
                 ts_val=None,
                 pick_text=disp_mk,
                 odd=0.0,
-                prob_pct=t_it.get("multi_prob") or t_it.get("prob"),
                 badge=f"{t_it.get('game_no') or ''}경기".strip(),
                 reason=str(t_it.get("reason_ko") or ""),
             ))
@@ -592,7 +663,6 @@ def build_scorecard_ledger(
                 ts_val=None,
                 pick_text=disp_mk,
                 odd=0.0,
-                prob_pct=d.get("ev_pick_prob") or d.get("prob_pick_prob"),
                 reason=str(d.get("ai_note") or ""),
             ))
 
@@ -661,7 +731,7 @@ def render_scorecard_tab(
     dashboard_data: Optional[Dict[str, Any]] = None,
     manager_data: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """Render the complete `채점 노트` tab cleanly inside `app.py`."""
+    """Render the complete `채점 노트` tab cleanly inside `app.py` with ZERO `%` figures."""
     norm_role = normalize_role(viewer_role)
     ep_doc = get_scorecard_epoch()
     has_epoch = float(ep_doc.get("epoch_ts") or 0.0) > 0.0
@@ -669,7 +739,7 @@ def render_scorecard_tab(
     st_mod.markdown(
         "<div class='section-intro'><div>"
         "<h2>OFFICIAL LEDGER · 채점 노트</h2>"
-        "<p>최초 공개된 1차 공식픽 기준으로 정규 90분 종료 즉시 투명하게 자동 채점됩니다.</p>"
+        "<p>경기 시작 시점 확정된 공식픽 기준으로 정규 90분 종료 즉시 투명하게 자동 채점됩니다.</p>"
         "</div></div>",
         unsafe_allow_html=True,
     )
@@ -707,21 +777,25 @@ def render_scorecard_tab(
     vis_tracks = ledger["visible_tracks"]
     tracks_map = ledger["tracks"]
 
-    # KPI Summary Cards
+    # KPI Summary Cards (Pure Hit/Graded Counts + Average Odds — ZERO `%`)
     cols = st_mod.columns(len(vis_tracks))
     for idx, tk in enumerate(vis_tracks):
         title_ko, _ = TRACK_TITLES[tk]
         sm = tracks_map[tk]["summary"]
         graded = sm["graded"]
         hits = sm["hits"]
-        main_txt = f"{sm['hit_rate_pct']:.1f}% ({hits}/{graded})" if graded > 0 else f"대기 {sm['pending']}건"
-        roi_part = f" · 평균 {sm['avg_odd']:.2f}배 · ROI {sm['roi_pct']:+.1f}%" if sm.get("roi_pct") is not None and sm.get("avg_odd") else ""
+        main_txt = f"적중 {hits} / {graded}경기" if graded > 0 else f"채점 대기 {sm['pending']}건"
+        odd_part = ""
+        if sm.get("avg_hit_odd"):
+            odd_part = f" · 적중평균 {sm['avg_hit_odd']:.2f}배"
+        elif sm.get("avg_odd"):
+            odd_part = f" · 평균 {sm['avg_odd']:.2f}배"
         push_part = f" · 적특 {sm['pushes']}건" if sm["pushes"] else ""
         cols[idx].markdown(
             f"<div class='vip-stat-card' style='padding:14px 16px;background:#0B0F19;border:1px solid #1E293B;border-radius:12px;'>"
             f"<div style='color:#94A3B8;font-size:12px;font-weight:700;'>{html.escape(title_ko)}</div>"
             f"<div style='font-size:20px;font-weight:900;color:#F8FAFC;margin:6px 0;'>{html.escape(main_txt)}</div>"
-            f"<div style='color:#64748B;font-size:12px;'>미적중 {sm['misses']}건{push_part} · 대기 {sm['pending']}건{html.escape(roi_part)}</div>"
+            f"<div style='color:#64748B;font-size:12px;'>미적중 {sm['misses']}건{push_part} · 대기 {sm['pending']}건{html.escape(odd_part)}</div>"
             f"</div>",
             unsafe_allow_html=True,
         )
@@ -763,18 +837,25 @@ def render_scorecard_tab(
             cards_html: List[str] = []
             for r in chunk:
                 st_c = r["status_code"]
+                is_inplay = bool(st_c == "PENDING" and r.get("live_display"))
                 if st_c == "HIT":
                     bd, bg, st_lbl = "#10B981", "rgba(16,185,129,0.15)", "적중 완료"
                 elif st_c == "MISS":
                     bd, bg, st_lbl = "#EF4444", "rgba(239,68,68,0.14)", "미적중"
                 elif st_c == "PUSH":
                     bd, bg, st_lbl = "#38BDF8", "rgba(56,189,248,0.14)", "적특·환급"
+                elif is_inplay:
+                    bd, bg, st_lbl = "#E5C158", "rgba(212,175,55,0.16)", "진행중 · 대기"
                 else:
                     bd, bg, st_lbl = "#F59E0B", "rgba(245,158,11,0.14)", "채점 대기"
 
                 odd_s = f" · {r['odd']:.2f}배" if r["odd"] > 1.0 else ""
-                prob_s = f" ({r['prob_pct']:.1f}%)" if r["prob_pct"] > 0 else ""
-                sc_disp = r["score"] if r["score"] else "대기"
+                sc_disp = (
+                    f"스코어 {r['score']}"
+                    if r["score"]
+                    else (r["live_display"] if r.get("live_display") else "스코어 대기")
+                )
+                sc_color = "#E5C158" if is_inplay else "#E2E8F0"
                 bdg_extra = (
                     f"<span style='color:#FBBF24;font-size:11.5px;margin-left:8px;'>[{html.escape(r['badge'])}]</span>"
                     if r.get("badge") else ""
@@ -788,14 +869,14 @@ def render_scorecard_tab(
                     f"<div style='color:#F8FAFC;font-size:15.5px;font-weight:800;margin-top:2px;'>"
                     f"{html.escape(r['home'])} vs {html.escape(r['away'])}</div></div>"
                     f"<div style='display:flex;align-items:center;gap:8px;'>"
-                    f"<span style='color:#E2E8F0;font-size:13.5px;font-weight:800;background:#111827;"
-                    f"border:1px solid #1E293B;padding:4px 10px;border-radius:7px;'>스코어 {html.escape(sc_disp)}</span>"
+                    f"<span style='color:{sc_color};font-size:13.5px;font-weight:800;background:#111827;"
+                    f"border:1px solid #1E293B;padding:4px 10px;border-radius:7px;'>{html.escape(sc_disp)}</span>"
                     f"<span style='background:{bg};color:{bd};border:1px solid {bd};padding:4px 11px;"
                     f"border-radius:999px;font-size:12px;font-weight:900;'>{st_lbl}</span>"
                     f"</div></div>"
                     f"<div style='margin-top:8px;padding-top:8px;border-top:1px solid #1E293B;"
                     f"display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;font-size:12.8px;'>"
-                    f"<div><span style='color:#38BDF8;font-weight:800;'>공식픽: {html.escape(r['pick'])}{odd_s}{prob_s}</span></div>"
+                    f"<div><span style='color:#38BDF8;font-weight:800;'>공식픽: {html.escape(r['pick'])}{odd_s}</span></div>"
                     f"<div style='color:#CBD5E1;font-size:12px;'>{html.escape(r['note'])}</div>"
                     f"</div></div>"
                 )

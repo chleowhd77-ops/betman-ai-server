@@ -23,6 +23,7 @@ import secrets
 import sqlite3
 import tempfile
 import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -143,6 +144,7 @@ AUTH_TOKEN_PATTERN = re.compile(r"^[A-Za-z0-9_-]{32,256}$")
 
 _STORAGE_LOCK = threading.RLock()
 _DB_INIT_DONE_FOR: Optional[Path] = None
+_LAST_EXPIRY_SWEEP_MONO: Dict[str, float] = {}
 _REMOTE_STORAGE_RESTORED: bool = False
 _REMOTE_STORAGE_NEEDS_INITIAL_SYNC: bool = False
 _REMOTE_STORAGE_VERIFIED: bool = False
@@ -179,7 +181,7 @@ def _private_setting(name: str) -> str:
 
 
 def get_db_path() -> Path:
-    configured = os.getenv("DJ_MEMBER_DB_PATH", "").strip()
+    configured = _private_setting("DJ_MEMBER_DB_PATH")
     if configured:
         return Path(configured).expanduser().resolve()
     persistent_candidate = DATA_DIR / "users.db"
@@ -424,11 +426,24 @@ def _supporter_expiry(
 
 
 def _expire_supporter_memberships(
-    conn: sqlite3.Connection, now: Optional[str] = None
+    conn: sqlite3.Connection,
+    now: Optional[str] = None,
+    *,
+    force: bool = False,
 ) -> List[str]:
+    db_key = str(get_db_path())
+    now_mono = time.monotonic()
+    if not force and now is None and (now_mono - _LAST_EXPIRY_SWEEP_MONO.get(db_key, 0.0)) < 60.0:
+        return []
+    _LAST_EXPIRY_SWEEP_MONO[db_key] = now_mono
+
     checked_at = now or utc_now()
-    conn.execute("UPDATE users SET role=? WHERE role='member'", (ROLE_FREE,))
-    conn.execute("UPDATE users SET role=? WHERE role='supporter'", (ROLE_PREMIUM,))
+    has_legacy_role = conn.execute(
+        "SELECT 1 FROM users WHERE role IN ('member', 'supporter') LIMIT 1"
+    ).fetchone()
+    if has_legacy_role:
+        conn.execute("UPDATE users SET role=? WHERE role='member'", (ROLE_FREE,))
+        conn.execute("UPDATE users SET role=? WHERE role='supporter'", (ROLE_PREMIUM,))
 
     expired = conn.execute(
         """
@@ -659,12 +674,20 @@ def _ensure_schema_on_conn(conn: sqlite3.Connection) -> None:
         if col_nm not in post_cols:
             conn.execute(f"ALTER TABLE posts ADD COLUMN {col_nm} {col_ddl}")
 
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_posts_cat_status_created ON posts(category, status, created_at DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_support_requests_status_created ON support_requests(status, created_at DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_member_inquiries_user_id ON member_inquiries(username COLLATE NOCASE, id DESC)")
+
     _migrate_legacy_users(conn)
-    _expire_supporter_memberships(conn)
+    _expire_supporter_memberships(conn, force=True)
 
 
 @contextmanager
-def _connect(*, ensure_init: bool = True) -> Iterator[sqlite3.Connection]:
+def _connect(
+    *,
+    ensure_init: bool = True,
+    sync_remote: bool = True,
+) -> Iterator[sqlite3.Connection]:
     global _DB_INIT_DONE_FOR
     db_path = get_db_path()
     if ensure_init and _DB_INIT_DONE_FOR != db_path:
@@ -673,20 +696,24 @@ def _connect(*, ensure_init: bool = True) -> Iterator[sqlite3.Connection]:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path), timeout=20.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 20000")
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA temp_store = MEMORY")
+    if not ensure_init:
+        conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA synchronous = NORMAL")
     committed_changes = False
     try:
         yield conn
         committed_changes = conn.total_changes > 0
-        conn.commit()
+        if committed_changes:
+            conn.commit()
     except Exception:
         conn.rollback()
         raise
     finally:
         conn.close()
-    if committed_changes and _member_s3_config():
+    if committed_changes and sync_remote and _member_s3_config():
         _sync_remote_member_db()
 
 
@@ -695,7 +722,7 @@ def init_member_db() -> None:
     _restore_remote_member_db()
     db_path = get_db_path()
     with _STORAGE_LOCK:
-        with _connect(ensure_init=False) as conn:
+        with _connect(ensure_init=False, sync_remote=False) as conn:
             _ensure_schema_on_conn(conn)
         _DB_INIT_DONE_FOR = db_path
     if _REMOTE_STORAGE_NEEDS_INITIAL_SYNC and _member_s3_config():
@@ -706,18 +733,24 @@ def init_member_db() -> None:
 # 4. User Registration, Login, Session Tokens & Role Administration
 # ---------------------------------------------------------------------------
 def register_user(username: str, password: str, display_name: str = "") -> Tuple[bool, str]:
-    if get_club_quota_status().get("is_closed"):
-        return False, "🔒 현재 D.J 프라이빗 클럽 정원 마감(비공개 잠금) 상태입니다. 결원 발생 시에만 가입이 열립니다."
     username = username.strip()
     display_name = (display_name or username).strip()[:30]
     if not USERNAME_PATTERN.fullmatch(username):
         return False, "아이디는 한글·영문·숫자·밑줄로 3~24자까지 입력해주세요."
     if len(password) < 8:
         return False, "비밀번호는 8자 이상으로 만들어주세요."
+    if get_club_quota_status().get("is_closed"):
+        return False, "🔒 현재 D.J 프라이빗 클럽 정원 마감(비공개 잠금) 상태입니다. 결원 발생 시에만 가입이 열립니다."
 
     password_hash, salt = hash_password(password)
     try:
         with _connect() as conn:
+            cfg_rows = {str(r["key"]): str(r["val"]) for r in conn.execute("SELECT key, val FROM club_settings").fetchall()}
+            mx = max(1, int(cfg_rows.get("max_members") or 500))
+            lk = str(cfg_rows.get("signup_locked") or "0") == "1"
+            tot = int(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0])
+            if lk or tot >= mx:
+                return False, "🔒 현재 D.J 프라이빗 클럽 정원 마감(비공개 잠금) 상태입니다. 결원 발생 시에만 가입이 열립니다."
             conn.execute(
                 """
                 INSERT INTO users
@@ -734,8 +767,10 @@ def register_user(username: str, password: str, display_name: str = "") -> Tuple
 
 
 def authenticate_user(username: str, password: str) -> Optional[Dict[str, Any]]:
-    with _connect() as conn:
-        _expire_supporter_memberships(conn)
+    upgraded_pw = False
+    expired_any = False
+    with _connect(sync_remote=False) as conn:
+        expired_any = bool(_expire_supporter_memberships(conn, force=True))
         row = conn.execute(
             "SELECT * FROM users WHERE username = ? COLLATE NOCASE", (username.strip(),)
         ).fetchone()
@@ -750,8 +785,9 @@ def authenticate_user(username: str, password: str) -> Optional[Dict[str, Any]]:
                 "UPDATE users SET password_hash=?, password_salt=? WHERE id=?",
                 (new_hash, new_salt, row["id"]),
             )
+            upgraded_pw = True
         conn.execute("UPDATE users SET last_login_at=? WHERE id=?", (utc_now(), row["id"]))
-        return {
+        user_dict = {
             "id": row["id"],
             "username": row["username"],
             "display_name": row["display_name"],
@@ -759,6 +795,9 @@ def authenticate_user(username: str, password: str) -> Optional[Dict[str, Any]]:
             "status": row["status"],
             "supporter_expires_at": row["supporter_expires_at"],
         }
+    if (upgraded_pw or expired_any) and _member_s3_config():
+        _sync_remote_member_db()
+    return user_dict
 
 
 def change_own_password(
@@ -868,33 +907,52 @@ def authenticate_session(token: str) -> Optional[Dict[str, Any]]:
     token = (token or "").strip()
     if not AUTH_TOKEN_PATTERN.fullmatch(token):
         return None
-    now = utc_now()
-    with _connect() as conn:
-        _expire_supporter_memberships(conn, now)
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.isoformat(timespec="seconds")
+    tok_hash = _session_token_hash(token)
+    expired_any = False
+    with _connect(sync_remote=False) as conn:
+        expired_any = bool(_expire_supporter_memberships(conn))
         row = conn.execute(
             """
-            SELECT u.id, u.username, u.display_name, u.role, u.status, u.supporter_expires_at
+            SELECT u.id, u.username, u.display_name, u.role, u.status, u.supporter_expires_at,
+                   s.last_seen_at
             FROM auth_sessions s
             JOIN users u ON u.id = s.user_id
             WHERE s.token_hash = ? AND s.revoked_at IS NULL
               AND s.expires_at > ? AND u.status = 'active'
             """,
-            (_session_token_hash(token), now),
+            (tok_hash, now),
         ).fetchone()
         if not row:
             return None
-        conn.execute(
-            "UPDATE auth_sessions SET last_seen_at=? WHERE token_hash=?",
-            (now, _session_token_hash(token)),
-        )
-    out = dict(row)
+        should_touch = True
+        raw_seen = str(row["last_seen_at"] or "").strip()
+        if raw_seen:
+            try:
+                seen_dt = datetime.fromisoformat(raw_seen.replace("Z", "+00:00"))
+                if seen_dt.tzinfo is None:
+                    seen_dt = seen_dt.replace(tzinfo=timezone.utc)
+                if (now_dt - seen_dt).total_seconds() < 900.0:
+                    should_touch = False
+            except ValueError:
+                pass
+        if should_touch:
+            conn.execute(
+                "UPDATE auth_sessions SET last_seen_at=? WHERE token_hash=?",
+                (now, tok_hash),
+            )
+    if expired_any and _member_s3_config():
+        _sync_remote_member_db()
+    out = {k: row[k] for k in ("id", "username", "display_name", "role", "status", "supporter_expires_at")}
     out["role"] = normalize_role(out.get("role"))
     return out
 
 
 def refresh_user_access(user_id: int) -> Optional[Dict[str, Any]]:
-    with _connect() as conn:
-        _expire_supporter_memberships(conn)
+    expired_any = False
+    with _connect(sync_remote=False) as conn:
+        expired_any = bool(_expire_supporter_memberships(conn))
         row = conn.execute(
             """
             SELECT id, username, display_name, role, status, supporter_expires_at
@@ -902,6 +960,8 @@ def refresh_user_access(user_id: int) -> Optional[Dict[str, Any]]:
             """,
             (int(user_id),),
         ).fetchone()
+    if expired_any and _member_s3_config():
+        _sync_remote_member_db()
     if not row:
         return None
     out = dict(row)
@@ -922,7 +982,7 @@ def revoke_login_session(token: str) -> None:
 
 def list_users() -> List[Dict[str, Any]]:
     with _connect() as conn:
-        _expire_supporter_memberships(conn)
+        _expire_supporter_memberships(conn, force=True)
         rows = conn.execute(
             """
             SELECT id, username, display_name, role, status, created_at, last_login_at,
@@ -958,7 +1018,7 @@ def bootstrap_admin(
         return False, "관리자 인증키가 일치하지 않습니다."
 
     with _connect() as conn:
-        _expire_supporter_memberships(conn)
+        _expire_supporter_memberships(conn, force=True)
         user = conn.execute(
             "SELECT id, username, status, role FROM users WHERE id=?", (int(user_id),)
         ).fetchone()
@@ -1050,10 +1110,16 @@ def set_user_status(actor_id: int, username: str, status: str) -> Tuple[bool, st
             ).fetchone()[0]
             if int(active_admins) <= 1:
                 return False, "마지막 정상 관리자 계정은 정지할 수 없습니다."
+        now = utc_now()
         conn.execute("UPDATE users SET status=? WHERE id=?", (status, target["id"]))
+        if status == "suspended":
+            conn.execute(
+                "UPDATE auth_sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL",
+                (now, int(target["id"])),
+            )
         conn.execute(
             "INSERT INTO audit_log(actor_id, action, target, created_at) VALUES(?, ?, ?, ?)",
-            (int(actor_id), "set_status", f"{username}:{status}", utc_now()),
+            (int(actor_id), "set_status", f"{username.strip()}:{status}", now),
         )
     return True, f"{username} 회원의 상태를 변경했습니다."
 
@@ -1107,7 +1173,7 @@ def create_post(
             return False, "지원하지 않는 사진 형식입니다."
 
     with _connect() as conn:
-        _expire_supporter_memberships(conn)
+        _expire_supporter_memberships(conn, force=True)
         user = conn.execute("SELECT role, status FROM users WHERE id=?", (int(author_id),)).fetchone()
         if not user or user["status"] != "active" or not can_write_board(user["role"]):
             return False, "결제회원·프리미엄회원 및 관리자만 글을 작성할 수 있습니다."
@@ -1407,7 +1473,7 @@ def request_supporter(
     safe_days = max(1, min(int(requested_days or 30), 3650))
 
     with _connect() as conn:
-        _expire_supporter_memberships(conn)
+        _expire_supporter_memberships(conn, force=True)
         user = conn.execute("SELECT role, status FROM users WHERE id=?", (int(user_id),)).fetchone()
         if not user or user["status"] != "active":
             return False, "정상 상태의 회원 계정을 찾지 못했습니다."
@@ -1462,7 +1528,7 @@ def review_support_request(
     if decision not in {"approved", "rejected"}:
         return False, "지원하지 않는 처리 방식입니다."
     with _connect() as conn:
-        _expire_supporter_memberships(conn)
+        _expire_supporter_memberships(conn, force=True)
         actor = conn.execute("SELECT role, status FROM users WHERE id=?", (int(actor_id),)).fetchone()
         if not actor or normalize_role(actor["role"]) != ROLE_ADMIN or actor["status"] != "active":
             return False, "관리자만 멤버십 확인 요청을 처리할 수 있습니다."
@@ -1546,22 +1612,27 @@ def create_member_inquiry(user_id: int, username: str, category: str, content: s
     if len(body) < 2:
         return False, "문의 내용을 2글자 이상 입력해 주세요."
     now_s = datetime.now(KST).strftime("%Y-%m-%d %H:%M")
+    clean_uname = str(username or "").strip()
     with _connect() as conn:
+        if user_id:
+            u_row = conn.execute("SELECT username FROM users WHERE id=?", (int(user_id),)).fetchone()
+            if u_row and u_row["username"]:
+                clean_uname = str(u_row["username"])
         conn.execute(
             """
             INSERT INTO member_inquiries (user_id, username, category, content, status, created_at)
             VALUES (?, ?, ?, ?, 'pending', ?)
             """,
-            (int(user_id or 0), str(username or "").strip(), str(category)[:40], body[:1500], now_s),
+            (int(user_id or 0), clean_uname, str(category)[:40], body[:1500], now_s),
         )
     return True, "1:1 비밀 문의가 등록되었습니다. 대표 관리자만 열람합니다."
 
 
 def list_member_inquiries(username: Optional[str] = None) -> List[Dict[str, Any]]:
-    with _connect() as conn:
+    with _connect(sync_remote=False) as conn:
         if username:
             rows = conn.execute(
-                "SELECT * FROM member_inquiries WHERE username=? ORDER BY id DESC LIMIT 30",
+                "SELECT * FROM member_inquiries WHERE username=? COLLATE NOCASE ORDER BY id DESC LIMIT 30",
                 (str(username).strip(),),
             ).fetchall()
         else:
@@ -1577,24 +1648,43 @@ def reply_member_inquiry(inquiry_id: int, reply_text: str) -> Tuple[bool, str]:
         return False, "답변을 입력해 주세요."
     now_s = datetime.now(KST).strftime("%Y-%m-%d %H:%M")
     with _connect() as conn:
-        conn.execute(
+        cur = conn.execute(
             "UPDATE member_inquiries SET admin_reply=?, status='answered', replied_at=? WHERE id=?",
             (rep[:1500], now_s, int(inquiry_id)),
         )
+        if cur.rowcount == 0:
+            return False, "해당 문의 내역을 찾지 못했습니다."
     return True, f"문의 #{inquiry_id} 답변 완료"
 
 
 def get_all_admin_user_notes() -> Dict[str, str]:
-    with _connect() as conn:
+    with _connect(sync_remote=False) as conn:
         rows = conn.execute("SELECT username, memo FROM admin_user_notes").fetchall()
-    return {str(r["username"]): str(r["memo"]) for r in rows if str(r["memo"]).strip()}
+    out: Dict[str, str] = {}
+    for r in rows:
+        memo_s = str(r["memo"] or "").strip()
+        if memo_s:
+            uname_s = str(r["username"])
+            out[uname_s] = memo_s
+            out.setdefault(uname_s.lower(), memo_s)
+    return out
 
 
 def set_admin_user_note(username: str, memo: str) -> Tuple[bool, str]:
     now_s = datetime.now(KST).strftime("%Y-%m-%d %H:%M")
+    target_u = str(username).strip()
+    clean_memo = str(memo or "").strip()[:400]
     with _connect() as conn:
-        conn.execute(
-            "INSERT OR REPLACE INTO admin_user_notes (username, memo, updated_at) VALUES (?, ?, ?)",
-            (str(username).strip(), str(memo or "").strip()[:400], now_s),
-        )
+        u_row = conn.execute(
+            "SELECT username FROM users WHERE username=? COLLATE NOCASE",
+            (target_u,),
+        ).fetchone()
+        if u_row and u_row["username"]:
+            target_u = str(u_row["username"])
+        conn.execute("DELETE FROM admin_user_notes WHERE username=? COLLATE NOCASE", (target_u,))
+        if clean_memo:
+            conn.execute(
+                "INSERT INTO admin_user_notes (username, memo, updated_at) VALUES (?, ?, ?)",
+                (target_u, clean_memo, now_s),
+            )
     return True, "고객 전담 메모 저장 완료"

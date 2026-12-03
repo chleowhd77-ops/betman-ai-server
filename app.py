@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
-"""D.J SPORTS ANALYTICS — Clean High-Speed Web Application (Streamlit VIP Lounge).
+"""D.J SPORTS ANALYTICS — Pure Football-Logic & 15s Live Web Application (Streamlit VIP Lounge).
 
 Clean modular replacement (File 8 of 8):
-- Zero legacy bridge dependencies (`hybrid_local_bridge`, `api_engine`, `scorecard_core`, etc. removed).
-- Imports ONLY the clean 7 modular files (`config`, `market_collector`, `collector`, `member_system`, `scorecard`).
-- Sub-millisecond `(mtime_ns, size)` in-memory JSON feed cache + built-in 20s silent fragment watcher.
+- Zero legacy bridge dependencies and ZERO percentage (`%`) badges, probability bars, 6-ticket mesh, or sub-picks.
+- Imports ONLY the clean modular files (`config`, `market_collector`, `collector`, `member_system`, `scorecard`).
+- Sub-millisecond `(mtime_ns, size)` in-memory JSON feed cache + built-in 15s silent real-time live watcher.
 - Displays ALL Betman markets without omission (`일반`, `±1`, `±2`, 2-way `±3.5`, multi-line `U/O`),
-  Betman handicap design-intent notes, real shooting/tactical match expanders, sudden lineup rotation alerts,
-  Owner's 6-Ticket Scenario Mesh, Toto 14 multi-plan markings, Scorecard, Proof Board, and Admin Center.
+  Betman handicap design-intent notes, real shooting/defensive/tactical match expanders, lineup rotation alerts,
+  Standalone Manager Picks (1~10), Toto 14 multi-plan markings, Scorecard, Proof Board, and Admin Center.
 """
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ from collector import (
     DASHBOARD_JSON_PATH,
     LIVE_SCORES_PATH,
     MANAGER_JSON_PATH,
+    run_live_cycle,
     run_master_cycle,
 )
 from config import DEFAULT_LOGO, KST, WORK_DIR
@@ -143,7 +144,7 @@ if _frag_decorator is not None:
         _supports_run_every = False
 
 if _frag_decorator is not None and _supports_run_every:
-    @_frag_decorator(run_every=timedelta(seconds=20))
+    @_frag_decorator(run_every=timedelta(seconds=15))
     def mount_silent_live_watcher() -> None:
         cur = _current_watch_signature()
         prev = st.session_state.get("_dj_watch_sig")
@@ -359,7 +360,8 @@ def inject_vip_lounge_css() -> None:
         }
         .market-table th { background: #0E1628; color: #94A3B8; font-weight: 800; }
         .market-table td.mk-lbl { text-align: left; color: #E5C158; font-weight: 800; width: 28%; }
-        .prob-bar-wrap { display: flex; height: 10px; border-radius: 999px; overflow: hidden; background: #111827; margin: 10px 0; }
+        .domain-chip-row { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 10px 0; }
+        .domain-chip { background: #0B1221; border: 1px solid #1E2D47; color: #CBD5E1; border-radius: 8px; padding: 3px 9px; font-size: 11.3px; font-weight: 700; }
         /* Toto14 */
         .vip-toto-summary {
             background: linear-gradient(135deg, rgba(212,175,55,0.14), rgba(12,18,32,0.96) 65%);
@@ -611,6 +613,41 @@ def _build_all_markets_table_html(card: Dict[str, Any]) -> str:
     return "<table class='market-table'><tbody>" + "".join(rows) + "</tbody></table>"
 
 
+def _strip_percent_tokens(text: Any) -> str:
+    """Guarantee zero `%` strings leak onto any UI badge, reason, or legacy cached note."""
+    s = str(text or "").strip()
+    if "%" not in s:
+        return s
+    s = re.sub(r"\s*·?\s*(?:적중확률|실전확률|순수확률\s*1위|확률)\s*[^\]·)]*?\d+(?:\.\d+)?%", "", s)
+    s = re.sub(r"\(\s*[+-]?\d+(?:\.\d+)?%[^)]*\)", "", s)
+    s = re.sub(r"[+-]?\d+(?:\.\d+)?%", "", s)
+    s = re.sub(r"\[\s*\]", "", s)
+    s = re.sub(r"\s*·\s*·\s*", " · ", s)
+    return re.sub(r"\s{2,}", " ", s).strip(" ·-")
+
+
+def _format_live_state_label(lv: Dict[str, Any]) -> Tuple[str, str, str]:
+    """Return `(score_display, status_label, status_color)` for active live or finished matches."""
+    raw_sc = str(lv.get("regulation_score") if lv.get("final") and lv.get("regulation_score") else (lv.get("score") or "0 : 0")).strip()
+    if ":" in raw_sc and " : " not in raw_sc:
+        raw_sc = raw_sc.replace(":", " : ")
+    if lv.get("final"):
+        return raw_sc, "경기 종료", "#94A3B8"
+    st_sh = str(lv.get("status") or "").upper()
+    el = lv.get("elapsed")
+    if st_sh == "HT":
+        return raw_sc, "🔴 LIVE · 하프타임", "#EF4444"
+    if st_sh == "1H":
+        return raw_sc, f"🔴 LIVE · 전반 {el or 1}분", "#EF4444"
+    if st_sh == "2H":
+        return raw_sc, f"🔴 LIVE · 후반 {el or 46}분", "#EF4444"
+    if st_sh in ("ET", "BT", "P"):
+        return raw_sc, f"🔴 LIVE · 연장({st_sh})", "#EF4444"
+    if el:
+        return raw_sc, f"🔴 LIVE · {el}분", "#EF4444"
+    return raw_sc, "🔴 LIVE · 진행중", "#EF4444"
+
+
 def render_proto_match_card(
     card: Dict[str, Any],
     live_scores: Dict[str, Any],
@@ -623,15 +660,14 @@ def render_proto_match_card(
     lg = str(card.get("league") or "축구")
     mid = str(card.get("id") or card.get("match_id") or "")
     ko_txt = _format_kickoff_short(card)
-    kts = parse_kst_timestamp(card.get("match_time") or card.get("time"))
-    is_closed = bool(kts is not None and kts <= time.time())
+    kts = card.get("kickoff_ts") or parse_kst_timestamp(card.get("match_time") or card.get("time"))
+    is_closed = bool(kts is not None and float(kts) <= time.time())
 
     lv = _resolve_live_info(card, live_scores)
-    if lv and (lv.get("is_live") or lv.get("final")) and lv.get("score"):
-        st_lbl = "종료" if lv.get("final") else f"LIVE {lv.get('elapsed') or ''}분"
-        st_color = "#94A3B8" if lv.get("final") else "#EF4444"
+    if lv and (lv.get("is_live") or lv.get("final")) and (lv.get("score") or lv.get("regulation_score")):
+        sc_disp, st_lbl, st_color = _format_live_state_label(lv)
         center_html = (
-            f"<div class='live-score-txt'>{html.escape(str(lv['score']))}</div>"
+            f"<div class='live-score-txt'>{html.escape(sc_disp)}</div>"
             f"<span style='color:{st_color};font-size:11px;font-weight:900;'>{html.escape(st_lbl)}</span>"
         )
     else:
@@ -647,35 +683,50 @@ def render_proto_match_card(
 
     top_cls = "match-card top3-glow" if highlight_top_rank else "match-card"
     top_chip = f"<span class='vip-gold-tag'>🏆 오늘의 TOP #{highlight_top_rank}</span>" if highlight_top_rank else ""
-    lu_chip = f"<span class='vip-subtle-tag'>{html.escape(str(card.get('lineup_verification_badge') or '🔮 예상 선발·전술 분석'))}</span>"
-    stat_chip = f"<span class='vip-ice-tag'>{html.escape(str(card.get('stat_badge') or ''))}</span>" if card.get("stat_badge") else ""
+    lu_txt = _strip_percent_tokens(card.get("lineup_verification_badge") or "🔮 예상 선발·전술 분석")
+    lu_chip = f"<span class='vip-subtle-tag'>{html.escape(lu_txt)}</span>"
+    st_b_clean = _strip_percent_tokens(card.get("stat_badge") or "")
+    stat_chip = f"<span class='vip-ice-tag'>{html.escape(st_b_clean)}</span>" if st_b_clean else ""
 
     alert_html = ""
     if card.get("sudden_lineup_alert"):
+        al_clean = _strip_percent_tokens(card["sudden_lineup_alert"])
         alert_html = (
             f"<div style='background:rgba(239,68,68,0.14);border:1px solid rgba(239,68,68,0.45);"
             f"color:#FCA5A5;border-radius:9px;padding:8px 12px;font-size:12.5px;font-weight:800;margin-bottom:10px;'>"
-            f"{html.escape(str(card['sudden_lineup_alert']))}</div>"
+            f"{html.escape(al_clean)}</div>"
         )
 
     mkt_tbl = _build_all_markets_table_html(card)
-    p1 = card.get("prob_1x2") or {"home": 36.0, "draw": 28.0, "away": 36.0}
-    ph, pd, pa = float(p1.get("home") or 36.0), float(p1.get("draw") or 28.0), float(p1.get("away") or 36.0)
+
+    # Render verified domain evidence chips (zero `%`!) instead of legacy probability bars
+    dom_chips: List[str] = []
+    for db_it in (card.get("domain_badges") or [])[:5]:
+        if not isinstance(db_it, dict):
+            continue
+        d_lbl = _strip_percent_tokens(db_it.get("label") or "")
+        d_det = _strip_percent_tokens(db_it.get("detail") or "")
+        if d_lbl and d_det:
+            dom_chips.append(
+                f"<span class='domain-chip'><span style='color:#E5C158;'>{html.escape(d_lbl)}</span> {html.escape(d_det)}</span>"
+            )
+    dom_row_html = f"<div class='domain-chip-row'>{''.join(dom_chips)}</div>" if dom_chips else ""
 
     pick_txt = card.get("prob_pick") or card.get("pick")
     odd_v = float(card.get("prob_odd") or card.get("odd") or 0.0)
-    prob_v = float(card.get("prob") or 0.0)
-    rsn_txt = str(card.get("reason") or card.get("pick_gate_reason") or "")
+    rsn_txt = _strip_percent_tokens(card.get("reason") or card.get("pick_gate_reason") or "")
+    exp_sc = str(card.get("expected_score") or "").strip()
 
     if pick_txt:
         odd_tag = f" · {odd_v:.2f}배" if odd_v > 1.0 else ""
+        right_tag = f"예상결 {html.escape(exp_sc)}" if exp_sc and exp_sc != "-" else "정석 타점 확정"
         pick_box_html = (
             f"<div style='background:linear-gradient(135deg,rgba(212,175,55,0.18),rgba(15,23,42,0.92));"
             f"border:1px solid rgba(212,175,55,0.48);border-radius:11px;padding:13px 16px;margin-top:8px;'>"
             f"<div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;'>"
-            f"<div><span style='color:#E5C158;font-size:12px;font-weight:900;'>📌 DJ 하이브리드 AI 공식픽</span>"
+            f"<div><span style='color:#E5C158;font-size:12px;font-weight:900;'>📌 DJ 순수 축구논리 공식픽</span>"
             f"<div style='color:#FFF3C4;font-size:18px;font-weight:900;margin-top:2px;'>{html.escape(str(pick_txt))}{odd_tag}</div></div>"
-            f"<span class='vip-gold-tag'>적중확률 {prob_v:.1f}%</span></div>"
+            f"<span class='vip-gold-tag'>{right_tag}</span></div>"
             f"<div style='color:#CBD5E1;font-size:12.6px;margin-top:8px;line-height:1.5;'>{html.escape(rsn_txt)}</div>"
             f"</div>"
         )
@@ -702,12 +753,7 @@ def render_proto_match_card(
         f"</div>"
         f"{alert_html}"
         f"{mkt_tbl}"
-        f"<div class='prob-bar-wrap'>"
-        f"<div style='width:{ph:.1f}%;background:#D4AF37;'></div>"
-        f"<div style='width:{pd:.1f}%;background:#475569;'></div>"
-        f"<div style='width:{pa:.1f}%;background:#38BDF8;'></div></div>"
-        f"<div style='display:flex;justify-content:space-between;font-size:11.5px;color:#94A3B8;margin-bottom:6px;'>"
-        f"<span>홈승 {ph:.1f}%</span><span>무 {pd:.1f}% (예상 {html.escape(str(card.get('expected_score') or '-'))})</span><span>원정승 {pa:.1f}%</span></div>"
+        f"{dom_row_html}"
         f"{pick_box_html}"
         f"</div>",
         unsafe_allow_html=True,
@@ -715,71 +761,69 @@ def render_proto_match_card(
 
     tsum = card.get("tactical_summary") or {}
     if any(tsum.get(k) is not None and tsum.get(k) != "" for k in ("home_sot", "away_sot", "home_formation", "away_formation")):
-        with st.expander(f"📊 {hm} vs {aw} · 실전 유효슈팅 · 전술 포메이션 정밀 지표", expanded=False):
+        with st.expander(f"📊 {hm} vs {aw} · 실전 유효슈팅 · 수비허용 · 전술 포메이션 정밀 지표", expanded=False):
             c1, c2, c3 = st.columns(3)
             hsot = f"{tsum['home_sot']:.1f}" if tsum.get("home_sot") is not None else "미수신"
             asot = f"{tsum['away_sot']:.1f}" if tsum.get("away_sot") is not None else "미수신"
             hbox = f"{tsum['home_insidebox']:.1f}" if tsum.get("home_insidebox") is not None else "-"
             abox = f"{tsum['away_insidebox']:.1f}" if tsum.get("away_insidebox") is not None else "-"
+            hsot_ag = f"{tsum['home_sot_against']:.1f}" if tsum.get("home_sot_against") is not None else "-"
+            asot_ag = f"{tsum['away_sot_against']:.1f}" if tsum.get("away_sot_against") is not None else "-"
             hxg = f"{tsum['home_xg']:.2f}" if tsum.get("home_xg") is not None else "-"
             axg = f"{tsum['away_xg']:.2f}" if tsum.get("away_xg") is not None else "-"
-            c1.metric("경기당 유효슈팅 (홈 : 원정)", f"{hsot} : {asot}", help=f"박스 내 슈팅 {hbox} : {abox}")
-            c2.metric("실전 기대득점 xG", f"{hxg} : {axg}", help=f"모델 기대득실 {card.get('lambda_home') or '-'} : {card.get('mu_away') or '-'}")
+            c1.metric(
+                "경기당 유효슈팅 (홈 : 원정)",
+                f"{hsot} : {asot}",
+                help=f"박스 내 슈팅 {hbox} : {abox} / 수비 허용 유효슈팅 {hsot_ag} : {asot_ag}",
+            )
+            c2.metric(
+                "실전 기대득점 xG",
+                f"{hxg} : {axg}",
+                help=f"종합 기대득실 {card.get('lambda_home') or '-'} : {card.get('mu_away') or '-'}",
+            )
             h_fm = tsum.get("home_formation") or "-"
             a_fm = tsum.get("away_formation") or "-"
-            c3.metric("주력 포메이션", f"{h_fm} vs {a_fm}", help=f"{tsum.get('home_style') or ''} / {tsum.get('away_style') or ''}")
+            c3.metric(
+                "주력·당일 포메이션",
+                f"{h_fm} vs {a_fm}",
+                help=f"{tsum.get('home_style') or ''} / {tsum.get('away_style') or ''}",
+            )
             if card.get("board_intent_ko"):
-                st.caption(f"🎯 **기준점 해독:** {card['board_intent_ko']}")
+                st.caption(f"🎯 **기준점 해독:** {_strip_percent_tokens(card['board_intent_ko'])}")
             shifts = [s for s in (tsum.get("home_shift"), tsum.get("away_shift")) if s]
             if shifts:
                 st.caption("⚡ **전술 변화 감지:** " + " / ".join(shifts))
+            extra_ctx = []
+            if tsum.get("home_rest_days") is not None or tsum.get("away_rest_days") is not None:
+                extra_ctx.append(f"휴식일 {tsum.get('home_rest_days') or '-'}일 vs {tsum.get('away_rest_days') or '-'}일")
+            if tsum.get("home_rotation") is not None or tsum.get("away_rotation") is not None:
+                extra_ctx.append(f"선발 교체인원 {tsum.get('home_rotation') if tsum.get('home_rotation') is not None else '-'}명 vs {tsum.get('away_rotation') if tsum.get('away_rotation') is not None else '-'}명")
+            if extra_ctx:
+                st.caption("🧭 **일정·로테이션 점검:** " + " · ".join(extra_ctx))
 
 
 def render_manager_section(
     manager_data: Dict[str, Any],
     viewer_role: str,
+    live_scores: Optional[Dict[str, Any]] = None,
 ) -> None:
     role = normalize_role(viewer_role)
     slate = list(manager_data.get("owner_private_slate") or [])
+    ls_map = live_scores if isinstance(live_scores, dict) else {}
 
     if role == ROLE_ADMIN:
         c_head, c_btn = st.columns([3, 1])
-        c_head.caption("대표님 전용 전체 꿀타점(최대 10선) · 보조 고배당(-3.5 등) 및 소액 6장 그물망 조합표가 모두 표시됩니다.")
+        c_head.caption("대표님 전용 순수 축구논리 단독 승부처(1~10선) · 언더/오버 완전 제외 · 억지 개수 채우기 없이 논리 완결 경기만 표시됩니다.")
         if c_btn.button("⚡ 실시간 수집·재분석", key="adm_run_master_now", type="primary", use_container_width=True):
-            with st.spinner("베트맨 전 마켓 + 해외 스탯·배당 실시간 분석 중..."):
+            with st.spinner("베트맨 전 마켓 + 해외 스탯·선발·배당흐름 실시간 재분석 중..."):
                 res = run_master_cycle(allow_network=True)
+                run_live_cycle(allow_network=True)
                 _FEED_MEM_CACHE.clear()
-            st.success(f"재분석 완료: 프로토 {res['proto_count']}경기 · 관리자 꿀타점 {res['manager_count']}경기")
+            st.success(f"재분석 완료: 프로토 {res['proto_count']}경기 · 관리자픽 {res['manager_count']}경기")
             st.rerun()
 
-        six_list = manager_data.get("six_ticket_guide") or []
-        if six_list:
-            rows_h = []
-            for t in six_list:
-                est_o = float(t.get("est_total_odds") or 1.0)
-                amt = int(min(100_000_000, round(400 * est_o)))
-                rows_h.append(
-                    f"<div style='display:flex;justify-content:space-between;align-items:center;padding:8px 12px;"
-                    f"margin:5px 0;background:rgba(15,23,42,0.86);border:1px solid rgba(212,175,55,0.32);"
-                    f"border-radius:9px;font-size:12.8px;color:#E2E8F0;flex-wrap:wrap;gap:6px;'>"
-                    f"<div><b style='color:#F3E5AB;'>{html.escape(str(t.get('ticket')))}</b> · "
-                    f"<span style='color:#94A3B8;'>고정축 {t.get('anchor_count')}경기</span> + {html.escape(str(t.get('swings')))}</div>"
-                    f"<div style='font-weight:800;color:#38BDF8;'>예상 {est_o:,.1f}배 "
-                    f"<span style='color:#6EE7B7;font-weight:600;'>(400원 → 약 {amt:,}원)</span></div></div>"
-                )
-            anc_names = html.escape(str(six_list[0].get("anchor_names") or ""))
-            st.markdown(
-                "<div style='margin:6px 0 18px 0;padding:16px 18px;background:linear-gradient(135deg,#0F172A 0%,#141E33 100%);"
-                "border:1px solid rgba(212,175,55,0.52);border-radius:14px;'>"
-                "<div style='font-size:15px;font-weight:900;color:#F3E5AB;margin-bottom:6px;'>"
-                "💎 대표님 전용 · 소액 6장 그물망 시나리오 조합표 (언오버 100% 제외 · 승/무/패/±핸디 무억제)</div>"
-                f"<div style='font-size:12.4px;color:#CBD5E1;margin-bottom:8px;'>📌 <b>고정축 공통마킹:</b> {anc_names}</div>"
-                + "".join(rows_h) + "</div>",
-                unsafe_allow_html=True,
-            )
-
     if not slate:
-        st.info("현재 수집자료와 배당 흐름 기준을 동시에 통과한 고배당 관리자 꿀타점이 없습니다. (억지 픽 생성 배제 · 대기 중)")
+        st.info("현재 전술·실전슈팅·선발·배당흐름 인과관계를 동시에 충족한 관리자픽이 없습니다. (억지 픽 생성 배제 · 대기 중)")
         return
 
     limit = 10 if role == ROLE_ADMIN else (2 if role == ROLE_PREMIUM else (1 if role == ROLE_TIER3 else 0))
@@ -792,25 +836,30 @@ def render_manager_section(
         tm = html.escape(_format_kickoff_short(p))
         pk = html.escape(str(p.get("raw_pick") or p.get("label") or "-"))
         od = float(p.get("odd") or p.get("decimal_odds") or 0.0)
-        pr = float(p.get("probability") or 0.0)
-        role_ko = html.escape(str(p.get("role_ko") or f"꿀타점 #{idx:02d}"))
-        stat_b = html.escape(str(p.get("stat_badge") or "양팀 실전스탯 검증"))
-        rsn = html.escape(str(p.get("reason") or p.get("precision_reason_ko") or ""))
+        role_ko = html.escape(_strip_percent_tokens(p.get("role_ko") or f"핵심 승부처 #{idx:02d}"))
+        stat_b = html.escape(_strip_percent_tokens(p.get("stat_badge") or "양팀 실전스탯 검증"))
+        rsn = html.escape(_strip_percent_tokens(p.get("reason") or p.get("precision_reason_ko") or ""))
+        lu_b = html.escape(_strip_percent_tokens(p.get("lineup_verification_badge") or ""))
 
-        sec_hp = p.get("secondary_honeypot")
-        sec_html = ""
-        if role == ROLE_ADMIN and isinstance(sec_hp, dict) and sec_hp.get("raw_pick"):
-            sec_html = (
-                f"<div style='margin-top:7px;font-size:12.3px;color:#7DD3FC;'>"
-                f"🔥 <b>상한 무억제 보조 고배당 타점:</b> {html.escape(str(sec_hp['raw_pick']))} "
-                f"({float(sec_hp.get('decimal_odds') or 0):.2f}배 · 확률 {float(sec_hp.get('model_prob') or 0)*100:.1f}%)</div>"
+        lv_m = _resolve_live_info(p, ls_map)
+        if lv_m and (lv_m.get("is_live") or lv_m.get("final")) and (lv_m.get("score") or lv_m.get("regulation_score")):
+            sc_m, st_m, col_m = _format_live_state_label(lv_m)
+            right_chip = (
+                f"<span style='background:rgba(15,23,42,0.9);border:1px solid {col_m};color:{col_m};"
+                f"padding:4px 11px;border-radius:999px;font-size:12px;font-weight:900;'>"
+                f"{html.escape(st_m)} · {html.escape(sc_m)}</span>"
+            )
+        else:
+            right_chip = (
+                f"<span class='vip-subtle-tag'>{lu_b}</span>"
+                if lu_b else "<span class='vip-gold-tag'>단독 주력 타점</span>"
             )
 
         st.markdown(
             f"<div class='vip-sniper-card' style='border-top:2px solid #D4AF37;'>"
             f"<div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;'>"
-            f"<div style='display:flex;gap:6px;align-items:center;'>"
-            f"<span class='vip-gold-tag'>HONEYPOT #{idx:02d} · {role_ko}</span>"
+            f"<div style='display:flex;gap:6px;align-items:center;flex-wrap:wrap;'>"
+            f"<span class='vip-gold-tag'>PICK #{idx:02d} · {role_ko}</span>"
             f"<span style='color:#94A3B8;font-size:12px;font-weight:700;'>{lg} · {tm}</span></div>"
             f"<span class='vip-ice-tag'>{stat_b}</span></div>"
             f"<div style='display:flex;align-items:center;gap:10px;margin:10px 0;'>"
@@ -819,10 +868,9 @@ def render_manager_section(
             f"{_logo_img_html(p.get('away_logo'), 32)}</div>"
             f"<div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;"
             f"background:#080C16;border:1px solid rgba(212,175,55,0.42);border-radius:10px;padding:11px 15px;'>"
-            f"<div><span style='color:#94A3B8;font-size:12px;'>실전 투자 타점</span>"
+            f"<div><span style='color:#94A3B8;font-size:12px;'>단독 승부 타점</span>"
             f"<div style='color:#FFF3C4;font-size:18px;font-weight:900;'>{pk} · {od:.2f}배</div></div>"
-            f"<span class='vip-gold-tag'>실전확률 {pr:.1f}%</span></div>"
-            f"{sec_html}"
+            f"{right_chip}</div>"
             f"<div style='color:#CBD5E1;font-size:12.6px;margin-top:9px;line-height:1.5;'>{rsn}</div>"
             f"</div>",
             unsafe_allow_html=True,
@@ -832,7 +880,7 @@ def render_manager_section(
         st.markdown(
             "<div class='vip-lock-card' style='text-align:center;'>"
             "<div style='color:#E5C158;font-size:11.5px;font-weight:900;'>VIP EXCLUSIVE #02</div>"
-            "<h4 style='color:#F8FAFC;margin:6px 0;'>🔒 관리자 고배당 2순위 꿀타점은 4차 VIP회원 전용입니다</h4>"
+            "<h4 style='color:#F8FAFC;margin:6px 0;'>🔒 관리자 고배당 2순위 승부처는 4차 VIP회원 전용입니다</h4>"
             "<p style='color:#94A3B8;font-size:12.5px;margin:0;'>좌측 사이드바에서 VIP 멤버십 업그레이드를 신청하실 수 있습니다.</p></div>",
             unsafe_allow_html=True,
         )
@@ -843,19 +891,21 @@ def render_toto14_section(
     active_role: str,
     has_full_toto: bool,
     toto_limit: Optional[int],
+    live_scores: Optional[Dict[str, Any]] = None,
 ) -> None:
+    ls_map = live_scores if isinstance(live_scores, dict) else {}
     rnds = [str(x.get("round_id") or "") for x in toto_rows if isinstance(x, dict) and x.get("round_id")]
     r_txt = f"제 {rnds[0]}회차 · " if rnds else ""
     is_vip = active_role in {ROLE_PREMIUM, ROLE_ADMIN}
 
     st.markdown(
-        f"<div class='section-intro'><div><h2>TOTO 14 · 축구토토 승무패 순수 확률 마킹</h2>"
-        f"<p>{html.escape(r_txt)}인위적 무승부 할당 없이 양 팀 전력·배당 기준선을 대조한 순수 최고확률 마킹입니다.</p></div></div>",
+        f"<div class='section-intro'><div><h2>TOTO 14 · 축구토토 승무패 14경기 정밀 마킹</h2>"
+        f"<p>{html.escape(r_txt)}인위적 무승부 할당 없이 양 팀 실전 전력·전술·배당 기준선을 대조한 순수 축구논리 마킹입니다.</p></div></div>",
         unsafe_allow_html=True,
     )
 
     if not toto_rows:
-        st.info("현재 발매 중인 축구토토 승무패 14경기 데이터가 없습니다.")
+        st.info("현재 발매 중인 축구토토 승무패 14경기 회차가 없습니다. (새 회차 발매 즉시 자동 수집·분석됩니다)")
         return
 
     vis_list = toto_rows[: int(toto_limit)] if (not has_full_toto and toto_limit is not None) else toto_rows
@@ -880,7 +930,7 @@ def render_toto14_section(
     comb_cnt = 2 ** len(swing_games)
     draw_cnt = sum(1 for x in vis_list if (x.get("primary_mark") or x.get("toto14_primary_mark")) == "무")
     plan_title = {
-        "1k": "1,000원 순수 최고확률 14단통 기본표",
+        "1k": "1,000원 순수 논리 14단통 기본표",
         "4k": "4,000원 초박빙 2복수 실속표",
         "8k": "8,000원 초박빙 3복수 방어표",
     }[plan_mode]
@@ -910,9 +960,6 @@ def render_toto14_section(
         lg = html.escape(str(it.get("league") or "축구"))
         tm = html.escape(str(it.get("time") or ""))
         pmk = str(it.get("primary_mark") or it.get("toto14_primary_mark") or "승")
-        p1 = it.get("prob_1x2") or {"home": 40.0, "draw": 28.0, "away": 32.0}
-        pw, pd_v, pl = float(p1.get("home") or 40.0), float(p1.get("draw") or 28.0), float(p1.get("away") or 32.0)
-        p_by_mk = {"승": pw, "무": pd_v, "패": pl}
 
         srk = int(it.get("swing_rank") or 0)
         use_multi = is_vip and (1 <= srk <= max_swings)
@@ -923,20 +970,28 @@ def render_toto14_section(
             if it.get("is_pillar")
             else (f"<span class='vip-gold-tag'>스윙 복수 #{srk} ({'+'.join(marks)})</span>" if use_multi else "<span class='vip-ice-tag'>단통 추천</span>")
         )
+        lv_t = _resolve_live_info(it, ls_map)
+        live_tag_html = ""
+        if lv_t and (lv_t.get("is_live") or lv_t.get("final")) and (lv_t.get("score") or lv_t.get("regulation_score")):
+            sc_t, st_t, col_t = _format_live_state_label(lv_t)
+            live_tag_html = f"<span style='color:{col_t};font-size:12px;font-weight:900;margin-left:8px;'>[{html.escape(st_t)} {html.escape(sc_t)}]</span>"
+
         boxes_html = "".join(
             f"<div class='vip-wdl-box {'primary' if mk == pmk else ('secondary' if mk in marks else '')}'>"
             f"<div style='font-size:15px;font-weight:900;'>{mk}</div>"
-            f"<div style='font-size:11.5px;margin-top:2px;'>{p_by_mk[mk]:.1f}%</div></div>"
+            f"<div style='font-size:11.2px;margin-top:2px;font-weight:700;'>"
+            f"{'주력 마킹' if mk == pmk else ('복수 방어' if mk in marks else '-')}</div></div>"
             for mk in ("승", "무", "패")
         )
+        rsn_t = html.escape(_strip_percent_tokens(it.get("reason_ko") or ""))
         st.markdown(
             f"<div class='vip-toto-card'>"
             f"<div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;'>"
             f"<div><span style='color:#E5C158;font-weight:900;font-size:13px;'>제 {gno:02d}경기</span> "
-            f"<span style='color:#94A3B8;font-size:12px;'>{lg} · {tm}</span></div>{chip}</div>"
+            f"<span style='color:#94A3B8;font-size:12px;'>{lg} · {tm}</span>{live_tag_html}</div>{chip}</div>"
             f"<div style='color:#F8FAFC;font-size:16.5px;font-weight:900;margin:6px 0;'>{hm} vs {aw}</div>"
-            f"{boxes_html}"
-            f"<div style='color:#94A3B8;font-size:12px;margin-top:8px;'>{html.escape(str(it.get('reason_ko') or ''))}</div>"
+            f"<div class='vip-wdl-grid'>{boxes_html}</div>"
+            f"<div style='color:#94A3B8;font-size:12px;margin-top:8px;'>{rsn_t}</div>"
             f"</div>",
             unsafe_allow_html=True,
         )
@@ -1333,11 +1388,16 @@ def main() -> None:
     top3_cards: List[Dict[str, Any]] = list(dashboard_data.get("top3") or [])
     toto14_rows: List[Dict[str, Any]] = list(dashboard_data.get("toto14") or [])
 
-    proto_ids = {str(c.get("id") or c.get("match_id") or "") for c in proto_cards if isinstance(c, dict)}
-    live_cnt = sum(
-        1 for k, v in live_scores.items()
-        if str(k) in proto_ids and isinstance(v, dict) and v.get("is_live") and not v.get("final")
-    )
+    live_seen_keys: set[str] = set()
+    for c_it in proto_cards + toto14_rows:
+        if not isinstance(c_it, dict):
+            continue
+        lv_it = _resolve_live_info(c_it, live_scores)
+        if lv_it and lv_it.get("is_live") and not lv_it.get("final"):
+            uk = str(lv_it.get("fixture_id") or c_it.get("id") or c_it.get("match_id") or "")
+            if uk:
+                live_seen_keys.add(uk)
+    live_cnt = len(live_seen_keys)
 
     logo_uri = image_data_uri(BRAND_LOGO_PATH)
     mark_html = (
@@ -1423,8 +1483,8 @@ def main() -> None:
         api_u = smeta.get("api_usage") or {}
         gen_t = str(smeta.get("generated_at") or "")[:19].replace("T", " ")
         st.caption(
-            f"시스템 연동 정상 · 엔진 `{smeta.get('engine_version') or 'v20'}` · "
-            f"프로토 {len(proto_cards)}경기 · 승무패 {len(toto14_rows)}경기 · "
+            f"시스템 연동 정상 · 엔진 `{smeta.get('engine_version') or 'dj_pure_football_logic_v21'}` · "
+            f"15초 실시간 LIVE 가동 · 프로토 {len(proto_cards)}경기 · 승무패 {len(toto14_rows)}경기 · "
             f"API 잔여 {api_u.get('remaining', '-')}회 · 최근 갱신 {gen_t}"
         )
 
@@ -1447,17 +1507,17 @@ def main() -> None:
     if "관리자픽" in tab_map:
         with tab_map["관리자픽"]:
             st.markdown(
-                "<div class='section-intro'><div><h2>관리자픽 · 고배당 실전 꿀타점</h2>"
-                "<p>언더/오버 100% 제외 · 베트맨 기준점 의도와 양 팀 유효슈팅·전술·해외배당이 완벽히 일치하는 승부처입니다.</p></div></div>",
+                "<div class='section-intro'><div><h2>관리자픽 · 순수 축구논리 고배당 승부처</h2>"
+                "<p>언더/오버 제외 · 베트맨 기준점 의도와 양 팀 실전 유효슈팅·전술 상성·선발·해외배당 흐름이 완벽히 일치하는 단독 승부처입니다.</p></div></div>",
                 unsafe_allow_html=True,
             )
-            render_manager_section(manager_data, active_role)
+            render_manager_section(manager_data, active_role, live_scores)
 
     # 2) 오늘의 TOP3 Tab
     with tab_map["오늘의 TOP3"]:
         st.markdown(
-            "<div class='section-intro'><div><h2>오늘의 TOP3 · DJ 하이브리드 AI 공식픽</h2>"
-            "<p>전 마켓(승무패 · ±핸디캡 · 언더/오버) 중 수집자료 완결도와 적중확률이 가장 높은 최상위 3선입니다.</p></div></div>",
+            "<div class='section-intro'><div><h2>오늘의 TOP3 · DJ 순수 축구논리 공식픽</h2>"
+            "<p>전 마켓(승무패 · ±핸디캡 · 언더/오버) 중 수집자료 완결도와 전술·기록 근거 합치도가 가장 확실한 최상위 3선입니다.</p></div></div>",
             unsafe_allow_html=True,
         )
         if not top3_cards:
@@ -1521,6 +1581,7 @@ def main() -> None:
                 active_role=active_role,
                 has_full_toto=bool(access.get("toto14_full")),
                 toto_limit=access.get("toto14_limit"),
+                live_scores=live_scores,
             )
 
     # 5) 채점 노트 Tab
