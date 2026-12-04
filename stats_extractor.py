@@ -307,24 +307,50 @@ class ApiSportsClient:
             "quota_exhausted": est_rem <= 50,
         }
 
+    def _record_daily_usage(self, rem_hdr: Optional[int], *, increment_call: bool = True) -> None:
+        day = self._today_utc()
+        inc = 1 if increment_call else 0
+        try:
+            with connect_sqlite(self.runtime_db, readonly=False) as wconn:
+                wconn.execute(
+                    "CREATE TABLE IF NOT EXISTS api_usage_daily ("
+                    "usage_day TEXT PRIMARY KEY, calls INTEGER DEFAULT 0, "
+                    "provider_remaining INTEGER, updated_at TEXT DEFAULT CURRENT_TIMESTAMP)"
+                )
+                wconn.execute(
+                    "INSERT INTO api_usage_daily (usage_day, calls, provider_remaining, updated_at) "
+                    "VALUES (?, ?, ?, CURRENT_TIMESTAMP) "
+                    "ON CONFLICT(usage_day) DO UPDATE SET "
+                    "calls = calls + ?, "
+                    "provider_remaining = COALESCE(excluded.provider_remaining, api_usage_daily.provider_remaining), "
+                    "updated_at = CURRENT_TIMESTAMP",
+                    (day, inc, rem_hdr, inc),
+                )
+                wconn.commit()
+        except Exception:
+            pass
+
     def _default_ttl_sec(self, path: str, params: Dict[str, Any], rows: Any) -> int:
         if path == "/fixtures" and "live" in params:
-            return 12
-        if isinstance(rows, list) and not rows:
-            return 300
-        if path in ("/fixtures/statistics", "/players/squads", "/coachs", "/teams", "/leagues"):
+            return 14
+        is_empty = isinstance(rows, list) and not rows
+        if path in ("/fixtures/statistics", "/players/squads", "/teams", "/leagues"):
             return 86400
-        if path == "/standings" or (path == "/fixtures" and any(k in params for k in ("last", "next", "h2h"))) or path == "/fixtures/headtohead":
-            return 21600
+        if path == "/coachs":
+            return 43200 if is_empty else 86400
+        if path == "/standings" or path == "/fixtures/headtohead":
+            return 43200 if is_empty else 43200
+        if path == "/fixtures" and any(k in params for k in ("last", "next", "h2h")):
+            return 21600 if is_empty else 43200
         if path == "/injuries":
             return 10800
         if path == "/fixtures" and "date" in params:
-            return 3600
+            return 10800 if is_empty else 21600
         if path == "/odds":
-            return 900
+            return 7200 if is_empty else 3600
         if path == "/fixtures/lineups":
-            return 600
-        return 300
+            return 600 if is_empty else 3600
+        return 3600
 
     def request(
         self,
@@ -339,7 +365,7 @@ class ApiSportsClient:
         req_key = json.dumps([norm_path, clean_params], sort_keys=True, ensure_ascii=True)
         now_ts = time.time()
 
-        # 1) Check unexpired `request_cache`
+        # 1) Check unexpired `request_cache` (preserving empty `[]` responses without re-fetching!)
         if self.runtime_db.is_file():
             try:
                 with connect_sqlite(self.runtime_db, readonly=True) as rconn:
@@ -351,18 +377,23 @@ class ApiSportsClient:
                         if row and row["body"] and float(row["expires"] or 0.0) > now_ts:
                             body = _json_loads(row["body"])
                             if isinstance(body, dict) and not body.get("errors"):
-                                return body.get("response") or []
+                                resp_rows = body.get("response")
+                                return resp_rows if isinstance(resp_rows, list) else []
             except Exception:
                 pass
 
         if not self.allow_network:
             return None
 
-        # 2) Enforce daily quota reserve so 15s live score & lineup watchers never starve
+        # 2) Strict Hard Quota Reserve (`OR` brake!) so 15s live scores & Confirmed XI watchers NEVER starve
         q_stat = self.get_quota_status()
         is_live_purpose = purpose in ("live", "score", "lineup")
-        min_rem_needed = 30 if is_live_purpose else API_LIVE_RESERVE
-        if q_stat["remaining"] <= min_rem_needed and q_stat["calls_used"] >= API_ANALYSIS_SOFT_LIMIT and not is_live_purpose:
+        live_vault = min(max(int(API_LIVE_RESERVE or 1500), 1000), 1800)
+        min_rem_needed = 10 if purpose in ("live", "score") else (60 if purpose == "lineup" else live_vault)
+        soft_cap = max(int(API_ANALYSIS_SOFT_LIMIT or 5700), API_DAILY_TOTAL_LIMIT - live_vault)
+        if q_stat["remaining"] <= min_rem_needed:
+            return None
+        if not is_live_purpose and q_stat["calls_used"] >= soft_cap:
             return None
 
         # 3) Pace & execute HTTP call
@@ -381,17 +412,27 @@ class ApiSportsClient:
                 timeout=8,
             )
             self._last_req_ts = time.monotonic()
+            rem_hdr = _si(resp.headers.get("x-ratelimit-requests-remaining"))
+            if resp.status_code == 429:
+                if rem_hdr == 0:
+                    self._record_daily_usage(0, increment_call=False)
+                return None
             if resp.status_code != 200:
                 return None
             payload = resp.json()
-            if not isinstance(payload, dict) or payload.get("errors"):
+            if not isinstance(payload, dict):
                 return None
-            rows = payload.get("response") or []
-            rem_hdr = _si(resp.headers.get("x-ratelimit-requests-remaining"))
+            if payload.get("errors"):
+                err_txt = json.dumps(payload.get("errors"), ensure_ascii=False).lower()
+                if rem_hdr == 0 or any(k in err_txt for k in ("limit", "request", "quota", "plan")):
+                    self._record_daily_usage(rem_hdr if rem_hdr is not None else 0, increment_call=False)
+                return None
+            rows = payload.get("response")
+            if not isinstance(rows, list):
+                rows = []
             ttl = ttl_override if ttl_override is not None else self._default_ttl_sec(norm_path, clean_params, rows)
 
             try:
-                day = self._today_utc()
                 with connect_sqlite(self.runtime_db, readonly=False) as wconn:
                     wconn.execute(
                         "CREATE TABLE IF NOT EXISTS request_cache ("
@@ -401,23 +442,10 @@ class ApiSportsClient:
                         "INSERT OR REPLACE INTO request_cache (key, body, expires, lease) VALUES (?, ?, ?, 0)",
                         (req_key, json.dumps(payload, ensure_ascii=False), time.time() + ttl),
                     )
-                    wconn.execute(
-                        "CREATE TABLE IF NOT EXISTS api_usage_daily ("
-                        "usage_day TEXT PRIMARY KEY, calls INTEGER DEFAULT 0, "
-                        "provider_remaining INTEGER, updated_at TEXT DEFAULT CURRENT_TIMESTAMP)"
-                    )
-                    wconn.execute(
-                        "INSERT INTO api_usage_daily (usage_day, calls, provider_remaining, updated_at) "
-                        "VALUES (?, 1, ?, CURRENT_TIMESTAMP) "
-                        "ON CONFLICT(usage_day) DO UPDATE SET "
-                        "calls = calls + 1, "
-                        "provider_remaining = COALESCE(excluded.provider_remaining, api_usage_daily.provider_remaining), "
-                        "updated_at = CURRENT_TIMESTAMP",
-                        (day, rem_hdr),
-                    )
                     wconn.commit()
             except Exception:
                 pass
+            self._record_daily_usage(rem_hdr, increment_call=True)
             return rows
         except Exception:
             return None
@@ -941,13 +969,14 @@ def build_team_deep_profile(
     tid = _si(team_id, 0) or 0
     fx_raw: Any = None
     if tid > 0:
-        fx_raw = (
-            store.get_general(f"recent_fixtures_v22_{tid}", max_age_hours=18.0)
-            or store.get_request_cached("/fixtures", {"team": tid, "last": 10})
-        )
-        if (not isinstance(fx_raw, list) or len(fx_raw) < 3) and client is not None and client.allow_network:
-            fetched_fx = client.request("/fixtures", {"team": tid, "last": 10}, purpose="analysis")
-            if fetched_fx:
+        fx_raw = store.get_general(f"recent_fixtures_v22_{tid}", max_age_hours=24.0)
+        if fx_raw is None:
+            fx_raw = store.get_request_cached("/fixtures", {"team": tid, "last": 10})
+            if isinstance(fx_raw, list):
+                store.set_general(f"recent_fixtures_v22_{tid}", fx_raw)
+        if fx_raw is None and client is not None and client.allow_network:
+            fetched_fx = client.request("/fixtures", {"team": tid, "last": 10}, purpose="analysis", ttl_override=43200)
+            if isinstance(fetched_fx, list):
                 store.set_general(f"recent_fixtures_v22_{tid}", fetched_fx)
                 fx_raw = fetched_fx
 
@@ -1075,14 +1104,16 @@ def build_team_deep_profile(
         gf = m["home_goals"] if is_h else m["away_goals"]
         ga = m["away_goals"] if is_h else m["home_goals"]
 
-        raw_rows = (
-            store.get_general(f"completed_fixture_stats_v22_{fid}")
-            or store.get_request_cached("/fixtures/statistics", {"fixture": fid})
-        )
-        if not raw_rows and len(per_match_stats) < 6 and client is not None and client.allow_network and tid > 0:
-            raw_rows = client.request("/fixtures/statistics", {"fixture": fid}, purpose="analysis", ttl_override=86400)
-            if raw_rows:
+        raw_rows = store.get_general(f"completed_fixture_stats_v22_{fid}")
+        if raw_rows is None:
+            raw_rows = store.get_request_cached("/fixtures/statistics", {"fixture": fid})
+            if isinstance(raw_rows, list):
                 store.set_general(f"completed_fixture_stats_v22_{fid}", raw_rows)
+        if raw_rows is None and len(per_match_stats) < 6 and client is not None and client.allow_network and tid > 0:
+            fetched_st = client.request("/fixtures/statistics", {"fixture": fid}, purpose="analysis", ttl_override=86400 * 7)
+            if isinstance(fetched_st, list):
+                raw_rows = fetched_st
+                store.set_general(f"completed_fixture_stats_v22_{fid}", fetched_st)
 
         own_st: Dict[str, float] = {}
         opp_st: Dict[str, float] = {}
@@ -1100,13 +1131,14 @@ def build_team_deep_profile(
         if own_st:
             per_match_stats.append({"fid": fid, "gf": gf, "ga": ga, "own": own_st, "opp": opp_st})
 
-        lu_past = (
-            store.get_general(f"lineups_v22_detailed_{fid}")
-            or store.get_request_cached("/fixtures/lineups", {"fixture": fid})
-        )
-        if not lu_past and m_idx < 5 and past_lineup_samples < 4 and client is not None and client.allow_network and tid > 0:
-            fetched_lu_past = client.request("/fixtures/lineups", {"fixture": fid}, purpose="analysis", ttl_override=86400)
-            if fetched_lu_past:
+        lu_past = store.get_general(f"lineups_v22_detailed_{fid}")
+        if lu_past is None:
+            lu_past = store.get_request_cached("/fixtures/lineups", {"fixture": fid})
+            if isinstance(lu_past, list):
+                store.set_general(f"lineups_v22_detailed_{fid}", lu_past)
+        if lu_past is None and m_idx < 5 and past_lineup_samples < 4 and client is not None and client.allow_network and tid > 0:
+            fetched_lu_past = client.request("/fixtures/lineups", {"fixture": fid}, purpose="analysis", ttl_override=86400 * 7)
+            if isinstance(fetched_lu_past, list):
                 lu_past = fetched_lu_past
                 store.set_general(f"lineups_v22_detailed_{fid}", fetched_lu_past)
 
@@ -1170,12 +1202,12 @@ def build_team_deep_profile(
     # 3) Tactical Formation, Coach Bounce & Formation Shift Detection
     coach_info: Optional[Dict[str, Any]] = None
     if tid > 0:
-        coach_info = store.get_general(f"coach_v22_{tid}", max_age_hours=72.0)
-        if not coach_info:
+        coach_info = store.get_general(f"coach_v22_{tid}", max_age_hours=96.0)
+        if coach_info is None:
             raw_coach = store.get_request_cached("/coachs", {"team": tid})
-            if not raw_coach and client is not None and client.allow_network:
-                raw_coach = client.request("/coachs", {"team": tid}, purpose="analysis")
-            if raw_coach:
+            if raw_coach is None and client is not None and client.allow_network:
+                raw_coach = client.request("/coachs", {"team": tid}, purpose="analysis", ttl_override=86400 * 3)
+            if isinstance(raw_coach, list):
                 coach_info = {"is_new_manager": _check_recent_coach_change(raw_coach, kickoff_ts)}
                 store.set_general(f"coach_v22_{tid}", coach_info)
     is_new_manager = _check_recent_coach_change(coach_info, kickoff_ts)
@@ -1236,14 +1268,16 @@ def build_team_deep_profile(
     days_until_next: Optional[float] = None
     next_is_cup_or_intl = False
     if tid > 0 and kickoff_ts and kickoff_ts > time.time() - 7200:
-        nf_rows = (
-            store.get_general(f"next_fixtures_v22_{tid}", max_age_hours=12.0)
-            or store.get_request_cached("/fixtures", {"team": tid, "next": 3})
-        )
-        if not nf_rows and client is not None and client.allow_network:
-            nf_rows = client.request("/fixtures", {"team": tid, "next": 3}, purpose="analysis")
-            if nf_rows:
+        nf_rows = store.get_general(f"next_fixtures_v22_{tid}", max_age_hours=18.0)
+        if nf_rows is None:
+            nf_rows = store.get_request_cached("/fixtures", {"team": tid, "next": 3})
+            if isinstance(nf_rows, list):
                 store.set_general(f"next_fixtures_v22_{tid}", nf_rows)
+        if nf_rows is None and client is not None and client.allow_network:
+            fetched_nf = client.request("/fixtures", {"team": tid, "next": 3}, purpose="analysis", ttl_override=43200)
+            if isinstance(fetched_nf, list):
+                nf_rows = fetched_nf
+                store.set_general(f"next_fixtures_v22_{tid}", fetched_nf)
         if isinstance(nf_rows, list):
             future_cands: List[Tuple[float, Dict[str, Any]]] = []
             for nfx in nf_rows:
@@ -1479,13 +1513,19 @@ def _resolve_standings_pair(
         if s_try < 2020:
             continue
         ckey = f"standings_v22_{lid}_{s_try}"
-        cached_map = store.get_general(ckey, max_age_hours=12.0)
-        if isinstance(cached_map, dict) and cached_map:
-            table_map = cached_map
-            break
+        cached_map = store.get_general(ckey, max_age_hours=24.0)
+        if isinstance(cached_map, dict):
+            if cached_map.get("_empty"):
+                continue
+            if cached_map:
+                table_map = cached_map
+                break
         raw_st = store.get_request_cached("/standings", {"league": lid, "season": s_try})
-        if not raw_st and client is not None and client.allow_network:
-            raw_st = client.request("/standings", {"league": lid, "season": s_try}, purpose="analysis")
+        if raw_st is None and client is not None and client.allow_network:
+            raw_st = client.request("/standings", {"league": lid, "season": s_try}, purpose="analysis", ttl_override=43200)
+        if isinstance(raw_st, list) and not raw_st:
+            store.set_general(ckey, {"_empty": True})
+            continue
         if isinstance(raw_st, list) and raw_st:
             parsed_map: Dict[str, Dict[str, Any]] = {}
             for l_entry in raw_st:
@@ -1525,20 +1565,26 @@ def _resolve_fixture_injuries(
     away_id: Optional[int],
     store: RuntimeCacheStore,
     client: Optional[ApiSportsClient] = None,
+    *,
+    kickoff_ts: Optional[float] = None,
 ) -> Tuple[Any, Any, bool]:
     """Fetch `/injuries` for `fixture_id`, cleanly separating confirmed absences from minor Questionable knocks."""
     fid = _si(fixture_id, 0) or 0
     if fid <= 0:
         return None, None, False
 
+    mins_to_ko = ((kickoff_ts - time.time()) / 60.0) if kickoff_ts else 999.0
+    max_age_h = 3.0 if (-30.0 <= mins_to_ko <= 360.0) else 12.0
+    ttl_inj = 10800 if (-30.0 <= mins_to_ko <= 360.0) else 43200
+
     ckey = f"injuries_v22_{fid}"
-    cached_inj = store.get_general(ckey, max_age_hours=6.0)
+    cached_inj = store.get_general(ckey, max_age_hours=max_age_h)
     if isinstance(cached_inj, dict) and cached_inj.get("observed"):
         return cached_inj.get("home"), cached_inj.get("away"), True
 
     raw_inj = store.get_request_cached("/injuries", {"fixture": fid})
-    if raw_inj is None and client is not None and client.allow_network:
-        raw_inj = client.request("/injuries", {"fixture": fid}, purpose="analysis", ttl_override=10800)
+    if raw_inj is None and client is not None and client.allow_network and mins_to_ko > -15.0:
+        raw_inj = client.request("/injuries", {"fixture": fid}, purpose="analysis", ttl_override=ttl_inj)
 
     if isinstance(raw_inj, list):
         h_recs: List[Dict[str, str]] = []
@@ -1653,7 +1699,7 @@ def resolve_fixture_identity(
                 st_obj["logo"] = resolve_team_logo(ko_nm, st_obj["id"], sv.get("logo"), league_ko)
 
     dkey = shared_dossier_cache_key(home_ko, away_ko, kts, raw_t)
-    cached_ident = store.get_general(f"fixture_ident_v22_{dkey}", max_age_hours=12.0)
+    cached_ident = store.get_general(f"fixture_ident_v22_{dkey}", max_age_hours=24.0)
     if not isinstance(cached_ident, dict):
         cached_ident = {}
 
@@ -1685,14 +1731,16 @@ def resolve_fixture_identity(
             if dk in seen_dk:
                 continue
             seen_dk.add(dk)
-            board = (
-                store.get_general(f"fixtures_by_date_v22_{dk}", max_age_hours=6.0)
-                or store.get_request_cached("/fixtures", {"date": dk})
-            )
-            if not board and client is not None and client.allow_network:
-                board = client.request("/fixtures", {"date": dk}, purpose="analysis")
-                if board:
+            board = store.get_general(f"fixtures_by_date_v22_{dk}", max_age_hours=12.0)
+            if board is None:
+                board = store.get_request_cached("/fixtures", {"date": dk})
+                if isinstance(board, list):
                     store.set_general(f"fixtures_by_date_v22_{dk}", board)
+            if board is None and client is not None and client.allow_network:
+                fetched_bd = client.request("/fixtures", {"date": dk}, purpose="analysis", ttl_override=21600)
+                if isinstance(fetched_bd, list):
+                    board = fetched_bd
+                    store.set_general(f"fixtures_by_date_v22_{dk}", fetched_bd)
             for fx in (board or []):
                 if not isinstance(fx, dict):
                     continue
@@ -1776,16 +1824,35 @@ def resolve_fixture_identity(
             aid = int(sr_a["id"])
             api_a_logo = str(sr_a.get("logo") or api_a_logo or "")
 
-    # Refresh referee if within 3 hours of kickoff and referee was not yet assigned on earlier date board
-    if fid > 0 and not board_referee and kts and -3600.0 <= (kts - time.time()) <= 10800.0:
+    # Refresh referee at most once within 2h of kickoff if not yet assigned on date board
+    if (
+        fid > 0
+        and not board_referee
+        and not cached_ident.get("ref_checked")
+        and kts
+        and 0.0 <= (kts - time.time()) <= 7200.0
+    ):
         fx_single = store.get_request_cached("/fixtures", {"id": fid})
         if fx_single is None and client is not None and client.allow_network:
-            fx_single = client.request("/fixtures", {"id": fid}, purpose="analysis", ttl_override=1800)
-        if isinstance(fx_single, list) and fx_single and isinstance(fx_single[0], dict):
-            fxi0 = fx_single[0].get("fixture") or {}
-            ref_now = str(fxi0.get("referee") or "").strip()
-            if ref_now:
-                board_referee = ref_now
+            fx_single = client.request("/fixtures", {"id": fid}, purpose="analysis", ttl_override=10800)
+        if isinstance(fx_single, list):
+            if fx_single and isinstance(fx_single[0], dict):
+                fxi0 = fx_single[0].get("fixture") or {}
+                ref_now = str(fxi0.get("referee") or "").strip()
+                if ref_now:
+                    board_referee = ref_now
+            store.set_general(f"fixture_ident_v22_{dkey}", {
+                "fixture_id": fid,
+                "home_id": hid,
+                "away_id": aid,
+                "league_id": lid,
+                "season": season,
+                "referee": board_referee,
+                "venue": board_venue,
+                "home_logo": api_h_logo,
+                "away_logo": api_a_logo,
+                "ref_checked": True,
+            })
 
     h_logo = resolve_team_logo(home_ko, hid, api_h_logo or h_stat.get("logo"), league_ko)
     a_logo = resolve_team_logo(away_ko, aid, api_a_logo or a_stat.get("logo"), league_ko)
@@ -1821,12 +1888,13 @@ def _extract_h2h_summary(
 
     lo_id, hi_id = min(hid, aid), max(hid, aid)
     ckey = f"h2h_raw_v22_{lo_id}_{hi_id}"
-    raw_rows = (
-        store.get_general(ckey, max_age_hours=48.0)
-        or store.get_request_cached("/fixtures/headtohead", {"h2h": f"{hid}-{aid}"})
-    )
+    raw_rows = store.get_general(ckey, max_age_hours=72.0)
+    if raw_rows is None:
+        raw_rows = store.get_request_cached("/fixtures/headtohead", {"h2h": f"{hid}-{aid}"})
+        if isinstance(raw_rows, list):
+            store.set_general(ckey, raw_rows)
     if raw_rows is None and client is not None and client.allow_network:
-        raw_rows = client.request("/fixtures/headtohead", {"h2h": f"{hid}-{aid}"}, purpose="analysis")
+        raw_rows = client.request("/fixtures/headtohead", {"h2h": f"{hid}-{aid}"}, purpose="analysis", ttl_override=86400 * 2)
         if isinstance(raw_rows, list):
             store.set_general(ckey, raw_rows)
 
@@ -1884,7 +1952,20 @@ def extract_match_dossier(
     own_store = store is None
     st = store or RuntimeCacheStore()
     try:
-        ident = resolve_fixture_identity(match, st, client=client, smart_map=smart_map)
+        # Imminent-Match & Toto-14 Quota Priority Guard:
+        # When daily remaining quota enters conservation band (`<= 2,700`), defer cold network fetches
+        # for distant matches (`> 30h` away) so today's fixtures, Toto 14, and Live Scores NEVER starve!
+        eff_client = client
+        if client is not None and client.allow_network:
+            raw_ko_ts = parse_kst_timestamp(match.get("match_time") or match.get("time"))
+            hrs_to_ko = ((raw_ko_ts - time.time()) / 3600.0) if raw_ko_ts is not None else 12.0
+            is_toto14_item = str(match.get("id") or "").startswith("G011_") or bool(match.get("toto_match_id"))
+            q_rem = client.get_quota_status()["remaining"]
+            live_vault = min(max(int(API_LIVE_RESERVE or 1500), 1000), 1800)
+            if q_rem <= live_vault or (q_rem <= live_vault + 1200 and hrs_to_ko > 30.0 and not is_toto14_item):
+                eff_client = None
+
+        ident = resolve_fixture_identity(match, st, client=eff_client, smart_map=smart_map)
         fid = ident["fixture_id"]
         hid = ident["home_id"]
         aid = ident["away_id"]
@@ -1897,14 +1978,14 @@ def extract_match_dossier(
         is_cup_intl = is_cup_or_international(lid, league_ko)
 
         home_st, away_st = _resolve_standings_pair(
-            lid, season, hid, aid, is_cup_intl, st, client=client
+            lid, season, hid, aid, is_cup_intl, st, client=eff_client
         )
 
         home_inj, away_inj, injuries_observed = _resolve_fixture_injuries(
-            fid, hid, aid, st, client=client
+            fid, hid, aid, st, client=eff_client, kickoff_ts=kts
         )
 
-        # Official lineups (poll T-70m through live play so T-4m or just-started games never miss Confirmed XI!)
+        # Official lineups (uses `client` directly with `purpose="lineup"` so Confirmed XI works even in reserve mode!)
         lu_ev: Dict[str, Any] = {}
         if fid:
             cached_lu = st.get_general(f"lineups_v22_detailed_{fid}", max_age_hours=12.0)
@@ -1912,8 +1993,8 @@ def extract_match_dossier(
                 lu_ev = cached_lu
             if (not lu_ev or not lu_ev.get("confirmed")) and client is not None and client.allow_network and kts:
                 mins_left = (kts - time.time()) / 60.0
-                if -120.0 <= mins_left <= 70.0:
-                    lu_rows = client.request("/fixtures/lineups", {"fixture": fid}, purpose="lineup", ttl_override=120)
+                if -90.0 <= mins_left <= 65.0:
+                    lu_rows = client.request("/fixtures/lineups", {"fixture": fid}, purpose="lineup", ttl_override=180)
                     if isinstance(lu_rows, list) and len(lu_rows) >= 1:
                         built_lu: Dict[str, Any] = {"confirmed": False, "partial_confirmed": False, "details": {}}
                         teams_with_11 = 0
@@ -1951,7 +2032,7 @@ def extract_match_dossier(
             injuries_side=home_inj,
             official_lineups=lu_ev,
             store=st,
-            client=client,
+            client=eff_client,
         )
         away_prof = build_team_deep_profile(
             side="away",
@@ -1964,10 +2045,10 @@ def extract_match_dossier(
             injuries_side=away_inj,
             official_lineups=lu_ev,
             store=st,
-            client=client,
+            client=eff_client,
         )
 
-        h2h_sum = _extract_h2h_summary(hid, aid, kts, st, client=client)
+        h2h_sum = _extract_h2h_summary(hid, aid, kts, st, client=eff_client)
 
         # Overseas Odds & Opening -> Latest Movement Tracking (Clean v22 snapshots)
         ov_open: Optional[Dict[str, Any]] = None
@@ -1985,22 +2066,37 @@ def extract_match_dossier(
                     st.set_general(f"world_market_open_v22_{fid}", wm_latest_cached)
 
             mins_to_ko = ((kts - time.time()) / 60.0) if kts else 999.0
-            refresh_age_limit = 300.0 if (0.0 <= mins_to_ko <= 75.0) else 900.0
+            if mins_to_ko > 720.0:
+                refresh_age_limit = 21600.0  # >12h away: every 6 hours
+            elif mins_to_ko > 180.0:
+                refresh_age_limit = 10800.0  # 3h~12h away: every 3 hours
+            elif mins_to_ko > 60.0:
+                refresh_age_limit = 2700.0   # 1h~3h away: every 45 minutes
+            else:
+                refresh_age_limit = 900.0    # Final 60m before kickoff: every 15 minutes
+
+            _, probe_age_sec = st.get_general_with_age(f"world_market_probe_v22_{fid}")
+            empty_probe_cooldown = 3600.0 if mins_to_ko <= 180.0 else 10800.0
+            recently_probed_empty = bool(ov_last is None and probe_age_sec is not None and probe_age_sec < empty_probe_cooldown)
+
             needs_fresh_odds = (
-                ov_last is None
-                or (
-                    client is not None
-                    and client.allow_network
-                    and mins_to_ko > -5.0
-                    and (wm_age_sec is None or wm_age_sec >= refresh_age_limit)
+                mins_to_ko > -5.0
+                and not recently_probed_empty
+                and (
+                    ov_last is None
+                    or (
+                        eff_client is not None
+                        and eff_client.allow_network
+                        and (wm_age_sec is None or wm_age_sec >= refresh_age_limit)
+                    )
                 )
             )
             if needs_fresh_odds:
                 raw_odds = st.get_request_cached("/odds", {"fixture": fid}, allow_expired=False)
-                if not raw_odds and client is not None and client.allow_network:
-                    ttl_o = 300 if (0.0 <= mins_to_ko <= 75.0) else 900
-                    raw_odds = client.request("/odds", {"fixture": fid}, purpose="analysis", ttl_override=ttl_o)
-                if raw_odds:
+                if raw_odds is None and eff_client is not None and eff_client.allow_network:
+                    ttl_o = int(refresh_age_limit)
+                    raw_odds = eff_client.request("/odds", {"fixture": fid}, purpose="analysis", ttl_override=ttl_o)
+                if isinstance(raw_odds, list):
                     parsed_ov = parse_overseas_odds_response(raw_odds)
                     if (
                         parsed_ov.get("1x2")
@@ -2013,6 +2109,8 @@ def extract_match_dossier(
                             ov_open = parsed_ov
                         st.set_general(f"world_market_v22_{fid}", parsed_ov)
                         ov_last = parsed_ov
+                    else:
+                        st.set_general(f"world_market_probe_v22_{fid}", {"empty": True})
 
         ov_summary = summarize_overseas_market(ov_open, ov_last)
 
@@ -2203,7 +2301,7 @@ def fetch_live_and_finished_scores(
                 out[parsed["fixture_id"]] = parsed
 
     missing_ids = [fid for fid in clean_ids if fid not in out]
-    batch_ttl = max(15, int(ttl_override)) if not use_live_feed_first else max(25, int(ttl_override))
+    batch_ttl = max(20, int(ttl_override)) if not use_live_feed_first else max(75, int(ttl_override))
     for start in range(0, len(missing_ids), 20):
         chunk = missing_ids[start : start + 20]
         rows = client.request(

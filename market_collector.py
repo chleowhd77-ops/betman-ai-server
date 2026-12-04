@@ -179,11 +179,7 @@ def _get_decoded_html(session: requests.Session, url: str, **kwargs: Any) -> str
 
 
 _AUX_LINE_SKIP_RE = re.compile(
-    r"전반|후반|연장|승부차기|홀짝|홀/짝|\bsum\b|핸디캡\s*외|1h|2h|odd/even|oddeven",
-    re.IGNORECASE,
-)
-_AUX_BADGE_CLASS_RE = re.compile(
-    r'class=["\'][^"\']*\b(oe|sm|fh|sh|et|s1|s2)\b[^"\']*["\']',
+    r"전반|후반|연장|승부차기|홀짝|홀/짝|\bsum\b|핸디캡\s*외|\b1h\b|\b2h\b|odd/even|oddeven",
     re.IGNORECASE,
 )
 _ODD_EVEN_CELL_TOKEN_RE = re.compile(r"(?:^|\s)(?:홀|짝|SUM|홀짝)(?:\s|$)", re.IGNORECASE)
@@ -401,22 +397,25 @@ def parse_wisetoto_proto_html(html_text: str, game_year: str) -> List[Dict[str, 
     for ul in all_uls:
         if not re.search(r'class=["\'][^"\']*\ba3\s+sc\b', ul):
             continue
-        if re.search(r'class=["\'][^"\']*\bd5\b', ul):
-            continue
-        if _AUX_BADGE_CLASS_RE.search(ul):
-            continue
 
         no = re.findall(r'class=["\'][^"\']*\ba1\b[^"\']*["\'][^>]*>\s*(\d+)\s*<', ul)
         tm = re.findall(r'class=["\'][^"\']*\ba2\b[^"\']*["\'][^>]*>([^<]+)<', ul)
         lg = re.findall(r'class=["\'][^"\']*\ba4\b[^"\']*["\'][^>]*>([^<]+)<', ul)
-        ln_matches = re.findall(r'class=["\'][^"\']*\b(hm|hp|un)\b[^"\']*["\'][^>]*>([^<]*)<', ul)
-        ts = re.findall(r"tr\(\s*'(\d+)',\s*'(\d+)',\s*'([^']+)',\s*'([ha])'\s*\)[\"'][^>]*>([^<]+)<", ul)
+        ln_matches = re.findall(
+            r'class=["\'][^"\']*\b(hm|hp|un|sm|oe|fh|sh)\b[^"\']*["\'][^>]*>([^<]*)<',
+            ul,
+            flags=re.IGNORECASE,
+        )
+        ts = re.findall(
+            r"tr\(\s*'(\d+)'\s*,\s*'(\d+)'\s*,\s*'([^']+)'\s*,\s*'([ha])'\s*\)[^<>]*>([^<]+)<",
+            ul,
+        )
         if not (no and tm and len(ts) >= 2):
             continue
 
-        ln_cls = ln_matches[0][0] if ln_matches else ""
+        ln_cls = (ln_matches[0][0] if ln_matches else "").lower()
         lt = html.unescape(ln_matches[0][1] if ln_matches else "").strip()
-        if _AUX_LINE_SKIP_RE.search(lt):
+        if ln_cls in ("sm", "oe", "fh", "sh") or _AUX_LINE_SKIP_RE.search(lt):
             continue
 
         hi = next((t for t in ts if t[3] == "h"), ts[0])
@@ -426,12 +425,14 @@ def parse_wisetoto_proto_html(html_text: str, game_year: str) -> List[Dict[str, 
         if not hn or not an:
             continue
 
-        # Inspect `rs(...)` quotes first so auxiliary rows (Odd/Even `e`, half-time `hf == 'y'`) NEVER create/pollute records
+        lgs = re.sub(r"\s+", "", html.unescape(lg[0] if lg else "축구"))
+
+        # Inspect `rs(...)` quotes first: preserves `s1`/`d5` Single 1X2 rows while blocking Odd/Even & Half-Time (`hf == 'y'`)
         rm: Dict[Tuple[str, str, str], float] = {}
         has_any_rs = False
         has_aux_rs = False
         for c, u, h, hf, v in re.findall(
-            r"rs\([^)]*'sc'\s*,\s*'([wdl])'\s*,\s*'([^']*)'\s*,\s*'([^']*)'\s*,\s*'([yn])'\s*\)[\"'][^>]*>([0-9.]+)<",
+            r"rs\([^)]*'sc'\s*,\s*'([wdl])'\s*,\s*'([^']*)'\s*,\s*'([^']*)'\s*,\s*'([yn])'\s*\)[^<>]*>(?:\s*<[^>]+>\s*)*\s*([0-9]+(?:\.[0-9]+)?)",
             ul,
         ):
             has_any_rs = True
@@ -449,7 +450,11 @@ def parse_wisetoto_proto_html(html_text: str, game_year: str) -> List[Dict[str, 
         closed_cells: Dict[str, float] = {}
         has_odd_even_text = False
         if not has_any_rs:
-            if _AUX_LINE_SKIP_RE.search(re.sub(r"<[^>]+>", " ", html.unescape(ul))):
+            visible_non_team = re.sub(r"<[^>]+>", " ", html.unescape(ul))
+            for safe_tok in (hn, an, lgs):
+                if safe_tok:
+                    visible_non_team = visible_non_team.replace(safe_tok, " ")
+            if _AUX_LINE_SKIP_RE.search(visible_non_team):
                 continue
             for cell_cls, ch_key in (("a5", "w"), ("a6", "d"), ("a7", "l")):
                 m_cell = re.search(
@@ -471,7 +476,6 @@ def parse_wisetoto_proto_html(html_text: str, game_year: str) -> List[Dict[str, 
         dt = _format_wisetoto_dt(tm[0], game_year, has_december_in_round=has_dec)
         gk = (hi[2], hn, an)
         if gk not in gm:
-            lgs = re.sub(r"\s+", "", html.unescape(lg[0] if lg else "축구"))
             gm[gk] = {
                 **dict.fromkeys(base_nulls),
                 "id": no[0],
@@ -499,11 +503,11 @@ def parse_wisetoto_proto_html(html_text: str, game_year: str) -> List[Dict[str, 
                 oh = _valid_odd(closed_cells.get("w"))
                 od = _valid_odd(closed_cells.get("d"))
                 oa = _valid_odd(closed_cells.get("l"))
-                if od is None and (oh is not None and oa is not None) and abs(oh - oa) <= 0.15 and 1.70 <= oh <= 1.98:
+                # Closed soccer 1X2 ALWAYS has all 3 quotes (`승/무/패`), whereas closed SUM/홀짝 is 2-way (`od is None`)
+                if not (oh is not None and od is not None and oa is not None):
                     continue
-            if oh or oa:
-                if rec["odd_h"] is None or (str(no[0]).isdigit() and str(rec["id"]).isdigit() and int(no[0]) <= int(rec["id"])):
-                    rec["id"] = no[0]
+            if oh and oa:
+                rec["id"] = no[0]
                 rec["odd_h"], rec["odd_d"], rec["odd_a"] = oh, od, oa
 
         elif is_hcap_row:
@@ -1214,8 +1218,16 @@ def analyze_betman_board(bm: Dict[str, Any]) -> Dict[str, Any]:
             tot_intent_ko += f" · 베트맨 언더 배당하락({un_drift:+.2f})"
 
     has_1x2 = len(odds_1x2) >= 2
+    complete_1x2 = len(odds_1x2) == 3
     has_hcap = len(hcap_by_line) >= 1
     has_totals = len(tot_by_line) >= 1
+
+    od_draw = odds_1x2.get("draw", 0.0)
+    fav_side_1x2 = "home" if (oh > 1.0 and oa > 1.0 and oh < oa) else ("away" if (oh > 1.0 and oa > 1.0 and oa < oh) else "neutral")
+    fav_odd_1x2 = min(oh, oa) if (oh > 1.0 and oa > 1.0) else (oh or oa or 0.0)
+    dog_odd_1x2 = max(oh, oa) if (oh > 1.0 and oa > 1.0) else 0.0
+    odds_gap_1x2 = round(abs(oa - oh), 3) if (oh > 1.0 and oa > 1.0) else 0.0
+    is_tight_1x2_balance = bool(oh > 1.0 and oa > 1.0 and odds_gap_1x2 <= 0.55 and fav_odd_1x2 >= 2.05)
 
     margin_structure = {
         "home_minus1_win_odd": h1_home_odd or None,
@@ -1224,11 +1236,18 @@ def analyze_betman_board(bm: Dict[str, Any]) -> Dict[str, Any]:
         "away_minus1_win_odd": p1_away_odd or None,
         "away_exact1_draw_odd": p1_draw_odd or None,
         "home_plus1_shield_odd": p1_home_odd or None,
+        "fav_side_1x2": fav_side_1x2,
+        "fav_odd_1x2": fav_odd_1x2 or None,
+        "dog_odd_1x2": dog_odd_1x2 or None,
+        "draw_odd_1x2": od_draw or None,
+        "odds_gap_1x2": odds_gap_1x2,
     }
 
     return {
         "regime": regime,
         "board_fav": board_fav,
+        "complete_1x2": complete_1x2,
+        "is_tight_1x2_balance": is_tight_1x2_balance,
         "intent_ko": intent_ko,
         "odds_1x2": odds_1x2,
         "fair_1x2": fair_1x2,

@@ -251,6 +251,15 @@ def synthesize_evidence_and_distribution(
         "stage3": [],  # 공·수 슈팅 품질 · 골키퍼 선방 · 상대 반격 저항력
         "stage4": [],  # 베트맨 기준점 개설 의도 · 해외 1X2/아시안/유러피언/언오버 배당 흐름
     }
+    stage_notes_by_side: Dict[str, Dict[str, List[str]]] = {
+        s_k: {"stage1": [], "stage2": [], "stage3": [], "stage4": []}
+        for s_k in ("home", "away", "draw", "over", "under")
+    }
+
+    def _add_stage_note(stg_k: str, side_k: str, note_txt: str) -> None:
+        stage_notes[stg_k].append(note_txt)
+        if side_k in stage_notes_by_side:
+            stage_notes_by_side[side_k][stg_k].append(note_txt)
     blowout_force: Dict[str, int] = {"home": 0, "away": 0}
     tight_guard: Dict[str, int] = {"home": 0, "away": 0}
     scoring_resistance: Dict[str, int] = {"home": 0, "away": 0}
@@ -296,7 +305,7 @@ def synthesize_evidence_and_distribution(
         fav_nm = home_ko if fav_sd == "home" else away_ko
         comp_kind = "컵·대륙대회 체급 우위" if is_cup_intl else "고유 전력 체급 우위"
         pro_signals[fav_sd].append(f"{fav_nm} {comp_kind}({h.get('tier', 0.8):.2f}:{a.get('tier', 0.8):.2f})")
-        stage_notes["stage1"].append(f"{fav_nm}의 {comp_kind}")
+        _add_stage_note("stage1", fav_sd, f"{fav_nm}의 {comp_kind}")
         _badge("tier", "전력·체급", fav_sd, f"{h.get('tier', 0.8):.2f} vs {a.get('tier', 0.8):.2f}")
         if abs(tier_gap) >= 0.13:
             blowout_force[fav_sd] += 2
@@ -310,10 +319,11 @@ def synthesize_evidence_and_distribution(
             sd = "home" if ppg_gap > 0 else "away"
             nm = home_ko if sd == "home" else away_ko
             pro_signals[sd].append(f"{nm} 최근 흐름 우위(경기당 승점 {h_ppg:.1f}:{a_ppg:.1f})")
-            stage_notes["stage1"].append(f"{nm} 최근 5경기 승점 흐름({h_ppg:.1f}:{a_ppg:.1f}) 우세")
+            _add_stage_note("stage1", sd, f"{nm} 최근 5경기 승점 흐름({h_ppg:.1f}:{a_ppg:.1f}) 우세")
             _badge("form", "최근흐름", sd, f"{h.get('form_str') or '-'} vs {a.get('form_str') or '-'}")
         elif abs(ppg_gap) <= 0.22:
             pro_signals["draw"].append(f"양 팀 최근 승점 흐름 백중({h_ppg:.1f}:{a_ppg:.1f})")
+            _add_stage_note("stage1", "draw", f"양 팀 최근 5경기 승점 흐름({h_ppg:.1f}:{a_ppg:.1f}) 백중")
 
     h_oadj, a_oadj = h.get("opp_adj_goal_diff"), a.get("opp_adj_goal_diff")
     if h_oadj is not None and a_oadj is not None:
@@ -332,25 +342,26 @@ def synthesize_evidence_and_distribution(
             sd = "home" if rk_h < rk_a else "away"
             nm = home_ko if sd == "home" else away_ko
             pro_signals[sd].append(f"{nm} 리그 순위 우위({rk_h}위 vs {rk_a}위)")
-            stage_notes["stage1"].append(f"리그 순위 격차({rk_h}위 vs {rk_a}위)")
+            _add_stage_note("stage1", sd, f"{nm} 리그 순위 우위({rk_h}위 vs {rk_a}위)")
             _badge("rank", "리그순위", sd, f"{rk_h}위 vs {rk_a}위")
             if gd_h is not None and gd_a is not None and abs(int(gd_h) - int(gd_a)) >= 14:
                 blowout_force[sd] += 1
         elif abs(rk_h - rk_a) <= 2:
             pro_signals["draw"].append(f"인접 순위 맞대결 접전({rk_h}위 vs {rk_a}위)")
+            _add_stage_note("stage1", "draw", f"인접 순위 맞대결({rk_h}위 vs {rk_a}위) 팽팽")
 
         mot_h, mot_a = str(h.get("motivation") or "NORMAL"), str(a.get("motivation") or "NORMAL")
         if mot_h in ("TITLE_PROMOTION", "SURVIVAL") and mot_a == "MIDTABLE":
             lam *= 1.05
             mot_lbl = "선두·승격 경쟁" if mot_h == "TITLE_PROMOTION" else "강등권 잔류 사투"
             pro_signals["home"].append(f"{home_ko} {mot_lbl} 절실함 우위(상대 중위권)")
-            stage_notes["stage1"].append(f"{home_ko}의 {mot_lbl} 동기부여 우위")
+            _add_stage_note("stage1", "home", f"{home_ko}의 {mot_lbl} 동기부여 우위")
             upset_catalyst["home"] += 1
         elif mot_a in ("TITLE_PROMOTION", "SURVIVAL") and mot_h == "MIDTABLE":
             mu *= 1.05
             mot_lbl = "선두·승격 경쟁" if mot_a == "TITLE_PROMOTION" else "강등권 잔류 사투"
             pro_signals["away"].append(f"{away_ko} {mot_lbl} 절실함 우위(상대 중위권)")
-            stage_notes["stage1"].append(f"{away_ko}의 {mot_lbl} 동기부여 우위")
+            _add_stage_note("stage1", "away", f"{away_ko}의 {mot_lbl} 동기부여 우위")
             upset_catalyst["away"] += 1
 
     # H2H & 14-day immediate rematch
@@ -365,14 +376,15 @@ def synthesize_evidence_and_distribution(
                     lam += 0.14
                     blowout_force["home"] += 2
                     pro_signals["home"].append(f"직전 리턴매치 {home_ko} 완승 흐름({lsc})")
-                    stage_notes["stage1"].append(f"2주 내 직전 맞대결({lsc}) 완승 기세")
+                    _add_stage_note("stage1", "home", f"2주 내 직전 맞대결({lsc}) {home_ko} 완승 기세")
                 elif la - lh >= 2:
                     mu += 0.14
                     blowout_force["away"] += 2
                     pro_signals["away"].append(f"직전 리턴매치 {away_ko} 완승 흐름({lsc})")
-                    stage_notes["stage1"].append(f"2주 내 직전 맞대결({lsc}) 원정 완승 기세")
+                    _add_stage_note("stage1", "away", f"2주 내 직전 맞대결({lsc}) {away_ko} 원정 완승 기세")
                 elif lh == la:
                     pro_signals["draw"].append(f"직전 리턴매치 무승부 팽팽({lsc})")
+                    _add_stage_note("stage1", "draw", f"2주 내 직전 맞대결({lsc}) 무승부 백중")
             except Exception:
                 pass
         if tot_h2h >= 3:
@@ -409,7 +421,7 @@ def synthesize_evidence_and_distribution(
                 defensive_breakdown[sd] += 1
                 upset_catalyst[opp] += 1
                 pro_signals[opp].append(f"{nm} 단기 휴식({prof.get('rest_days')}일) 체력 열세")
-                stage_notes["stage1"].append(f"{nm} 단기 일정 체력 부담({prof.get('rest_days')}일 휴식)")
+                _add_stage_note("stage1", opp, f"{nm} 단기 일정 체력 부담({prof.get('rest_days')}일 휴식)")
 
         if (
             not prof.get("confirmed_xi")
@@ -420,7 +432,7 @@ def synthesize_evidence_and_distribution(
             tight_guard[sd] += 1
             upset_catalyst[opp] += 1
             pro_signals[opp].append(f"{nm} 차기 컵·대륙대회({prof.get('days_until_next')}일 후) 체력 분배 변수")
-            stage_notes["stage1"].append(f"{nm} 차기 컵대회 대비 로테이션·체력 안배 필요성")
+            _add_stage_note("stage1", opp, f"{nm} 차기 컵대회 대비 로테이션·체력 안배 변수")
 
     if env.get("bad_weather"):
         lam *= 0.92
@@ -459,7 +471,7 @@ def synthesize_evidence_and_distribution(
             dis_nm = away_ko if rot_diff > 0 else home_ko
             adv_nm = home_ko if rot_diff > 0 else away_ko
             pro_signals[adv_sd].append(f"확정 선발 주전 가동률 우위({adv_nm} {min(int(h_rot), int(a_rot))}명 vs {dis_nm} {max(int(h_rot), int(a_rot))}명 교체)")
-            stage_notes["stage2"].append(f"{dis_nm} 대거 로테이션({max(int(h_rot), int(a_rot))}명 교체) 대비 {adv_nm} 주전 유지 우위")
+            _add_stage_note("stage2", adv_sd, f"{dis_nm} 대거 로테이션({max(int(h_rot), int(a_rot))}명 교체) 대비 {adv_nm} 주전 유지 우위")
             upset_catalyst[adv_sd] += 3
             _badge("lineup", "확정선발비교", adv_sd, f"교체 {h_rot}명 vs {a_rot}명")
         else:
@@ -468,10 +480,10 @@ def synthesize_evidence_and_distribution(
                 dp_sd = "home" if tier_gap > 0 else "away"
                 dp_nm = home_ko if dp_sd == "home" else away_ko
                 pro_signals[dp_sd].append(f"양 팀 로테이션 속 {dp_nm} 스쿼드 백업 체급 우위")
-                stage_notes["stage2"].append(f"양 팀 로테이션({h_rot}명·{a_rot}명) 속 {dp_nm} 백업 전력 우세")
+                _add_stage_note("stage2", dp_sd, f"양 팀 로테이션({h_rot}명·{a_rot}명) 속 {dp_nm} 백업 전력 우세")
             else:
                 pro_signals["draw"].append(f"양 팀 동시 대거 로테이션({h_rot}명 vs {a_rot}명)")
-                stage_notes["stage2"].append(f"양 팀 동시 로테이션({h_rot}명·{a_rot}명) 접전")
+                _add_stage_note("stage2", "draw", f"양 팀 동시 로테이션({h_rot}명·{a_rot}명) 접전")
             _badge("lineup", "확정선발비교", "draw", f"양팀 교체 {h_rot}명 vs {a_rot}명")
     else:
         for sd, prof, nm in (("home", h, home_ko), ("away", a, away_ko)):
@@ -490,7 +502,7 @@ def synthesize_evidence_and_distribution(
                 defensive_breakdown[sd] += 1
                 upset_catalyst[opp] += 3
                 pro_signals[opp].append(f"{nm} 확정 선발 대거 로테이션({rcnt}명 교체) 전력 반감")
-                stage_notes["stage2"].append(f"{nm} 대거 로테이션({rcnt}명 교체)으로 정배 결정력 반감")
+                _add_stage_note("stage2", opp, f"{nm} 대거 로테이션({rcnt}명 교체) 전력 반감")
                 _badge("lineup", "확정선발", opp, f"{nm} {rcnt}명 로테이션")
             elif prof.get("moderate_rotation"):
                 rcnt = int(prof.get("rotation_count") or 3)
@@ -501,10 +513,10 @@ def synthesize_evidence_and_distribution(
                 tight_guard[sd] += 1
                 upset_catalyst[opp] += 1
                 pro_signals[opp].append(f"{nm} 선발 부분 로테이션({rcnt}명 교체)")
-                stage_notes["stage2"].append(f"{nm} 부분 로테이션({rcnt}명 교체)")
+                _add_stage_note("stage2", opp, f"{nm} 선발 부분 로테이션({rcnt}명 교체)")
             elif prof.get("confirmed_xi") and (prof.get("rotation_count") is not None and int(prof["rotation_count"]) <= 2):
                 pro_signals[sd].append(f"{nm} 주전 베스트11 총출동")
-                stage_notes["stage2"].append(f"{nm} 주전 베스트11 가동")
+                _add_stage_note("stage2", sd, f"{nm} 주전 베스트11 가동")
                 scoring_resistance[sd] += 1
 
     # Ace striker, key injuries, new manager bounce, formation shifts & 4-way tactical style clash
@@ -520,7 +532,7 @@ def synthesize_evidence_and_distribution(
             upset_catalyst[opp] += 1
             ace_lbl = f"({prof['ace_name']})" if prof.get("ace_name") else ""
             pro_signals[opp].append(f"{nm} 핵심 주포{ace_lbl} 결장 결정력 누수")
-            stage_notes["stage2"].append(f"{nm} 핵심 주포{ace_lbl} 결장")
+            _add_stage_note("stage2", opp, f"{nm} 핵심 주포{ace_lbl} 결장 공백")
 
         key_inj = int(prof.get("key_injuries_count") or 0)
         tot_inj = int(prof.get("injuries_count") or 0)
@@ -534,7 +546,7 @@ def synthesize_evidence_and_distribution(
             defensive_breakdown[sd] += 1
             upset_catalyst[opp] += 1
             pro_signals[opp].append(f"{nm} 주축 부상 이탈({max(key_inj, tot_inj)}명 결장)")
-            stage_notes["stage2"].append(f"{nm} 주축 {max(key_inj, tot_inj)}명 결장 공백")
+            _add_stage_note("stage2", opp, f"{nm} 주축 {max(key_inj, tot_inj)}명 결장 공백")
 
         if prof.get("is_new_manager"):
             if sd == "home":
@@ -542,7 +554,7 @@ def synthesize_evidence_and_distribution(
             else:
                 mu += 0.10
             pro_signals[sd].append(f"{nm} 신임 감독 부임 반등 효과")
-            stage_notes["stage2"].append(f"{nm} 신임 감독 부임 반등세")
+            _add_stage_note("stage2", sd, f"{nm} 신임 감독 부임 반등세")
             upset_catalyst[sd] += 1
 
         if prof.get("formation_changed") and prof.get("tactical_shift_note"):
@@ -554,14 +566,14 @@ def synthesize_evidence_and_distribution(
                 else:
                     mu += 0.11
                 pro_signals[sd].append(f"{nm} {prof['tactical_shift_note']}")
-                stage_notes["stage2"].append(f"{nm} {prof['tactical_shift_note']}")
+                _add_stage_note("stage2", sd, f"{nm} {prof['tactical_shift_note']}")
                 blowout_force[sd] += 1
             elif delta_gf <= -0.35:
                 tight_guard[sd] += 1
             elif cur_fm.startswith(("3-", "5-")) and "당일선발" in str(prof.get("tactical_shift_note") or ""):
                 tight_guard[opp] += 1
                 tot_signals["under"].append(f"{nm} {prof['tactical_shift_note']} 수비블록 강화")
-                stage_notes["stage2"].append(f"{nm} 당일 {cur_fm} 수비 전환")
+                _add_stage_note("stage2", "under", f"{nm} 당일 {cur_fm} 수비블록 전환")
             elif cur_fm.startswith("4-3-3") and "당일선발" in str(prof.get("tactical_shift_note") or ""):
                 if sd == "home":
                     lam += 0.06
@@ -578,13 +590,13 @@ def synthesize_evidence_and_distribution(
                 mu += 0.12
                 lam *= 0.94
             pro_signals[sd].append(f"{nm} 직선 역습 타격 vs 상대 비효율 지공 상성 우위")
-            stage_notes["stage2"].append(f"상대 비효율 지공을 깨는 {nm}의 직선 역습 상성")
+            _add_stage_note("stage2", sd, f"상대 비효율 지공을 찌르는 {nm} 직선 역습 상성")
             upset_catalyst[sd] += 2
             scoring_resistance[sd] += 1
         elif st_own == "점유·화력압도형" and (st_opp == "맞불·공격개방형" or defensive_breakdown[opp] >= 2):
             blowout_force[sd] += 1
             pro_signals[sd].append(f"{nm} 주도형 화력 vs 상대 수비 노출 상성 우위")
-            stage_notes["stage2"].append(f"{nm} 주도형 화력 전술 우위")
+            _add_stage_note("stage2", sd, f"{nm} 주도형 화력 전술 우위")
         elif st_own == "점유비효율·지공형":
             tight_guard[sd] += 1
 
@@ -593,13 +605,14 @@ def synthesize_evidence_and_distribution(
             tight_guard[opp] += 1
             if st_opp == "수비블록·저득점잠그기형":
                 pro_signals["draw"].append("양 팀 수비블록 잠그기 맞물림")
-                stage_notes["stage2"].append("양 팀 모두 수비블록 중심 잠그기 구도")
+                _add_stage_note("stage2", "draw", "양 팀 모두 수비블록 중심 잠그기 구도")
+                _add_stage_note("stage2", "under", "양 팀 수비블록 중심 저득점 잠그기 구도")
 
     if h.get("tactical_style") == "맞불·공격개방형" and a.get("tactical_style") == "맞불·공격개방형":
         lam += 0.11
         mu += 0.11
         tot_signals["over"].append("양 팀 뒷공간 개방 맞불 난타전 전술")
-        stage_notes["stage2"].append("양 팀 맞불 개방형 난타전 상성")
+        _add_stage_note("stage2", "over", "양 팀 맞불 개방형 난타전 상성")
         scoring_resistance["home"] += 1
         scoring_resistance["away"] += 1
 
@@ -625,7 +638,7 @@ def synthesize_evidence_and_distribution(
         v_unb = prof.get("venue_unbeaten_rate")
         if v_matches >= 3 and v_ppg is not None and v_ppg >= 1.80:
             pro_signals[sd].append(f"{nm} {v_lbl} 강세(승점 {v_ppg:.1f})")
-            stage_notes["stage1"].append(f"{nm} {v_lbl} 강세")
+            _add_stage_note("stage1", sd, f"{nm} {v_lbl} 강세(경기당 승점 {v_ppg:.1f})")
             scoring_resistance[sd] += 1
             upset_catalyst[sd] += 1
         elif v_matches >= 3 and v_unb is not None and v_unb >= 0.75:
@@ -666,15 +679,15 @@ def synthesize_evidence_and_distribution(
             else:
                 lam += 0.13
             pro_signals[opp].append(f"{nm} {c_strk}경기 연속 실점 수비 흔들림")
-            stage_notes["stage3"].append(f"{nm} {c_strk}경기 연속 실점 수비 균열")
+            _add_stage_note("stage3", opp, f"{nm} {c_strk}경기 연속 실점 수비 균열")
             defensive_breakdown[sd] += 1
             blowout_force[opp] += 1
-        if c2_rate >= 0.40 or vc2_rate >= 0.45 or ga_ref >= 1.75:
+        if ga_ref >= 1.75 or (ga_ref >= 1.40 and (c2_rate >= 0.40 or (v_matches >= 3 and vc2_rate >= 0.50))):
             defensive_breakdown[sd] += 2
             pro_signals[opp].append(f"{nm} 멀티실점 수비 불안(평균 실점 {ga_ref:.1f}골)")
-            stage_notes["stage3"].append(f"{nm} 반복된 멀티실점 불안(평균 {ga_ref:.1f}실점)")
+            _add_stage_note("stage3", opp, f"{nm} 반복된 멀티실점 불안(평균 {ga_ref:.1f}실점)")
             blowout_force[opp] += 1
-        elif c2_rate >= 0.28 or ga_ref >= 1.45:
+        elif c2_rate >= 0.35 or ga_ref >= 1.45:
             defensive_breakdown[sd] += 1
         if l2_rate >= 0.30:
             defensive_breakdown[sd] += 1
@@ -682,6 +695,8 @@ def synthesize_evidence_and_distribution(
         if (prof.get("clean_sheet_rate") or 0.0) >= 0.40 and ga_ref <= 0.90:
             tight_guard[opp] += 1
             tot_signals["under"].append(f"{nm} 무실점 수비 제어 강점")
+            _add_stage_note("stage3", sd, f"{nm} 탄탄한 무실점 수비 제어력(평균 {ga_ref:.1f}실점)")
+            _add_stage_note("stage3", "under", f"{nm} 무실점 수비 제어 강점")
 
         if (prof.get("one_goal_margin_rate") or 0.0) >= 0.50:
             tight_guard[sd] += 1
@@ -724,7 +739,7 @@ def synthesize_evidence_and_distribution(
             sd = "home" if sot_gap > 0 else "away"
             nm = home_ko if sd == "home" else away_ko
             pro_signals[sd].append(f"{nm} 유효슈팅 창출 우위({h_sot:.1f}:{a_sot:.1f})")
-            stage_notes["stage3"].append(f"{nm} 유효슈팅({h_sot:.1f}:{a_sot:.1f}) 창출 우위")
+            _add_stage_note("stage3", sd, f"{nm} 유효슈팅({h_sot:.1f}:{a_sot:.1f}) 창출 우위")
             _badge("sot", "유효슈팅", sd, f"{h_sot:.1f} vs {a_sot:.1f}")
             blowout_force[sd] += 2 if abs(sot_gap) >= 2.7 else 1
 
@@ -739,13 +754,13 @@ def synthesize_evidence_and_distribution(
             defensive_breakdown["away"] += 1
             blowout_force["home"] += 1
             pro_signals["home"].append(f"{away_ko} 수비 유효슈팅 허용 과다({a_sot_ag:.1f}개)")
-            stage_notes["stage3"].append(f"{away_ko} 수비 유효슈팅 허용 과다({a_sot_ag:.1f}개)")
+            _add_stage_note("stage3", "home", f"{away_ko} 수비 유효슈팅 허용 과다({a_sot_ag:.1f}개)")
         if float(h_sot_ag) >= 5.1 and (a_sot is not None and float(a_sot) >= 4.5):
             mu += 0.11
             defensive_breakdown["home"] += 1
             blowout_force["away"] += 1
             pro_signals["away"].append(f"{home_ko} 수비 유효슈팅 허용 과다({h_sot_ag:.1f}개)")
-            stage_notes["stage3"].append(f"{home_ko} 수비 유효슈팅 허용 과다({h_sot_ag:.1f}개)")
+            _add_stage_note("stage3", "away", f"{home_ko} 수비 유효슈팅 허용 과다({h_sot_ag:.1f}개)")
 
     h_box, a_box = h.get("insidebox_for_pg"), a.get("insidebox_for_pg")
     h_box_ag, a_box_ag = h.get("insidebox_against_pg"), a.get("insidebox_against_pg")
@@ -755,7 +770,7 @@ def synthesize_evidence_and_distribution(
             sd = "home" if box_gap > 0 else "away"
             nm = home_ko if sd == "home" else away_ko
             pro_signals[sd].append(f"{nm} 박스 내 슈팅 타격 우위({h_box:.1f}:{a_box:.1f})")
-            stage_notes["stage3"].append(f"박스 안 슈팅 타격({h_box:.1f}:{a_box:.1f}) 우세")
+            _add_stage_note("stage3", sd, f"{nm} 박스 안 슈팅 타격({h_box:.1f}:{a_box:.1f}) 우세")
             blowout_force[sd] += 1
             scoring_resistance[sd] += 1
     if h_box_ag is not None and float(h_box_ag) >= 9.0:
@@ -774,7 +789,7 @@ def synthesize_evidence_and_distribution(
             sd = "home" if float(h_xg) > float(a_xg) else "away"
             nm = home_ko if sd == "home" else away_ko
             pro_signals[sd].append(f"{nm} 실전 기대득점(xG) 우위({h_xg:.2f}:{a_xg:.2f})")
-            stage_notes["stage3"].append(f"실전 기대득점 xG({h_xg:.2f}:{a_xg:.2f}) 우위")
+            _add_stage_note("stage3", sd, f"{nm} 실전 기대득점 xG({h_xg:.2f}:{a_xg:.2f}) 우위")
             _badge("xg", "기대득점xG", sd, f"{h_xg:.2f} vs {a_xg:.2f}")
         if h_xga is not None and float(h_xga) >= 1.65:
             defensive_breakdown["home"] += 1
@@ -797,7 +812,7 @@ def synthesize_evidence_and_distribution(
             upset_catalyst[sd] += 1
             tot_signals["under"].append(f"{nm} 골키퍼 선방 방어력 우위(경기당 {float(saves):.1f}선방)")
             pro_signals[sd].append(f"{nm} 골키퍼 선방 버티기 강점({float(saves):.1f}선방)")
-            stage_notes["stage3"].append(f"{nm} 골키퍼 선방({float(saves):.1f}회) 수비 저항력")
+            _add_stage_note("stage3", sd, f"{nm} 골키퍼 선방({float(saves):.1f}회) 수비 저항력"); _add_stage_note("stage3", "under", f"{nm} 골키퍼 선방({float(saves):.1f}회) 방어력")
 
         blk_shots = prof.get("blocked_shots_pg")
         if blk_shots is not None and float(blk_shots) >= 4.2 and (ga_cur is not None and float(ga_cur) <= 1.10):
@@ -824,7 +839,7 @@ def synthesize_evidence_and_distribution(
             elif float(conv) <= 0.17 and (prof.get("gf5") or 2.0) <= 0.9:
                 tight_guard[sd] += 1
                 pro_signals[opp].append(f"{nm} 유효슈팅 대비 골 결정력 빈공")
-                stage_notes["stage3"].append(f"{nm} 골 결정력 빈공 난조")
+                _add_stage_note("stage3", opp, f"{nm} 유효슈팅 대비 골 결정력 빈공"); _add_stage_note("stage3", "under", f"{nm} 골 결정력 빈공")
 
         if (prof.get("corners_for_pg") or 0.0) >= 6.5 and (opp_prof.get("corners_for_pg") or 5.0) <= 3.8:
             pro_signals[sd].append(f"{nm} 측면·세트피스 코너킥 압박 우위")
@@ -870,7 +885,7 @@ def synthesize_evidence_and_distribution(
                 flow_txt = f"해외 {lbl_sd} 배당 흐름 지지"
                 bdg_txt = f"{lbl_sd} 배당지지"
             pro_signals[st_sd].append(flow_txt)
-            stage_notes["stage4"].append(flow_txt)
+            _add_stage_note("stage4", st_sd, flow_txt)
             _badge("overseas", "해외배당흐름", st_sd, bdg_txt)
             if st_sd == "home":
                 lam *= 1.04
@@ -886,13 +901,13 @@ def synthesize_evidence_and_distribution(
         if float(ah_shift) <= -0.25:
             txt_ah = f"해외 아시안핸디 홈 기준선 강화({ov.get('opening_main_asian_line'):+g}→{main_ah:+g})"
             pro_signals["home"].append(txt_ah)
-            stage_notes["stage4"].append(txt_ah)
+            _add_stage_note("stage4", "home", txt_ah)
             blowout_force["home"] += 1
             upset_catalyst["home"] += 1
         elif float(ah_shift) >= 0.25:
             txt_ah = f"해외 아시안핸디 원정 기준선 강화({ov.get('opening_main_asian_line'):+g}→{main_ah:+g})"
             pro_signals["away"].append(txt_ah)
-            stage_notes["stage4"].append(txt_ah)
+            _add_stage_note("stage4", "away", txt_ah)
             blowout_force["away"] += 1
             upset_catalyst["away"] += 1
 
@@ -903,19 +918,19 @@ def synthesize_evidence_and_distribution(
         if fl_ah <= -1.75:
             blowout_force["home"] += 2
             pro_signals["home"].append(f"해외 아시안핸디 다득점 기준선 지지(AH {fl_ah:+g})")
-            stage_notes["stage4"].append(f"해외 아시안핸디 깊은 기준선(AH {fl_ah:+g}) 지지")
+            _add_stage_note("stage4", "home", f"해외 아시안핸디 깊은 기준선(AH {fl_ah:+g}) 지지")
         elif fl_ah >= 1.75:
             blowout_force["away"] += 2
             pro_signals["away"].append(f"해외 아시안핸디 원정 다득점 기준선 지지(AH {fl_ah:+g})")
-            stage_notes["stage4"].append(f"해외 아시안핸디 원정 깊은 기준선(AH {fl_ah:+g}) 지지")
+            _add_stage_note("stage4", "away", f"해외 아시안핸디 원정 깊은 기준선(AH {fl_ah:+g}) 지지")
         elif 1.0 < oh_bm <= 1.85 and fl_ah >= -0.25:
             pro_signals["away"].append(f"국내 홈 정배 거품 감지(해외 기준선 AH {fl_ah:+g} 팽팽)")
-            stage_notes["stage4"].append(f"국내 홈 정배 대비 해외 기준선(AH {fl_ah:+g}) 거품 경계")
+            _add_stage_note("stage4", "away", f"국내 홈 정배 대비 해외 기준선(AH {fl_ah:+g}) 거품 경계")
             upset_catalyst["away"] += 2
             tight_guard["home"] += 1
         elif 1.0 < oa_bm <= 1.85 and fl_ah <= 0.25:
             pro_signals["home"].append(f"국내 원정 정배 거품 감지(해외 기준선 AH {fl_ah:+g} 팽팽)")
-            stage_notes["stage4"].append(f"국내 원정 정배 대비 해외 기준선(AH {fl_ah:+g}) 거품 경계")
+            _add_stage_note("stage4", "home", f"국내 원정 정배 대비 해외 기준선(AH {fl_ah:+g}) 거품 경계")
             upset_catalyst["home"] += 2
             tight_guard["away"] += 1
 
@@ -943,7 +958,7 @@ def synthesize_evidence_and_distribution(
                 opp_r = "away" if r_sd == "home" else "home"
                 r_lbl = home_ko if r_sd == "home" else away_ko
                 pro_signals[opp_r].append(f"{r_lbl} 해외 배당 역주행 상승(시장 이탈 경계)")
-                stage_notes["stage4"].append(f"{r_lbl} 해외 배당 역주행 상승 감지")
+                _add_stage_note("stage4", opp_r, f"{r_lbl} 해외 배당 역주행 상승 감지")
 
     ov_tdrop = ov.get("totals_drop_pct") or {}
     if (ov_tdrop.get("over") or 0.0) >= 0.035 or board.get("tot_lean") == "over":
@@ -966,6 +981,9 @@ def synthesize_evidence_and_distribution(
         tot_signals[k_t] = _dedup_keep_order(tot_signals[k_t])
     for stg_k in stage_notes:
         stage_notes[stg_k] = _dedup_keep_order(stage_notes[stg_k])
+    for sd_n in stage_notes_by_side:
+        for stg_k in stage_notes_by_side[sd_n]:
+            stage_notes_by_side[sd_n][stg_k] = _dedup_keep_order(stage_notes_by_side[sd_n][stg_k])
 
     # =========================================================================
     # Concrete Score-Grain Determination (Stage 3 + Stage 4 Synthesis)
@@ -1000,7 +1018,20 @@ def synthesize_evidence_and_distribution(
     elif tight_guard["away"] >= 2:
         disp_a = 35.0
 
-    if len(pro_signals["draw"]) >= 2 or regime in ("SINGLE_HOME_MINUS1_DOG_SHIELD", "BALANCED_MULTI_HCAP_DOG_SHIELD"):
+    steam_all = set(ov.get("steam_sides") or []) | set(ov.get("ah_steam_sides") or [])
+    rev_sides_set = set(ov.get("reverse_drift_sides") or [])
+    h_sig, a_sig = len(pro_signals["home"]), len(pro_signals["away"])
+    is_even_signals = abs(h_sig - a_sig) <= 1
+    is_close_rates = abs(lam - mu) <= 0.25
+    has_draw_catalyst = (
+        len(pro_signals["draw"]) >= 2
+        or "draw" in steam_all
+        or (tight_guard["home"] + tight_guard["away"] >= 2 and (lam + mu) <= 2.42)
+        or (bool(board.get("is_tight_1x2_balance")) and len(pro_signals["draw"]) >= 1 and (lam + mu) <= 2.48)
+    )
+    if is_even_signals and is_close_rates and has_draw_catalyst:
+        rho = -0.12
+    elif len(pro_signals["draw"]) >= 2 or regime in ("SINGLE_HOME_MINUS1_DOG_SHIELD", "BALANCED_MULTI_HCAP_DOG_SHIELD"):
         rho = -0.08
 
     matrix = build_score_matrix(lam, mu, rho=rho, disp_home=disp_h, disp_away=disp_a)
@@ -1011,17 +1042,17 @@ def synthesize_evidence_and_distribution(
     if regime in ("HOME_PLUS1_BAIT_OR_RESIST", "BALANCED_PLUS_HCAP_HOME_SHIELD", "MODERATE_AWAY_MULTI_MINUS"):
         p1_slot = (board.get("hcap_by_line") or {}).get(1.0) or (board.get("hcap_by_line") or {}).get(1.5) or {}
         h1_opt_drift = float((p1_slot.get("drift") or {}).get("home") or 0.0)
-        away_steam = ("away" in (ov.get("steam_sides") or [])) or ("away" in (ov.get("ah_steam_sides") or []))
-        home_steam = ("home" in (ov.get("steam_sides") or [])) or ("home" in (ov.get("ah_steam_sides") or [])) or (h1_opt_drift <= -0.05)
+        away_steam = "away" in steam_all
+        home_steam = ("home" in steam_all) or (h1_opt_drift <= -0.05)
 
         home_edge_pts = (
-            len(pro_signals["home"])
+            h_sig
             + upset_catalyst["home"]
             + (1 if home_steam else 0)
             + (1 if (h.get("venue_unbeaten_rate") or 0.0) >= 0.70 else 0)
         )
         away_edge_pts = (
-            len(pro_signals["away"])
+            a_sig
             + (2 if away_steam else 0)
             + (1 if tier_gap <= -0.06 else 0)
             + (2 if h.get("heavy_rotation") and not a.get("heavy_rotation") else 0)
@@ -1036,9 +1067,9 @@ def synthesize_evidence_and_distribution(
                 plus1_note = "원정 주도권 우위이나 홈 반격 득점 저항 생존(무리한 마핸 배제 → 1:2 1골 차 승부 결)"
         elif home_edge_pts >= away_edge_pts:
             plus1_verdict = "TRUE_HOME_RESIST"
-            plus1_note = "홈 안방 저력·전술 상성 우위(원정 정배 거품 → 홈 플핸 방어·역배 결)"
+            plus1_note = "홈 안방 저력·전술 상성 우위(원정 정배 거품 → 홈 주도·방어 결)"
         else:
-            plus1_verdict = "AWAY_1GOAL_EDGE" if len(pro_signals["away"]) > len(pro_signals["home"]) else "TRUE_HOME_RESIST"
+            plus1_verdict = "AWAY_1GOAL_EDGE" if a_sig > h_sig else "TRUE_HOME_RESIST"
             plus1_note = (
                 "원정 근소 우세 속 홈 반격 저항 공존(1골 차 승부 결)"
                 if plus1_verdict == "AWAY_1GOAL_EDGE"
@@ -1049,12 +1080,21 @@ def synthesize_evidence_and_distribution(
     odds_1x2 = board.get("odds_1x2") or {}
     oh = float(odds_1x2.get("home") or 99.0)
     oa = float(odds_1x2.get("away") or 99.0)
-    mkt_fav = "home" if (oh < oa and oh <= 2.15) else ("away" if (oa < oh and oa <= 2.15) else "neutral")
-    steam_all = set(ov.get("steam_sides") or []) | set(ov.get("ah_steam_sides") or [])
+    is_tight_board = bool(board.get("is_tight_1x2_balance")) or (
+        oh < 90.0 and oa < 90.0 and abs(oh - oa) <= 0.55 and min(oh, oa) >= 2.05
+    )
+    # True market favorite (excludes 50:50 balanced matches like 2.55 vs 2.40 so balanced winners take clean 1X2!)
+    if not is_tight_board and oh < oa and (oh <= 1.98 or (oa - oh >= 0.65 and oh <= 2.15)):
+        mkt_fav = "home"
+    elif not is_tight_board and oa < oh and (oa <= 1.98 or (oh - oa >= 0.65 and oa <= 2.15)):
+        mkt_fav = "away"
+    else:
+        mkt_fav = "neutral"
 
     score_grain = "BALANCED_CONTEST"
     grain_protagonist = "neutral"
 
+    # 1) True Favorite Bubble -> Direct Upset or Genuine Underdog Plus-Handicap Shield
     if mkt_fav in ("home", "away"):
         dog = "away" if mkt_fav == "home" else "home"
         fav_p = h if mkt_fav == "home" else a
@@ -1065,24 +1105,67 @@ def synthesize_evidence_and_distribution(
             (fav_p.get("heavy_rotation") and (not dog_p.get("heavy_rotation") or fav_rot - dog_rot >= 3))
             or (fav_p.get("moderate_rotation") and fav_p.get("ace_missing") and not dog_p.get("heavy_rotation"))
         )
+        dog_leads = len(pro_signals[dog]) > len(pro_signals[mkt_fav]) or (
+            fav_compromised and len(pro_signals[dog]) >= len(pro_signals[mkt_fav])
+        )
         if (
             not dog_p.get("heavy_rotation")
-            and len(pro_signals[dog]) > len(pro_signals[mkt_fav])
+            and dog_leads
             and (fav_compromised or (upset_catalyst[dog] >= 2 and not (dog == "home" and plus1_verdict in ("BAIT_AWAY_CRUSH", "AWAY_1GOAL_EDGE"))))
         ):
             grain_protagonist = dog
-            if defensive_breakdown[mkt_fav] >= 2 and scoring_resistance[dog] >= 2 and (dog in steam_all or fav_compromised):
+            if (defensive_breakdown[mkt_fav] >= 2 and scoring_resistance[dog] >= 2 and (dog in steam_all or fav_compromised)) or (
+                fav_compromised and dog in steam_all
+            ):
                 score_grain = "FAV_BUBBLE_DIRECT_UPSET"
             else:
                 score_grain = "FAV_BUBBLE_PLUS_SHIELD"
 
+    # 2) Stalemate / Low-Scoring Deadlock Draw (`0:0 / 1:1` 결)
+    s1x2_now = mat_sum["share_1x2"]
+    win_gap_now = abs(s1x2_now["home"] - s1x2_now["away"])
+    if (
+        score_grain == "BALANCED_CONTEST"
+        and is_even_signals
+        and is_close_rates
+        and win_gap_now <= 0.075
+        and max(blowout_force["home"], blowout_force["away"]) <= 1
+        and not (bool(h.get("heavy_rotation")) != bool(a.get("heavy_rotation")))
+        and (
+            len(pro_signals["draw"]) >= 2
+            or "draw" in steam_all
+            or ((lam + mu) <= 2.38 and (tight_guard["home"] + tight_guard["away"] >= 2 or len(pro_signals["draw"]) >= 1))
+            or (is_tight_board and (lam + mu) <= 2.46 and len(pro_signals["draw"]) >= 1)
+        )
+    ):
+        score_grain = "TIGHT_DEADLOCK_DRAW"
+        grain_protagonist = "draw"
+
+    # 3) Protagonist Win Grains (`BLOWOUT_ROUT`, `CLEAN_2GOAL_WIN`, `CONTESTED_1GOAL_WIN`)
     if score_grain == "BALANCED_CONTEST":
-        h_sig, a_sig = len(pro_signals["home"]), len(pro_signals["away"])
         dom: Optional[str] = None
-        if h_sig > a_sig and (h_sig >= a_sig + 2 or "home" in steam_all or tier_gap >= 0.08):
+        if h_sig > a_sig and (
+            h_sig >= a_sig + 2
+            or "home" in steam_all
+            or tier_gap >= 0.06
+            or lam >= mu + 0.18
+            or (oh < 90.0 and oa < 90.0 and oh <= oa - 0.12 and "home" not in rev_sides_set)
+            or (plus1_verdict == "TRUE_HOME_RESIST" and "home" not in rev_sides_set)
+        ):
             dom = "home"
-        elif a_sig > h_sig and (a_sig >= h_sig + 2 or "away" in steam_all or tier_gap <= -0.08):
+        elif a_sig > h_sig and (
+            a_sig >= h_sig + 2
+            or "away" in steam_all
+            or tier_gap <= -0.06
+            or mu >= lam + 0.18
+            or (oh < 90.0 and oa < 90.0 and oa <= oh - 0.12 and "away" not in rev_sides_set)
+        ):
             dom = "away"
+        elif h_sig == a_sig and h_sig >= 1:
+            if lam >= mu + 0.32 and "home" not in rev_sides_set:
+                dom = "home"
+            elif mu >= lam + 0.32 and "away" not in rev_sides_set:
+                dom = "away"
 
         if dom is not None:
             opp = "away" if dom == "home" else "home"
@@ -1106,7 +1189,7 @@ def synthesize_evidence_and_distribution(
                     and defensive_breakdown[opp] >= 3
                     and scoring_resistance[opp] <= 1
                     and tight_guard[dom] <= 1
-                    and m_3p >= 0.25
+                    and m_3p >= 0.24
                 ):
                     score_grain = "BLOWOUT_ROUT"
                 elif (
@@ -1114,7 +1197,7 @@ def synthesize_evidence_and_distribution(
                     and blowout_force[dom] >= 2
                     and (scoring_resistance[opp] <= 1 or (defensive_breakdown[opp] >= 2 and blowout_force[dom] >= 3))
                     and tight_guard[dom] <= 1
-                    and m_2p >= 0.35
+                    and m_2p >= 0.34
                     and not (dom == "away" and plus1_verdict == "AWAY_1GOAL_EDGE")
                     and not (dom == "home" and regime == "SINGLE_HOME_MINUS1_GUARD" and scoring_resistance[opp] >= 2)
                 ):
@@ -1123,15 +1206,12 @@ def synthesize_evidence_and_distribution(
                     score_grain = "CONTESTED_1GOAL_WIN"
 
     if score_grain == "BALANCED_CONTEST":
-        if len(pro_signals["draw"]) >= 2 and abs(len(pro_signals["home"]) - len(pro_signals["away"])) <= 1 and (lam + mu) <= 2.35:
-            score_grain = "TIGHT_DEADLOCK_DRAW"
-            grain_protagonist = "draw"
-        elif regime in ("SINGLE_HOME_MINUS1_DOG_SHIELD", "BALANCED_MULTI_HCAP_DOG_SHIELD") and len(pro_signals["away"]) >= len(pro_signals["home"]) and not a.get("heavy_rotation"):
-            score_grain = "FAV_BUBBLE_PLUS_SHIELD"
-            grain_protagonist = "away"
-        elif regime in ("HOME_PLUS1_BAIT_OR_RESIST", "BALANCED_PLUS_HCAP_HOME_SHIELD") and plus1_verdict == "TRUE_HOME_RESIST" and not h.get("heavy_rotation"):
+        if not is_tight_board and regime == "HOME_PLUS1_BAIT_OR_RESIST" and plus1_verdict == "TRUE_HOME_RESIST" and not h.get("heavy_rotation"):
             score_grain = "FAV_BUBBLE_PLUS_SHIELD"
             grain_protagonist = "home"
+        elif not is_tight_board and regime == "SINGLE_HOME_MINUS1_GUARD" and a_sig >= h_sig + 1 and not a.get("heavy_rotation"):
+            score_grain = "FAV_BUBBLE_PLUS_SHIELD"
+            grain_protagonist = "away"
 
     return {
         "lambda_home": round(lam, 3),
@@ -1144,6 +1224,7 @@ def synthesize_evidence_and_distribution(
         "pro_signals": pro_signals,
         "tot_signals": tot_signals,
         "stage_notes": stage_notes,
+        "stage_notes_by_side": stage_notes_by_side,
         "score_grain": score_grain,
         "grain_protagonist": grain_protagonist,
         "blowout_force": blowout_force,
@@ -1179,10 +1260,10 @@ def build_causal_narrative_ko(
     synth: Dict[str, Any],
     role_ko: str = "",
 ) -> str:
-    """Compose a natural, cause-and-effect 5-stage Korean narrative explaining WHY this exact pick follows."""
+    """Compose a strictly uni-directional 5-stage Korean causal narrative with zero opposing-side contamination."""
     home_ko = str(dossier.get("home_ko") or "홈팀")
     away_ko = str(dossier.get("away_ko") or "원정팀")
-    st_notes = synth.get("stage_notes") or {}
+    by_side = synth.get("stage_notes_by_side") or {}
     pro_sig = synth.get("pro_signals") or {}
     tot_sig = synth.get("tot_signals") or {}
     sr = synth.get("scoring_resistance") or {"home": 0, "away": 0}
@@ -1196,36 +1277,69 @@ def build_causal_narrative_ko(
     odd = float(opt.get("decimal_odds") or 0.0)
     score_flow = _matching_score_flow_str(opt, synth["summary"], limit=2)
 
-    # 1) Ground Matchup & Tactical/Shot Evidence (Stages 1~3)
+    # 1) Ground Matchup & Tactical/Shot Evidence strictly aligned to the chosen target side
     evidence_clauses: List[str] = []
+    focus_sd = sd
     if mk == "totals":
-        evidence_clauses.extend((tot_sig.get(sd) or [])[:2])
+        sd_notes = by_side.get(sd) or {}
         for k_st in ("stage2", "stage3"):
-            for it in (st_notes.get(k_st) or []):
+            for it in (sd_notes.get(k_st) or []):
                 if len(evidence_clauses) < 3 and it not in evidence_clauses:
                     evidence_clauses.append(it)
+        for t_it in (tot_sig.get(sd) or []):
+            if len(evidence_clauses) < 3 and t_it not in evidence_clauses:
+                evidence_clauses.append(t_it)
     else:
-        focus_sd = sd if sd in ("home", "away", "draw") else synth.get("grain_protagonist", "home")
+        if focus_sd not in ("home", "away", "draw"):
+            focus_sd = str(synth.get("grain_protagonist") or "home")
         if focus_sd == "draw" and mk == "handicap" and opt.get("line") is not None:
             focus_sd = "home" if float(opt["line"]) < 0 else "away"
+
+        sd_notes = by_side.get(focus_sd) or {}
         for k_st in ("stage1", "stage2", "stage3"):
-            for it in (st_notes.get(k_st) or []):
+            for it in (sd_notes.get(k_st) or []):
                 if len(evidence_clauses) < 3 and it not in evidence_clauses:
                     evidence_clauses.append(it)
-        for sig_it in (pro_sig.get(str(focus_sd)) or []):
+        for sig_it in (pro_sig.get(focus_sd) or []):
             if len(evidence_clauses) < 3 and sig_it not in evidence_clauses:
                 evidence_clauses.append(sig_it)
 
-    ev_body = ", ".join(evidence_clauses[:3]) if evidence_clauses else f"{home_ko}와 {away_ko}의 실전 공수 전술 맞물림"
+        # For plus-handicap shields or draw picks, allow neutral stalemate (`draw`) notes — NEVER opposing side notes!
+        is_plus_hcap = bool(
+            mk == "handicap"
+            and opt.get("line") is not None
+            and ((focus_sd == "home" and float(opt["line"]) > 0) or (focus_sd == "away" and float(opt["line"]) < 0))
+        )
+        if len(evidence_clauses) < 3 and (focus_sd == "draw" or is_plus_hcap):
+            dr_notes = by_side.get("draw") or {}
+            for k_st in ("stage1", "stage2"):
+                for it in (dr_notes.get(k_st) or []):
+                    if len(evidence_clauses) < 3 and it not in evidence_clauses:
+                        evidence_clauses.append(it)
+            for sig_it in (pro_sig.get("draw") or []):
+                if len(evidence_clauses) < 3 and sig_it not in evidence_clauses:
+                    evidence_clauses.append(sig_it)
+
+    ev_body = ", ".join(evidence_clauses[:3]) if evidence_clauses else f"{home_ko}와 {away_ko}의 실전 공수·전술 상성"
 
     # 2) Resistance vs Breakdown Score-Grain Clause (Stage 3)
-    if mk == "1x2" and sd in ("home", "away") and grain == "CONTESTED_1GOAL_WIN":
+    if mk == "totals":
+        ln_v = float(opt.get("line") or 2.5)
+        if sd == "under":
+            grain_clause = f"골 결정력 억제와 수비 제어 흐름 속 {score_flow} 저득점 결로 수렴하며"
+        else:
+            grain_clause = f"양 팀 공격 타격이 맞물리는 {score_flow} 다득점({ln_v:g} 기준 돌파) 결이 열리며"
+    elif mk == "1x2" and sd == "draw":
+        grain_clause = f"어느 한쪽의 일방적 균열 없이 {score_flow} 흐름의 저득점·무승부 교착 결로 수렴하며"
+    elif mk == "1x2" and sd in ("home", "away") and grain == "CONTESTED_1GOAL_WIN":
         opp_sd = "away" if sd == "home" else "home"
         opp_nm = away_ko if sd == "home" else home_ko
         if sr.get(opp_sd, 0) >= 2:
-            grain_clause = f"{opp_nm}의 반격 득점 저항도 살아 있어 무리한 마핸 대신 {score_flow} 흐름의 {grain_ko}이 도출되며"
+            grain_clause = f"{opp_nm}의 반격 득점 저항도 살아 있어 무리한 마핸 대신 {score_flow} 흐름의 정석 승부 결이 도출되며"
         else:
-            grain_clause = f"{score_flow} 흐름의 {grain_ko}이 형성되며"
+            grain_clause = f"{score_flow} 흐름의 1골 차 이상 정석 승리 결이 형성되며"
+    elif mk == "1x2" and sd in ("home", "away") and grain in ("BLOWOUT_ROUT", "CLEAN_2GOAL_WIN"):
+        grain_clause = f"{score_flow} 흐름의 주도권 완승 결이 뚜렷하며"
     elif mk == "handicap" and opt.get("line") is not None:
         eff_ln = float(opt["line"]) if sd == "home" else (-float(opt["line"]) if sd == "away" else 0.0)
         opp_sd = "away" if sd == "home" else "home"
@@ -1233,17 +1347,22 @@ def build_causal_narrative_ko(
         if eff_ln <= -2.0:
             grain_clause = f"{opp_nm}의 반격 무력화와 수비 붕괴가 겹쳐 {score_flow} 이상의 {grain_ko}이 열리며"
         elif eff_ln < 0:
-            grain_clause = f"{opp_nm}의 득점 억제와 수비 균열({dbk.get(opp_sd, 0)}중 약점)이 맞물려 {score_flow} 완승 결이 서며"
+            grain_clause = f"{opp_nm}의 득점 억제와 수비 균열({max(1, dbk.get(opp_sd, 0))}중 약점)이 맞물려 {score_flow} 완승 결이 서며"
         elif eff_ln > 0:
-            grain_clause = f"정배 팀의 공략 비효율을 버텨내는 {score_flow} 플핸 방어 결이 뚜렷하며"
+            grain_clause = f"정배 팀의 공략 비효율을 제어하는 {score_flow} 플핸 방어 결이 뚜렷하며"
         else:
             grain_clause = f"{score_flow} 전후 1골 차 승부 결이 형성되며"
     else:
         grain_clause = f"{score_flow} 흐름의 {grain_ko}로 귀결되며"
 
-    # 3) Market Design Intent & Overseas Flow Verification (Stage 4)
-    board_short = str(board.get("intent_ko") or "").split("—")[0].strip()
-    s4_list = st_notes.get("stage4") or []
+    # 3) Market Design Intent & Uni-Directional Overseas Flow Verification (Stage 4)
+    if mk == "totals":
+        board_short = str(board.get("tot_intent_ko") or "").strip()
+        s4_list = (by_side.get(sd) or {}).get("stage4") or []
+    else:
+        board_short = str(board.get("intent_ko") or "").split("—")[0].strip()
+        s4_list = (by_side.get(focus_sd) or {}).get("stage4") or []
+
     if s4_list and board_short:
         mkt_clause = f"{board_short} 및 {s4_list[0]} 흐름이 일치해"
     elif s4_list:
@@ -1315,16 +1434,27 @@ def evaluate_all_options(
         reverse_flag = False
 
         if mk == "1x2":
-            oth = "away" if sd == "home" else ("home" if sd == "away" else "")
             reasons.extend(pro_sig.get(sd, [])[:4])
-            sup_cnt = len(pro_sig.get(sd, []))
-            con_cnt = len(pro_sig.get(oth, [])) if oth else max(len(pro_sig["home"]), len(pro_sig["away"]))
-            if sd == "away" and plus1_verdict in ("AWAY_1GOAL_EDGE", "BAIT_AWAY_CRUSH") and synth["plus1_note"]:
-                reasons.insert(0, synth["plus1_note"])
-                sup_cnt += 1
-            elif sd == "home" and plus1_verdict == "TRUE_HOME_RESIST" and synth["plus1_note"]:
-                reasons.insert(0, synth["plus1_note"])
-                sup_cnt += 1
+            if sd in ("home", "away"):
+                oth = "away" if sd == "home" else "home"
+                sup_cnt = len(pro_sig.get(sd, []))
+                con_cnt = len(pro_sig.get(oth, []))
+                if sd == "away" and plus1_verdict in ("AWAY_1GOAL_EDGE", "BAIT_AWAY_CRUSH") and synth["plus1_note"]:
+                    reasons.insert(0, synth["plus1_note"])
+                    sup_cnt += 1
+                elif sd == "home" and plus1_verdict == "TRUE_HOME_RESIST" and synth["plus1_note"]:
+                    reasons.insert(0, synth["plus1_note"])
+                    sup_cnt += 1
+            else:
+                # Symmetric home/away strengths cancel out toward stalemate; only side asymmetry conflicts with Draw!
+                sup_cnt = (
+                    len(pro_sig.get("draw", []))
+                    + (1 if tg.get("home", 0) + tg.get("away", 0) >= 2 else 0)
+                    + (1 if abs(synth["lambda_home"] - synth["mu_away"]) <= 0.22 else 0)
+                )
+                con_cnt = abs(len(pro_sig["home"]) - len(pro_sig["away"])) + (
+                    1 if max(bf.get("home", 0), bf.get("away", 0)) >= 3 else 0
+                )
             if sd in rev_sides or opt.get("betman_reverse_rise"):
                 reverse_flag = True
                 con_cnt += 1
@@ -1400,7 +1530,8 @@ def select_proto_live_pick(
     synth: Dict[str, Any],
     evaluated: Sequence[Dict[str, Any]],
 ) -> Optional[Dict[str, Any]]:
-    """Select the single most natural, easiest logical road across ALL open markets (ZERO odds cutoffs!)."""
+    """Select the single most natural, orthodox road for Proto LIVE (`일반 승·패` first on protagonist wins,
+    never forcing `-1 마핸` or bloated `3.5/4.5 언더` over open `1X2`!)."""
     if not evaluated:
         return None
 
@@ -1408,67 +1539,147 @@ def select_proto_live_pick(
     plus1_verdict = synth["plus1_verdict"]
     grain = synth["score_grain"]
     protag = synth["grain_protagonist"]
+    ov = dossier.get("overseas") or {}
+    steam_all = set(ov.get("steam_sides") or []) | set(ov.get("ah_steam_sides") or [])
+    main_tot_ln = float(board.get("main_totals_line") or 2.5)
+    tot_lines_all = board.get("totals_lines") or []
 
-    # Causally filter out exposed traps & counter-protagonist filler lines (without any arbitrary odds floor!)
-    causally_aligned: List[Dict[str, Any]] = []
+    # Filter out exposed traps, reverse-drifting lines & bloated extreme alt-lines when standard lines exist
+    clean_pool: List[Dict[str, Any]] = []
     for o in evaluated:
         mk = o["market_key"]
         sd = o["selection_side"]
         ln = o.get("line")
 
-        # 1) Never pick Home +1/+2 bait when Away holds decisive control
         if plus1_verdict in ("BAIT_AWAY_CRUSH", "AWAY_1GOAL_EDGE") and mk == "handicap" and sd == "home" and (ln or 0) > 0:
             continue
-
-        # 2) Never pick counter-directional underdog deep plus-handicap (`홈 -3.5 핸디패` etc.) against a clear protagonist!
         if protag in ("home", "away") and grain in ("BLOWOUT_ROUT", "CLEAN_2GOAL_WIN", "CONTESTED_1GOAL_WIN"):
-            if mk == "handicap" and sd != protag:
+            if mk in ("1x2", "handicap") and sd != protag:
                 continue
-            if mk == "1x2" and sd not in (protag,):
+        if mk == "totals" and ln is not None and len(tot_lines_all) > 1:
+            # Block bloated alt-totals (`3.5/4.5 언더`, `1.5 오버`) when standard balanced goal lines are open
+            if (sd == "under" and float(ln) >= 3.5 and main_tot_ln < 3.5) or (sd == "over" and float(ln) <= 1.5):
                 continue
-
-        # 3) Require non-negative causal support vs conflict when supported options exist
+            if abs(float(ln) - main_tot_ln) > 0.55 and abs(float(ln) - 2.5) > 0.55:
+                continue
+        if mk == "handicap" and ln is not None and sd in ("home", "away"):
+            eff_l = float(ln) if sd == "home" else -float(ln)
+            if eff_l >= 2.0:  # Block bloated `+2 / +3.5` filler shields on Proto LIVE
+                continue
         if int(o["support_count"]) < int(o["conflict_count"]):
             continue
+        clean_pool.append(o)
 
-        causally_aligned.append(o)
+    non_rev = [o for o in clean_pool if not o["reverse_drift"]]
+    pool = non_rev if non_rev else (clean_pool if clean_pool else list(evaluated))
 
-    non_rev = [o for o in causally_aligned if not o["reverse_drift"] and int(o["support_count"]) >= 1]
-    pool = non_rev if non_rev else (causally_aligned if causally_aligned else list(evaluated))
+    def _p_1x2(side: str) -> Optional[Dict[str, Any]]:
+        for o in pool:
+            if o["market_key"] == "1x2" and o["selection_side"] == side:
+                return o
+        return None
 
-    def _proto_road_rank(o: Dict[str, Any]) -> Tuple[float, ...]:
-        share = float(o["model_prob"])
-        net_sig = int(o["support_count"]) - int(o["conflict_count"])
-        no_rev = 0.035 if not o["reverse_drift"] else -0.05
-        road_align = 0.0
+    def _p_hcap(side: str, mode: str) -> Optional[Dict[str, Any]]:
+        cands = []
+        for o in pool:
+            if o["market_key"] == "handicap" and o["selection_side"] == side and o.get("line") is not None:
+                eff = float(o["line"]) if side == "home" else -float(o["line"])
+                if mode == "minus" and -1.5 - 1e-9 <= eff < 0.0:
+                    cands.append(o)
+                elif mode == "plus" and 0.0 < eff <= 1.5 + 1e-9:
+                    cands.append(o)
+        cands.sort(key=lambda x: abs(float(x["line"])))
+        return cands[0] if cands else None
 
-        if grain in ("BLOWOUT_ROUT", "CLEAN_2GOAL_WIN", "CONTESTED_1GOAL_WIN") and protag in ("home", "away"):
-            if o["market_key"] == "1x2" and o["selection_side"] == protag:
-                road_align = 0.075
-        elif grain == "FAV_BUBBLE_PLUS_SHIELD" and protag in ("home", "away"):
-            if o["market_key"] == "handicap" and o["selection_side"] == protag:
-                eff_l = float(o["line"] or 0.0) if protag == "home" else -float(o["line"] or 0.0)
-                if eff_l > 0:
-                    road_align = 0.070
-        elif grain == "FAV_BUBBLE_DIRECT_UPSET" and protag in ("home", "away"):
-            if (o["market_key"] == "1x2" and o["selection_side"] == protag) or (
-                o["market_key"] == "handicap" and o["selection_side"] == protag
-            ):
-                road_align = 0.065
-        elif grain == "TIGHT_DEADLOCK_DRAW":
-            if (o["market_key"] == "totals" and o["selection_side"] == "under") or o["raw_pick"] == "일반 무":
-                road_align = 0.055
-        elif regime in ("SINGLE_HOME_MINUS1_DOG_SHIELD", "BALANCED_MULTI_HCAP_DOG_SHIELD") and o["market_key"] == "handicap" and o["selection_side"] == "away" and (o.get("line") or 0) < 0:
-            road_align = 0.055
+    def _p_main_tot(side: str) -> Optional[Dict[str, Any]]:
+        cands = [
+            o for o in pool
+            if o["market_key"] == "totals"
+            and o["selection_side"] == side
+            and o.get("line") is not None
+            and (float(o["line"]) <= 2.5 if side == "under" else 2.0 <= float(o["line"]) <= 3.0)
+        ]
+        if not cands and len(tot_lines_all) == 1:
+            cands = [o for o in pool if o["market_key"] == "totals" and o["selection_side"] == side]
+        cands.sort(key=lambda x: abs(float(x["line"]) - 2.5))
+        return cands[0] if cands else None
 
-        score = share + road_align + no_rev + _clamp(net_sig * 0.012, -0.04, 0.06)
-        return (round(score, 4), net_sig, round(share, 4))
+    chosen: Optional[Dict[str, Any]] = None
 
-    ranked = sorted(pool, key=_proto_road_rank, reverse=True)
-    best = dict(ranked[0])
+    # --- Strict Stage-5 Orthodox Road Selection for Proto LIVE ---
+    if grain in ("BLOWOUT_ROUT", "CLEAN_2GOAL_WIN", "CONTESTED_1GOAL_WIN") and protag in ("home", "away"):
+        # Rule 5.2: Always choose easy, straightforward `일반 승·패` first whenever `1X2` is open!
+        chosen = _p_1x2(protag)
+        if chosen is None:
+            if grain in ("BLOWOUT_ROUT", "CLEAN_2GOAL_WIN"):
+                chosen = _p_hcap(protag, "minus")
+            else:
+                if len(synth["tot_signals"]["over"]) > len(synth["tot_signals"]["under"]) and (synth["lambda_home"] + synth["mu_away"]) >= 2.65:
+                    chosen = _p_main_tot("over")
+                if chosen is None:
+                    chosen = _p_hcap(protag, "minus")
+
+    elif grain == "FAV_BUBBLE_DIRECT_UPSET" and protag in ("home", "away"):
+        opp_fav = "away" if protag == "home" else "home"
+        fav_prof = (dossier.get("home") if opp_fav == "home" else dossier.get("away")) or {}
+        dog_1x2 = _p_1x2(protag)
+        dog_plus = _p_hcap(protag, "plus")
+        if dog_1x2 and (fav_prof.get("heavy_rotation") or (protag in steam_all and float(dog_1x2["model_prob"]) >= 0.42) or dog_plus is None):
+            chosen = dog_1x2
+        elif dog_plus is not None:
+            chosen = dog_plus
+        else:
+            chosen = dog_1x2
+
+    elif grain == "FAV_BUBBLE_PLUS_SHIELD" and protag in ("home", "away"):
+        chosen = _p_hcap(protag, "plus") or _p_1x2(protag) or _p_1x2("draw")
+
+    elif grain == "TIGHT_DEADLOCK_DRAW":
+        draw_1x2 = _p_1x2("draw")
+        u_main = _p_main_tot("under")
+        if draw_1x2 and ("draw" in steam_all or len(synth["pro_signals"]["draw"]) >= 3 or u_main is None):
+            chosen = draw_1x2
+        elif u_main and len(synth["tot_signals"]["under"]) >= len(synth["tot_signals"]["over"]):
+            chosen = u_main
+        else:
+            chosen = draw_1x2
+
+    if chosen is None:
+        # Balanced fallback: prioritize genuine `1X2` leader or clear `2.5` totals direction
+        tot_g_exp = synth["lambda_home"] + synth["mu_away"]
+        if tot_g_exp >= 2.95 and len(synth["tot_signals"]["over"]) >= len(synth["tot_signals"]["under"]) + 2:
+            chosen = _p_main_tot("over")
+        elif tot_g_exp <= 2.15 and len(synth["tot_signals"]["under"]) >= len(synth["tot_signals"]["over"]) + 2:
+            chosen = _p_main_tot("under")
+        if chosen is None:
+            one_x_two_cands = [
+                o for o in pool
+                if o["market_key"] == "1x2" and int(o["support_count"]) > int(o["conflict_count"])
+            ]
+            if one_x_two_cands:
+                one_x_two_cands.sort(
+                    key=lambda o: (int(o["support_count"]) - int(o["conflict_count"]), float(o["model_prob"])),
+                    reverse=True,
+                )
+                chosen = one_x_two_cands[0]
+        if chosen is None and regime in ("SINGLE_HOME_MINUS1_DOG_SHIELD", "BALANCED_MULTI_HCAP_DOG_SHIELD"):
+            chosen = _p_hcap("away", "plus")
+        if chosen is None:
+            ranked_fb = sorted(
+                pool,
+                key=lambda o: (
+                    1 if o["market_key"] == "1x2" else 0,
+                    int(o["support_count"]) - int(o["conflict_count"]),
+                    float(o["model_prob"]),
+                ),
+                reverse=True,
+            )
+            chosen = ranked_fb[0]
+
+    best = dict(chosen)
     col_c = dossier.get("domains_collected", 0)
     app_c = dossier.get("domains_applicable", 0)
-
+    best["score_grain"] = grain
     best["stat_badge"] = f"실전검증 {col_c}/{app_c}개 영역 · 논리우위 {best['support_count']}:{best['conflict_count']}"
     best["reason_ko"] = build_causal_narrative_ko(
         opt=best,
@@ -1487,8 +1698,8 @@ def select_manager_honeypot_pick(
     evaluated: Sequence[Dict[str, Any]],
     proto_pick: Optional[Dict[str, Any]],
 ) -> Optional[Dict[str, Any]]:
-    """Select ONE optimal Manager Pick (`1X2` or `±Handicap` ONLY — Totals 100% excluded)
-    strictly matched to the 5-Stage Score Grain with ZERO odds cutoffs and ZERO numeric hurdles!"""
+    """Select ONE optimal Manager Investment Pick (`1X2` or `±Handicap` ONLY — Totals 100% excluded)
+    strictly matched to the 5-Stage Score Grain, separating balanced `1X2` winners from bloated `+1` shields."""
     _ = proto_pick
     if dossier.get("data_state") == "DATA_PENDING":
         return None
@@ -1507,10 +1718,11 @@ def select_manager_honeypot_pick(
     ucat = synth["upset_catalyst"]
     plus1_verdict = synth["plus1_verdict"]
     regime = board["regime"]
+    is_tight_board = bool(board.get("is_tight_1x2_balance"))
     grain = synth["score_grain"]
     protag = synth["grain_protagonist"]
 
-    # Rule 5.1: Exclude Under/Over 100%; ZERO minimum or maximum odds cutoffs!
+    # Rule 5.1: Exclude Under/Over 100%; ZERO arbitrary numeric odds cutoffs!
     eligible = [
         o for o in evaluated
         if o["market_key"] in ("1x2", "handicap")
@@ -1540,7 +1752,7 @@ def select_manager_honeypot_pick(
         for o in eligible:
             if o["market_key"] == "handicap" and o["selection_side"] == side and o.get("line") is not None:
                 eff = float(o["line"]) if side == "home" else -float(o["line"])
-                if eff > 0:
+                if 0.0 < eff <= 1.5 + 1e-9:
                     out.append(o)
         out.sort(key=lambda x: abs(float(x["line"])))
         return out
@@ -1548,31 +1760,37 @@ def select_manager_honeypot_pick(
     chosen_opt: Optional[Dict[str, Any]] = None
     role_ko = ""
 
-    # --- Direct Stage-5 Target Mapping from Stage-3/4 Score Grain ---
+    # --- Direct Stage-5 Manager Target Mapping (Role-Separated from Defensive Shields) ---
     if grain == "FAV_BUBBLE_DIRECT_UPSET" and protag in ("home", "away"):
         dog_1x2 = _find_1x2(protag)
         dog_plus = _find_plus_hcap(protag)
-        opp_fav = "away" if protag == "home" else "home"
-        fav_p = h_prof if opp_fav == "home" else a_prof
-        if dog_1x2 and (fav_p.get("heavy_rotation") or (protag in steam_all and dbk[opp_fav] >= 2)):
+        if dog_1x2:
             chosen_opt = dog_1x2
             role_ko = "정배 균열·선발/전술 우위 일반 역배 직격"
-        elif dog_plus:
+        elif dog_plus and not is_tight_board:
             chosen_opt = dog_plus[0]
-            role_ko = "정배 거품·역습 상성 플핸 방어 타점"
-        elif dog_1x2:
-            chosen_opt = dog_1x2
-            role_ko = "전술·배당 흐름 역전 일반 역배 타점"
+            role_ko = "강팀 거품·역습 상성 플핸 타점"
 
     elif grain == "FAV_BUBBLE_PLUS_SHIELD" and protag in ("home", "away"):
         dog_plus = _find_plus_hcap(protag)
         dog_1x2 = _find_1x2(protag)
-        if dog_plus:
-            chosen_opt = dog_plus[0]
-            role_ko = "정배 거품·실전 저항 검증 플핸 타점"
-        elif dog_1x2 and protag in steam_all and ucat[protag] >= 2:
+        true_heavy_fav_board = (not is_tight_board) and regime in (
+            "DEEP_HOME_MINUS_OPEN",
+            "DEEP_AWAY_MINUS_OPEN",
+            "MODERATE_HOME_MULTI_MINUS",
+            "MODERATE_AWAY_MULTI_MINUS",
+            "SINGLE_HOME_MINUS1_GUARD",
+            "HOME_PLUS1_BAIT_OR_RESIST",
+        )
+        if dog_1x2 and (is_tight_board or (protag in steam_all and ucat[protag] >= 3)):
             chosen_opt = dog_1x2
-            role_ko = "정배 거품·역습 상성 역배 승부처"
+            role_ko = "전술·배당 역전 역배 단통 승부처"
+        elif dog_plus and true_heavy_fav_board:
+            chosen_opt = dog_plus[0]
+            role_ko = "강팀 정배 거품·실전 저항 검증 플핸 타점"
+        elif dog_1x2:
+            chosen_opt = dog_1x2
+            role_ko = "정배 거품 공략 역배 승부처"
 
     elif grain == "BLOWOUT_ROUT" and protag in ("home", "away"):
         opp = "away" if protag == "home" else "home"
@@ -1616,16 +1834,31 @@ def select_manager_honeypot_pick(
 
     elif grain == "CONTESTED_1GOAL_WIN" and protag in ("home", "away"):
         # Rule 4.5: Opponent scoring resistance alive (`2:1 / 1:2`) -> NEVER force `-1` minus handicap; pick honest 1X2!
-        opt_1x2 = _find_1x2(protag)
-        if opt_1x2:
-            chosen_opt = opt_1x2
-            role_ko = "상대 득점저항 감안 1골 차 정직 단통"
+        # Also skip ultra-compressed heavy mismatches (`DEEP_*_MINUS_OPEN`) where 1-goal risk blocks `-1` and `1X2` belongs to Proto LIVE.
+        if regime not in ("DEEP_HOME_MINUS_OPEN", "DEEP_AWAY_MINUS_OPEN"):
+            opt_1x2 = _find_1x2(protag)
+            if opt_1x2:
+                chosen_opt = opt_1x2
+                role_ko = "상대 득점저항 감안 1골 차 정직 단통"
 
     elif grain == "TIGHT_DEADLOCK_DRAW":
         draw_1x2 = _find_1x2("draw")
-        if draw_1x2 and ("draw" in steam_all or tg["home"] + tg["away"] >= 2):
+        if draw_1x2 and ("draw" in steam_all or tg["home"] + tg["away"] >= 2 or len(pro_sig.get("draw") or []) >= 2):
             chosen_opt = draw_1x2
             role_ko = "수비블록·선방 상쇄 무승부 직격"
+
+    elif grain == "BALANCED_CONTEST":
+        # Rescue balanced 1X2 matchups when overseas/Betman flow and 5-stage signals align on a clean 1X2 side
+        for cand_sd, cand_role in (
+            ("home", "백중세 안방 전술·배당 우위 단통"),
+            ("away", "백중세 원정 전술·배당 우위 단통"),
+            ("draw", "백중세 수비 상쇄 무승부 승부처"),
+        ):
+            c_opt = _find_1x2(cand_sd)
+            if c_opt and (cand_sd in steam_all or c_opt.get("betman_steam_drop")) and int(c_opt["support_count"]) >= int(c_opt["conflict_count"]) + 2:
+                chosen_opt = c_opt
+                role_ko = cand_role
+                break
 
     if chosen_opt is None:
         return None
@@ -1639,15 +1872,16 @@ def select_manager_honeypot_pick(
     col_c = int(dossier.get("domains_collected") or 0)
     app_c = max(1, int(dossier.get("domains_applicable") or 1))
 
-    # Internal ordering key for ranking multiple valid causal picks without any odds multiplication
+    # Internal ordering key for ranking Top-10 valid causal picks without any odds multiplication
     grain_priority = {
         "BLOWOUT_ROUT": 6.0,
-        "CLEAN_2GOAL_WIN": 5.5,
-        "FAV_BUBBLE_DIRECT_UPSET": 5.4,
-        "FAV_BUBBLE_PLUS_SHIELD": 5.2,
-        "CONTESTED_1GOAL_WIN": 5.0,
-        "TIGHT_DEADLOCK_DRAW": 4.6,
-    }.get(grain, 4.0)
+        "CLEAN_2GOAL_WIN": 5.6,
+        "FAV_BUBBLE_DIRECT_UPSET": 5.5,
+        "CONTESTED_1GOAL_WIN": 5.3,
+        "FAV_BUBBLE_PLUS_SHIELD": 5.0,
+        "TIGHT_DEADLOCK_DRAW": 4.9,
+        "BALANCED_CONTEST": 4.7,
+    }.get(grain, 4.5)
     xi_align = 1.5 if dossier.get("lineup_confirmed") else (0.7 if dossier.get("partial_lineup_confirmed") else 0.0)
     shots_align = 1.2 if both_shots else 0.0
     mkt_align = 1.0 if (chosen_opt["selection_side"] in steam_all or chosen_opt.get("betman_steam_drop")) else 0.0
@@ -1772,6 +2006,10 @@ def analyze_single_match(
     }
 
 
+def _norm_pair_token(name: Any) -> str:
+    return "".join(ch for ch in str(name or "").strip().casefold() if ch.isalnum())
+
+
 def analyze_toto14_round(
     toto_matches: Sequence[Dict[str, Any]],
     dossiers_by_id: Dict[str, Dict[str, Any]],
@@ -1781,6 +2019,10 @@ def analyze_toto14_round(
     m_ord = {"승": 0, "무": 1, "패": 2}
     slate: List[Dict[str, Any]] = []
     swing_candidates: List[Tuple[float, int]] = []
+
+    norm_proto_lookup: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for (ph, pa), pv in (proto_lookup_by_pair or {}).items():
+        norm_proto_lookup[(_norm_pair_token(ph), _norm_pair_token(pa))] = pv
 
     for idx, tm in enumerate(toto_matches):
         mid = str(tm.get("id") or f"TOTO_{idx + 1:02d}")
@@ -1792,35 +2034,82 @@ def analyze_toto14_round(
         dos.setdefault("away_ko", aw)
         dos.setdefault("league_ko", lg)
 
-        pm_ref = (proto_lookup_by_pair or {}).get((hm, aw)) or {}
-        board = analyze_betman_board(pm_ref)
+        nh, na = _norm_pair_token(hm), _norm_pair_token(aw)
+        pm_ref = (
+            (proto_lookup_by_pair or {}).get((hm, aw))
+            or norm_proto_lookup.get((nh, na))
+        )
+        if pm_ref is None and nh and na:
+            for (k_h, k_a), pv in norm_proto_lookup.items():
+                if (k_h.startswith(nh) or nh.startswith(k_h)) and (k_a.startswith(na) or na.startswith(k_a)):
+                    pm_ref = pv
+                    break
+        board = analyze_betman_board(pm_ref or {})
 
-        # Always run real 5-stage synthesis (uses real tier gap, H2H, overseas/Proto odds & stats — NEVER public polls!)
+        # Run 5-stage synthesis strictly on real stats, tactics, H2H & overseas/Proto odds
         synth = synthesize_evidence_and_distribution(board, dos)
         s1x2 = synth["summary"]["share_1x2"]
         sh, sd_w, sa = s1x2["home"], s1x2["draw"], s1x2["away"]
         exp_sc = synth["summary"]["expected_score"]
         badges = synth["domain_badges"]
         pro_sig = synth["pro_signals"]
+        ov = dos.get("overseas") or {}
+        steam_all = set(ov.get("steam_sides") or []) | set(ov.get("ah_steam_sides") or [])
         grain = synth["score_grain"]
         protag = synth["grain_protagonist"]
+        tot_exp_g = synth["lambda_home"] + synth["mu_away"]
 
         share_map = {"승": sh, "무": sd_w, "패": sa}
         ordered_marks = sorted(("승", "무", "패"), key=lambda k: share_map[k], reverse=True)
         prim = ordered_marks[0]
         sec = ordered_marks[1]
 
-        # Align primary mark with explicit 5-stage causal grain when grain is decisive
-        if grain in ("BLOWOUT_ROUT", "CLEAN_2GOAL_WIN", "CONTESTED_1GOAL_WIN", "FAV_BUBBLE_DIRECT_UPSET") and protag in ("home", "away"):
-            prim = "승" if protag == "home" else "패"
-            rem_marks = sorted([m for m in ("승", "무", "패") if m != prim], key=lambda k: share_map[k], reverse=True)
-            sec = rem_marks[0]
-        elif grain == "TIGHT_DEADLOCK_DRAW":
-            prim = "무"
-            rem_marks = sorted([m for m in ("승", "패")], key=lambda k: share_map[k], reverse=True)
-            sec = rem_marks[0]
+        # 5-Stage Causal Mark Determination (prevents 36-cell vs 9-cell grid sum bias from erasing true `무` deadlocks!)
+        win_gap = abs(sh - sa)
+        sig_gap = abs(len(pro_sig["home"]) - len(pro_sig["away"]))
+        is_causal_draw_deadlock = (
+            grain == "TIGHT_DEADLOCK_DRAW"
+            or (
+                grain in ("BALANCED_CONTEST", "FAV_BUBBLE_PLUS_SHIELD")
+                and win_gap <= 0.068
+                and sig_gap <= 1
+                and sd_w >= 0.248
+                and (
+                    len(pro_sig["draw"]) >= 1
+                    or "draw" in steam_all
+                    or tot_exp_g <= 2.48
+                    or exp_sc in ("0:0", "1:1")
+                )
+            )
+            or (win_gap <= 0.095 and "draw" in steam_all and len(pro_sig["draw"]) >= 2)
+        )
 
-        gap_12 = share_map[prim] - share_map[sec]
+        if is_causal_draw_deadlock:
+            prim = "무"
+            sec = "승" if sh >= sa else "패"
+            if ":" in exp_sc:
+                eh_s, ea_s = exp_sc.split(":", 1)
+                if eh_s != ea_s:
+                    exp_sc = "0:0" if tot_exp_g < 1.55 else "1:1"
+        elif grain in ("BLOWOUT_ROUT", "CLEAN_2GOAL_WIN", "CONTESTED_1GOAL_WIN", "FAV_BUBBLE_DIRECT_UPSET") and protag in ("home", "away"):
+            prim = "승" if protag == "home" else "패"
+            if grain in ("CONTESTED_1GOAL_WIN", "FAV_BUBBLE_DIRECT_UPSET") and sd_w >= 0.245 and win_gap <= 0.16 and tot_exp_g <= 2.95:
+                sec = "무"
+            else:
+                rem_marks = sorted([m for m in ("승", "무", "패") if m != prim], key=lambda k: share_map[k], reverse=True)
+                sec = rem_marks[0]
+        elif grain == "FAV_BUBBLE_PLUS_SHIELD" and protag in ("home", "away"):
+            dog_mk = "승" if protag == "home" else "패"
+            if len(pro_sig[protag]) > len(pro_sig["away" if protag == "home" else "home"]) and share_map[dog_mk] >= sd_w:
+                prim = dog_mk
+                sec = "무"
+            else:
+                prim = "무"
+                sec = dog_mk
+                if ":" in exp_sc and exp_sc.split(":")[0] != exp_sc.split(":")[1]:
+                    exp_sc = "1:1"
+
+        gap_12 = abs(share_map[prim] - share_map[sec])
         lead_side = {"승": "home", "무": "draw", "패": "away"}[prim]
         oth_side = "away" if lead_side == "home" else ("home" if lead_side == "away" else "draw")
         net_lead_sig = len(pro_sig.get(lead_side) or []) - (len(pro_sig.get(oth_side) or []) if lead_side in ("home", "away") else 0)
