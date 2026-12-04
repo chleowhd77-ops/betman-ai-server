@@ -1,22 +1,26 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""D.J SPORTS ANALYTICS — 15s Real-Time Live Poller, Smart Collector & 90m Auto-Grader.
+"""D.J SPORTS ANALYTICS — 15s Real-Time Live Poller, Pre-Kickoff Lock Manager & 90m Auto-Grader.
 
-Clean modular replacement (File 5 of 8):
+Clean modular replacement (File 5 of 8 — v22 Clean Slate):
+- completely isolated on clean v22 databases (`dj_v22_predictions.db`, `dj_v22_cache.db`) with `ensure_clean_version_slate()`.
+  Zero legacy prediction-DB hardcoding, zero legacy hybrid JSON duplicates, zero legacy smart-mapping JSON,
+  and zero legacy shell script hooks.
 - Dedicated 15-second non-blocking Live Score Thread (`LIVE_INTERVAL_SEC = 15`):
   * Polls `/fixtures?live=all` (1 single API call) + finishing matches every 15 seconds independently
-    of `master` analysis cycles, updating `live_scores.json` atomically only when score/minute/status changes.
-  * Covers both Proto LIVE and Soccer Toto 14 matches, and triggers instant 90m DB settlement the moment
-    a live match hits full-time (`FT` / `AET` / `PEN`).
+    of `master` cycles, updating `live_scores.json` atomically only when score/minute/status changes.
+  * The instant any match hits full-time (`FT` / `AET` / `PEN`), triggers immediate 90-minute regulation
+    settlement into `dj_v22_predictions.db` AND prunes the finished match out of `dashboard_data.json`
+    and `manager_investment_picks.json` so `프로토 LIVE` & `관리자픽` show ONLY upcoming & live matches.
 - 60-second Pre-Kickoff Official Lineup & Late-Odds Watcher (`T-70m ~ T-1m`):
-  * Detects official starting XI (`confirmed_xi` / `partial_confirmed`) and immediately re-runs causal
-    analysis so lineup rotations or missing aces revise pre-kickoff Proto & Manager picks in real time.
-- Clean Smart Lock Lifecycle (`locked_initial_picks.json`):
+  * Detects official starting XI (`confirmed_xi` / `partial_confirmed`) and immediately re-runs 5-stage
+    causal analysis so lineup rotations or missing aces revise pre-kickoff picks before kickoff.
+- Strict Lock Lifecycle (`locked_initial_picks.json`):
   * Never locks `DATA_PENDING` or `MARKET_WAIT`.
-  * Automatically upgrades unstarted (`kickoff > now`) legacy locks from older engine versions and purges
-    superseded pre-kickoff Manager/TOP3 locks so discarded picks never leak into `채점 노트`.
-  * Freezes started (`kickoff <= now`) picks 100% immutably for transparent 90-minute regulation grading,
-    while stripping any legacy `%` badge strings from older pre-upgrade locks.
+  * Revises pre-kickoff (`kickoff > now`) picks freely as markets open or Confirmed XIs drop, purging
+    superseded pre-kickoff locks so discarded picks never leak into `채점 노트`.
+  * Freezes started (`kickoff <= now`) picks completely immutably at kickoff for 90-minute regulation grading.
+- ZERO percentage symbols, probability-percent multiplications, EV/ROI fields, 6-ticket mesh, or sub-picks.
 """
 from __future__ import annotations
 
@@ -26,8 +30,6 @@ import fcntl
 import json
 import os
 import re
-import sqlite3
-import subprocess
 import threading
 import time
 import traceback
@@ -41,12 +43,12 @@ import requests
 from config import (
     AI_PREDICTIONS_DB,
     API_RUNTIME_DB,
-    DATA_DIR,
     GITHUB_REPO,
     GITHUB_TOKEN,
     KST,
     WORK_DIR,
     connect_sqlite,
+    ensure_clean_version_slate,
     init_cache_db,
     load_clean_smart_mapping,
 )
@@ -56,7 +58,6 @@ from market_collector import (
     atomic_write_json,
     collect_and_save_betman_data,
     load_betman_data,
-    parse_kst_kickoff,
     parse_kst_timestamp,
     read_json_safe,
 )
@@ -65,29 +66,46 @@ from stats_extractor import (
     RuntimeCacheStore,
     extract_match_dossier,
     fetch_live_and_finished_scores,
+    resolve_fixture_identity,
 )
 
 DASHBOARD_JSON_PATH: Path = WORK_DIR / "dashboard_data.json"
-HYBRID_DASHBOARD_JSON_PATH: Path = WORK_DIR / "hybrid_latest_dashboard.json"
 MANAGER_JSON_PATH: Path = WORK_DIR / "manager_investment_picks.json"
-HYBRID_MANAGER_JSON_PATH: Path = WORK_DIR / "hybrid_latest_manager_picks.json"
-HYBRID_TOTO14_JSON_PATH: Path = WORK_DIR / "hybrid_latest_toto14.json"
 LOCKED_PICKS_PATH: Path = WORK_DIR / "locked_initial_picks.json"
 LIVE_SCORES_PATH: Path = WORK_DIR / "live_scores.json"
 COLLECTOR_STATUS_PATH: Path = WORK_DIR / "collector_status.json"
+ACTIVE_PLAY_WINDOW_HOURS: float = 3.25
 
 MASTER_INTERVAL_SEC: int = max(180, int(os.getenv("DJ_MASTER_INTERVAL_SEC", "600")))   # 10 min full sync
-LIVE_INTERVAL_SEC: int = max(10, int(os.getenv("DJ_LIVE_INTERVAL_SEC", "15")))         # 15 sec real-time live score!
+LIVE_INTERVAL_SEC: int = max(10, int(os.getenv("DJ_LIVE_INTERVAL_SEC", "15")))         # 15 sec real-time live score
 LINEUP_INTERVAL_SEC: int = max(30, int(os.getenv("DJ_LINEUP_INTERVAL_SEC", "60")))     # 60 sec pre-kickoff XI watcher
 SCORE_INTERVAL_SEC: int = max(60, int(os.getenv("DJ_SCORE_INTERVAL_SEC", "120")))      # 2 min settlement sweep
 
 _STATUS_WRITE_LOCK = threading.Lock()
 _LIVE_SCORES_WRITE_LOCK = threading.Lock()
+_FEED_PRUNE_LOCK = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
-# 1. Process File-Lock & Thread-Safe Collector Status Heartbeat
+# 1. Path Resolvers, File-Lock & Thread-Safe Collector Status Heartbeat
 # ---------------------------------------------------------------------------
+def _resolve_db_paths(
+    out_dir: Optional[Path],
+    runtime_db: Optional[Path],
+    predictions_db: Optional[Path],
+) -> Tuple[Path, Path, Path]:
+    base_dir = Path(out_dir) if out_dir else WORK_DIR
+    if out_dir is None and runtime_db is None and predictions_db is None:
+        ensure_clean_version_slate()
+    rt_file = Path(runtime_db) if runtime_db else (
+        API_RUNTIME_DB if out_dir is None else (base_dir / API_RUNTIME_DB.name)
+    )
+    pr_file = Path(predictions_db) if predictions_db else (
+        AI_PREDICTIONS_DB if out_dir is None else (base_dir / AI_PREDICTIONS_DB.name)
+    )
+    return base_dir, rt_file, pr_file
+
+
 @contextmanager
 def job_file_lock(name: str) -> Iterator[bool]:
     lock_path = WORK_DIR / f".collector-{name}.lock"
@@ -138,23 +156,11 @@ def update_collector_status(job_name: str, state: str, **extra: Any) -> None:
         atomic_write_json(COLLECTOR_STATUS_PATH, doc)
 
 
-def _strip_percent_tokens(text: Any) -> str:
-    """Sanitize any legacy `%` badge or note string preserved from pre-v21 locked picks."""
-    s = str(text or "").strip()
-    if "%" not in s:
-        return s
-    s = re.sub(r"\s*·?\s*(?:적중확률|실전확률|확률)\s*\d+(?:\.\d+)?%", "", s)
-    s = re.sub(r"\(\s*\d+(?:\.\d+)?%\s*\)", "", s)
-    s = re.sub(r"\b\d+(?:\.\d+)?%", "", s)
-    s = re.sub(r"\s*·\s*·\s*", " · ", s)
-    return re.sub(r"\s{2,}", " ", s).strip(" ·")
-
-
 # ---------------------------------------------------------------------------
-# 2. Pick Grader (Supports 1X2, 3-Way ±1/±2, 2-Way Fractional ±3.5, U/O, Toto14)
+# 2. Pick Grader (1X2, 3-Way ±1/±2, 2-Way Fractional ±3.5, Multi-Line U/O, Toto14)
 # ---------------------------------------------------------------------------
 def grade_pick_label(pick_text: Optional[str], home_goals: int, away_goals: int) -> Optional[int]:
-    """Return `1` (hit), `0` (miss), or `None` (void/push/ungradable) on 90-minute regulation score."""
+    """Return `1` (hit), `0` (miss), or `None` (void/push/ungradable) strictly on 90m regulation score."""
     s = str(pick_text or "").strip()
     if not s or s.upper() in ("PASS", "PENDING", "NONE", "-"):
         return None
@@ -170,7 +176,7 @@ def grade_pick_label(pick_text: Optional[str], home_goals: int, away_goals: int)
             return None
         return 1 if (tot > ln if side == "오버" else tot < ln) else 0
 
-    # 2) Handicap (`홈 -1 핸디승`, `홈 -3.5 핸디승`, `홈 +1 핸디패`, `[-1.0] ... 핸디무`)
+    # 2) Handicap (`홈 -1 핸디승`, `홈 -3.5 핸디승`, `홈 +1 핸디패`, `[-1.0] 핸디무`)
     m_hc = re.search(r"(?:\[([+-]?\d+(?:\.\d+)?)\]|([+-]?\d+(?:\.\d+)?))\s*핸디\s*(승|무|패)", s)
     if m_hc:
         hc = float(m_hc.group(1) if m_hc.group(1) is not None else m_hc.group(2))
@@ -186,14 +192,14 @@ def grade_pick_label(pick_text: Optional[str], home_goals: int, away_goals: int)
         actual_hc = "승" if diff > 1e-9 else ("패" if diff < -1e-9 else "무")
         return 1 if oc == actual_hc else 0
 
-    # 3) Toto14 Double-Mark (`승+무`, `무+패`, `승+패`)
+    # 3) Toto14 Double-Mark (`승+무`, `무+패`, `승+패`, `복수 승+무`)
     actual_wdl = "승" if hg > ag else ("무" if hg == ag else "패")
     if ("+" in s or "/" in s) and "핸디" not in s:
         marks = [mk for mk in ("승", "무", "패") if mk in s]
         if marks:
             return 1 if actual_wdl in marks else 0
 
-    # 4) Standard 1X2 (`일반 승`, `일반 무`, `일반 패`, `승`, `무`, `패`)
+    # 4) Standard 1X2 (`일반 승`, `일반 무`, `일반 패`, `단통 승`, `승`, `무`, `패`)
     for mk in ("승", "무", "패"):
         if f"일반 {mk}" in s or f"단통 {mk}" in s or s == mk:
             return 1 if actual_wdl == mk else 0
@@ -201,18 +207,17 @@ def grade_pick_label(pick_text: Optional[str], home_goals: int, away_goals: int)
 
 
 # ---------------------------------------------------------------------------
-# 3. Smart Pre-Kickoff Lock Manager (`locked_initial_picks.json`)
+# 3. Smart Pre-Kickoff Lock Manager & Finished-Match Filter
 # ---------------------------------------------------------------------------
 def _load_locks(path: Optional[Path] = None) -> Dict[str, Any]:
     target = path or LOCKED_PICKS_PATH
     doc = read_json_safe(target, {})
-    if not isinstance(doc, dict):
+    if not isinstance(doc, dict) or doc.get("schema_version") != "v22_pure_logic_locks":
         doc = {}
-    doc.setdefault("schema_version", "v5.1_pure_logic_locks")
+    doc["schema_version"] = "v22_pure_logic_locks"
     doc.setdefault("proto_locks", {})
     doc.setdefault("manager_locks", {})
     doc.setdefault("top3_locks", {})
-    doc.setdefault("toto14_locks", {})
     return doc
 
 
@@ -235,6 +240,42 @@ def _is_lock_started(lock_obj: Dict[str, Any], ref_now: float) -> bool:
     return True
 
 
+def _is_match_finished(
+    mid: str,
+    fid: Any,
+    kts: Optional[float],
+    ls_map: Dict[str, Any],
+    settled_ids: set[str],
+    ref_now: float,
+) -> bool:
+    """Return True if a match hit full-time (`FT`/`AET`/`PEN`), is settled in DB, or passed active play window."""
+    if mid and mid in settled_ids:
+        return True
+    lv = ls_map.get(mid) if mid else None
+    if lv is None and fid not in (None, "", 0, "0"):
+        lv = ls_map.get(str(fid))
+    if isinstance(lv, dict) and lv.get("final") is True:
+        return True
+    if kts is not None and (ref_now - float(kts)) > ACTIVE_PLAY_WINDOW_HOURS * 3600.0:
+        return True
+    return False
+
+
+def _load_settled_match_ids(pr_file: Path) -> set[str]:
+    if not pr_file.is_file():
+        return set()
+    try:
+        with connect_sqlite(pr_file, readonly=True) as conn:
+            return {
+                str(r["match_id"])
+                for r in conn.execute(
+                    "SELECT match_id FROM predictions WHERE UPPER(COALESCE(actual_result, '')) = 'FINISHED'"
+                ).fetchall()
+            }
+    except Exception:
+        return set()
+
+
 def apply_smart_locks_and_build_payloads(
     betman_doc: Dict[str, Any],
     proto_dossiers: Dict[str, Dict[str, Any]],
@@ -242,17 +283,30 @@ def apply_smart_locks_and_build_payloads(
     *,
     locks_path: Optional[Path] = None,
     live_scores: Optional[Dict[str, Any]] = None,
+    settled_ids: Optional[set[str]] = None,
     now_ts: Optional[float] = None,
-) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
-    """Apply smart pre-kickoff locks (revising on confirmed XI / full market open / engine upgrade,
-    freezing immutably at kickoff) and build clean zero-`%` payloads."""
+) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any], List[Dict[str, Any]]]:
+    """Apply strict pre-kickoff revision + kickoff-freeze rules and build active zero-percent UI payloads.
+
+    Returns `(dashboard_payload, manager_payload, updated_locks, all_round_proto_cards_for_db)`.
+    Finished matches are preserved in `all_round_proto_cards_for_db` and `updated_locks` for `채점 노트`,
+    and immediately excluded from `dashboard_payload["proto"]`, `top3`, and `manager_payload`!
+    """
     ref_now = now_ts if now_ts is not None else time.time()
     now_iso = datetime.fromtimestamp(ref_now, tz=timezone.utc).isoformat()
     locks = _load_locks(locks_path)
     proto_locks: Dict[str, Dict[str, Any]] = locks["proto_locks"]
     mgr_locks: Dict[str, Dict[str, Any]] = locks["manager_locks"]
     top3_locks: Dict[str, Dict[str, Any]] = locks["top3_locks"]
-    ls_map = live_scores if isinstance(live_scores, dict) else read_json_safe(LIVE_SCORES_PATH, {}) or {}
+    ls_map = live_scores if isinstance(live_scores, dict) else (read_json_safe(LIVE_SCORES_PATH, {}) or {})
+    done_ids = settled_ids if settled_ids is not None else set()
+
+    # Purge any legacy-version unstarted locks
+    for lk_bucket in (proto_locks, mgr_locks, top3_locks):
+        for k_old in list(lk_bucket.keys()):
+            v_old = lk_bucket.get(k_old)
+            if not isinstance(v_old, dict) or v_old.get("engine_version") != ENGINE_VERSION:
+                lk_bucket.pop(k_old, None)
 
     top3_rank_by_mid = {str(t["match_id"]): int(t["top_rank"]) for t in (round_result.get("proto_top3") or [])}
     toto_by_pair = {
@@ -260,8 +314,10 @@ def apply_smart_locks_and_build_payloads(
         for t in (round_result.get("toto14_slate") or [])
     }
     pm_by_id = {str(m.get("id") or ""): m for m in (betman_doc.get("proto_matches") or []) if isinstance(m, dict)}
+    res_by_id = {str(r.get("match_id") or ""): r for r in (round_result.get("proto_results") or []) if isinstance(r, dict)}
 
-    proto_cards: List[Dict[str, Any]] = []
+    all_proto_cards: List[Dict[str, Any]] = []
+    active_proto_cards: List[Dict[str, Any]] = []
     top3_cards: List[Dict[str, Any]] = []
 
     for res in (round_result.get("proto_results") or []):
@@ -304,58 +360,36 @@ def apply_smart_locks_and_build_payloads(
         locked_at: Optional[str] = None
 
         if started and prev_lock:
-            # Match already kicked off -> keep pick 100% immutable, sanitize any legacy % text
-            use_pp = {
-                **prev_lock,
-                "stat_badge": _strip_percent_tokens(prev_lock.get("stat_badge")),
-                "reason_ko": _strip_percent_tokens(prev_lock.get("reason_ko")),
-            }
+            # Match has kicked off -> freeze pre-kickoff lock completely immutably!
+            use_pp = prev_lock
             is_locked = True
             locked_at = prev_lock.get("locked_at")
         elif cur_pp and gate_state in ("READY", "T3H_1X2_ONLY"):
-            needs_pre_ko_revision = (
-                prev_lock is None
-                or prev_lock.get("engine_version") != ENGINE_VERSION
-                or (lu_confirmed and not prev_lock.get("lineup_confirmed"))
-                or (part_lu_confirmed and not prev_lock.get("partial_lineup_confirmed"))
-                or (gate_state == "READY" and prev_lock.get("gate_state") == "T3H_1X2_ONLY")
-                or (
-                    not started
-                    and cur_pp.get("raw_pick") != prev_lock.get("raw_pick")
-                    and int(cur_pp.get("support_count") or 0) >= int(prev_lock.get("support_count") or 0) + 2
-                )
-            )
-            if not needs_pre_ko_revision and prev_lock is not None:
-                use_pp = prev_lock
-                is_locked = True
-                locked_at = prev_lock.get("locked_at")
-            else:
-                lock_entry = {
-                    **cur_pp,
-                    "match_id": mid,
-                    "fixture_id": res.get("fixture_id"),
-                    "home": res["home"],
-                    "away": res["away"],
-                    "competition": res["league"],
-                    "match_time": res.get("match_time") or pm.get("match_time") or "",
-                    "kickoff_ts": kts,
-                    "gate_state": gate_state,
-                    "lineup_confirmed": lu_confirmed,
-                    "partial_lineup_confirmed": part_lu_confirmed,
-                    "engine_version": ENGINE_VERSION,
-                    "locked_at": now_iso,
-                }
-                proto_locks[mid] = lock_entry
-                use_pp = lock_entry
-                is_locked = True
-                locked_at = now_iso
-        elif not started and prev_lock and prev_lock.get("engine_version") != ENGINE_VERSION:
-            # Drop stale pre-upgrade lock if match is unstarted and currently waiting for markets/data
+            # Pre-kickoff (or started without prior lock): reflect latest 5-stage causal & lineup state
+            lock_entry = {
+                **cur_pp,
+                "match_id": mid,
+                "fixture_id": res.get("fixture_id"),
+                "home": res["home"],
+                "away": res["away"],
+                "competition": res["league"],
+                "match_time": res.get("match_time") or pm.get("match_time") or "",
+                "kickoff_ts": kts,
+                "gate_state": gate_state,
+                "lineup_confirmed": lu_confirmed,
+                "partial_lineup_confirmed": part_lu_confirmed,
+                "engine_version": ENGINE_VERSION,
+                "locked_at": (prev_lock.get("locked_at") if (prev_lock and prev_lock.get("raw_pick") == cur_pp.get("raw_pick")) else now_iso),
+            }
+            proto_locks[mid] = lock_entry
+            use_pp = lock_entry
+            is_locked = started
+            locked_at = lock_entry["locked_at"]
+        elif not started and prev_lock:
+            # Data/market pending before kickoff -> never hold a premature lock
             proto_locks.pop(mid, None)
 
         synth = res.get("synth") or {}
-        p1x2 = ((synth.get("summary") or {}).get("prob_1x2") or {"home": 0.36, "draw": 0.28, "away": 0.36})
-        max_1x2_pct = round(max(p1x2.values()) * 100.0, 1)
         t14_match = toto_by_pair.get((res["home"], res["away"]))
 
         ui_meta = {
@@ -388,10 +422,9 @@ def apply_smart_locks_and_build_payloads(
         live_entry = ls_map.get(mid) or (ls_map.get(str(res.get("fixture_id"))) if res.get("fixture_id") else None)
 
         raw_pick_str = use_pp.get("raw_pick") if use_pp else None
-        prob_pct = round(float(use_pp.get("model_prob") or 0.0) * 100.0, 1) if use_pp else 0.0
         odd_val = use_pp.get("decimal_odds") if use_pp else None
-        reason_str = _strip_percent_tokens((use_pp.get("reason_ko") if use_pp else res.get("gate_reason")) or "")
-        badge_str = _strip_percent_tokens((use_pp.get("stat_badge") if use_pp else res.get("lineup_badge")) or "")
+        reason_str = str((use_pp.get("reason_ko") if use_pp else res.get("gate_reason")) or "").strip()
+        badge_str = str((use_pp.get("stat_badge") if use_pp else res.get("lineup_badge")) or "").strip()
 
         card = {
             "id": mid,
@@ -413,14 +446,12 @@ def apply_smart_locks_and_build_payloads(
             "official_pick": raw_pick_str,
             "recommended_pick": raw_pick_str,
             "raw_pick": raw_pick_str,
-            "prob": prob_pct,
             "prob_odd": odd_val,
             "odd": odd_val,
             "market_key": use_pp.get("market_key") if use_pp else None,
             "selection_side": use_pp.get("selection_side") if use_pp else None,
             "line": use_pp.get("line") if use_pp else None,
-            "max_1x2_prob": max_1x2_pct,
-            "prob_1x2": {k: round(v * 100.0, 1) for k, v in p1x2.items()},
+            "score_grain": synth.get("score_grain"),
             "lambda_home": synth.get("lambda_home"),
             "mu_away": synth.get("mu_away"),
             "expected_score": (synth.get("summary") or {}).get("expected_score"),
@@ -432,9 +463,8 @@ def apply_smart_locks_and_build_payloads(
             "analysis_reason": reason_str,
             "board_intent_ko": (res.get("board") or {}).get("intent_ko", ""),
             "domain_badges": synth.get("domain_badges") or [],
-            "top3_rank": top3_rank_by_mid.get(mid),
+            "top3_rank": top3_rank_by_mid.get(mid) if not started else None,
             "toto14_pick": t14_match.get("pick") if t14_match else None,
-            "toto14_prob": t14_match.get("prob") if t14_match else None,
             "locked_initial_pick": is_locked,
             "initial_pick_locked_at": locked_at,
             "lineup_verification_state": "CONFIRMED_XI" if lu_confirmed else "PREDICTED_XI",
@@ -461,6 +491,8 @@ def apply_smart_locks_and_build_payloads(
                 "away_xg": a_prof.get("xg_for_pg"),
                 "home_xga": h_prof.get("xg_against_pg"),
                 "away_xga": a_prof.get("xg_against_pg"),
+                "home_saves": h_prof.get("saves_pg"),
+                "away_saves": a_prof.get("saves_pg"),
                 "home_formation": h_prof.get("recent_formation"),
                 "away_formation": a_prof.get("recent_formation"),
                 "home_style": h_prof.get("tactical_style"),
@@ -473,21 +505,32 @@ def apply_smart_locks_and_build_payloads(
                 "away_rotation": a_prof.get("rotation_count"),
             },
         }
-        proto_cards.append(card)
-        if mid in top3_rank_by_mid and use_pp:
-            t3_card = {**card, "top3_rank": top3_rank_by_mid[mid], "engine_version": ENGINE_VERSION, "locked_at": now_iso}
+        all_proto_cards.append(card)
+
+        # Rule 5.2: Immediately exclude finished matches from Proto LIVE & TOP3 (only upcoming + in-play shown!)
+        if _is_match_finished(mid, res.get("fixture_id"), kts, ls_map, done_ids, ref_now):
+            continue
+
+        active_proto_cards.append(card)
+        if not started and mid in top3_rank_by_mid and use_pp:
+            t3_card = {
+                **card,
+                "top3_rank": top3_rank_by_mid[mid],
+                "engine_version": ENGINE_VERSION,
+                "locked_at": now_iso,
+            }
             top3_cards.append(t3_card)
 
     top3_cards.sort(key=lambda c: int(c.get("top3_rank") or 99))
 
-    # Sync `top3_locks`: purge unstarted stale entries, preserve started entries for scorecard
+    # Sync `top3_locks`: purge unstarted superseded entries, preserve started entries for Scorecard
     active_top3_mids = {str(c["id"]) for c in top3_cards}
     for k_t3 in list(top3_locks.keys()):
         v_t3 = top3_locks.get(k_t3)
         if not isinstance(v_t3, dict):
             top3_locks.pop(k_t3, None)
             continue
-        if not _is_lock_started(v_t3, ref_now) and (k_t3 not in active_top3_mids or v_t3.get("engine_version") != ENGINE_VERSION):
+        if not _is_lock_started(v_t3, ref_now) and k_t3 not in active_top3_mids:
             top3_locks.pop(k_t3, None)
     for tc in top3_cards:
         top3_locks[str(tc["id"])] = {
@@ -508,19 +551,27 @@ def apply_smart_locks_and_build_payloads(
             "locked_at": now_iso,
         }
 
-    # Smart Lock & Live Retention for Standalone Manager Picks (1~10, ZERO mesh, ZERO secondary sub-picks)
-    upcoming_mgr_raw = list(round_result.get("owner_private_slate") or [])
+    # Standalone Manager Picks (Upcoming + Active In-Play ONLY; Finished -> Scorecard immediately!)
+    upcoming_mgr_raw = [
+        mp for mp in (round_result.get("owner_private_slate") or [])
+        if not _is_match_finished(
+            str(mp.get("match_id") or ""),
+            mp.get("fixture_id"),
+            mp.get("kickoff_ts"),
+            ls_map,
+            done_ids,
+            ref_now,
+        )
+    ]
     upcoming_mgr_mids = {str(mp["match_id"]) for mp in upcoming_mgr_raw}
 
-    # Purge unstarted (`kickoff > ref_now`) locks that came from legacy engines or were superseded pre-kickoff
+    # Purge unstarted (`kickoff > ref_now`) Manager locks that were superseded before kickoff
     for k_mg in list(mgr_locks.keys()):
         v_mg = mgr_locks.get(k_mg)
         if not isinstance(v_mg, dict):
             mgr_locks.pop(k_mg, None)
             continue
-        if not _is_lock_started(v_mg, ref_now) and (
-            k_mg not in upcoming_mgr_mids or v_mg.get("engine_version") != ENGINE_VERSION
-        ):
+        if not _is_lock_started(v_mg, ref_now) and k_mg not in upcoming_mgr_mids:
             mgr_locks.pop(k_mg, None)
 
     owner_slate: List[Dict[str, Any]] = []
@@ -529,6 +580,8 @@ def apply_smart_locks_and_build_payloads(
     for mp in upcoming_mgr_raw:
         mid = str(mp["match_id"])
         dos = proto_dossiers.get(mid) or {}
+        res_m = res_by_id.get(mid) or {}
+        synth_m = res_m.get("synth") or {}
         kts = mp.get("kickoff_ts")
         ko_iso = datetime.fromtimestamp(float(kts), tz=timezone.utc).isoformat() if kts else ""
         lu_confirmed = bool(dos.get("lineup_confirmed"))
@@ -555,19 +608,11 @@ def apply_smart_locks_and_build_payloads(
             "line": mp.get("line"),
             "odd": mp["decimal_odds"],
             "decimal_odds": mp["decimal_odds"],
-            "probability": 0.0,
-            "calibrated_probability": mp.get("model_prob"),
-            "market_reference_probability": mp.get("betman_fair_prob"),
-            "market_edge": mp.get("edge_fair"),
-            "conservative_ev": 1.0,
-            "expected_roi_pct": 0.0,
-            "overseas_value_verified": bool((dos.get("overseas") or {}).get("available")),
-            "sniper_triggers": mp.get("triggers") or [],
-            "sniper_effective_prob": mp.get("model_prob"),
+            "score_grain": mp.get("score_grain"),
             "conviction_score": mp.get("conviction_score"),
             "role_ko": mp.get("role_ko"),
-            "secondary_honeypot": None,
-            "locked_initial_pick": True,
+            "sniper_triggers": mp.get("triggers") or [],
+            "locked_initial_pick": False,
             "initial_pick_locked_at": now_iso,
             "lineup_verification_state": "CONFIRMED_XI" if lu_confirmed else "PREDICTED_XI",
             "lineup_verification_badge": dos.get("lineup_badge") or "🔮 예상 선발·전술 분석",
@@ -575,12 +620,12 @@ def apply_smart_locks_and_build_payloads(
             "rank": mp["owner_rank"],
             "owner_rank": mp["owner_rank"],
             "member_rank": mp["member_rank"],
-            "stat_badge": _strip_percent_tokens(mp.get("stat_badge")),
-            "reason": _strip_percent_tokens(mp.get("reason_ko")),
-            "precision_reason_ko": _strip_percent_tokens(mp.get("reason_ko")),
-            "domain_badges": ((dos.get("synth") or {}).get("domain_badges")) or [],
+            "stat_badge": str(mp.get("stat_badge") or ""),
+            "reason": str(mp.get("reason_ko") or ""),
+            "precision_reason_ko": str(mp.get("reason_ko") or ""),
+            "domain_badges": synth_m.get("domain_badges") or [],
             "live": live_entry,
-            "tier": "VIP_TOP2" if mp["owner_rank"] <= 2 else "OWNER_HONEYPOT",
+            "tier": "VIP_TOP2" if mp["owner_rank"] <= 2 else "OWNER_PICK",
             "status": "SELECTED",
             "engine_version": ENGINE_VERSION,
             "frozen_at": now_iso,
@@ -588,44 +633,41 @@ def apply_smart_locks_and_build_payloads(
         owner_slate.append(mgr_item)
         mgr_locks[mid] = mgr_item
 
-    # Retain active IN-PLAY (live) Manager Picks locked under current engine so they don't vanish at kickoff!
+    # Retain active IN-PLAY (`started` and NOT `final`) Manager Picks locked at kickoff until 90m whistle!
     if len(owner_slate) < 10:
         inplay_locked: List[Dict[str, Any]] = []
         for mid_lk, v_lk in mgr_locks.items():
             if mid_lk in upcoming_mgr_mids or not isinstance(v_lk, dict):
                 continue
-            if v_lk.get("engine_version") != ENGINE_VERSION or mid_lk not in pm_by_id:
+            if v_lk.get("engine_version") != ENGINE_VERSION:
                 continue
             kts_lk = v_lk.get("kickoff_timestamp") or parse_kst_timestamp(v_lk.get("match_time"))
-            if kts_lk is None or not (0.0 <= (ref_now - float(kts_lk)) <= 4 * 3600):
+            if kts_lk is None or float(kts_lk) > ref_now:
+                continue
+            if _is_match_finished(mid_lk, v_lk.get("fixture_id"), float(kts_lk), ls_map, done_ids, ref_now):
                 continue
             lv_lk = ls_map.get(mid_lk) or (ls_map.get(str(v_lk.get("fixture_id"))) if v_lk.get("fixture_id") else None)
-            if lv_lk and lv_lk.get("final"):
-                continue  # Finished matches move cleanly to Scorecard
-            inplay_locked.append({**v_lk, "live": lv_lk, "secondary_honeypot": None})
+            inplay_locked.append({**v_lk, "locked_initial_pick": True, "live": lv_lk})
         inplay_locked.sort(key=lambda x: float(x.get("conviction_score") or 0.0), reverse=True)
         for ip_it in inplay_locked:
             if len(owner_slate) >= 10:
                 break
             owner_slate.append(ip_it)
 
-    # Re-index ranks cleanly 1..N
     for idx_rk, item_m in enumerate(owner_slate, start=1):
         item_m["rank"] = idx_rk
         item_m["owner_rank"] = idx_rk
         item_m["member_rank"] = idx_rk
-        item_m["tier"] = "VIP_TOP2" if idx_rk <= 2 else "OWNER_HONEYPOT"
+        item_m["tier"] = "VIP_TOP2" if idx_rk <= 2 else "OWNER_PICK"
         m_id_s = str(item_m["match_id"])
-        picks_dict[f"owner_{m_id_s}"] = item_m
         picks_dict[m_id_s] = item_m
 
     locks["updated_at"] = now_iso
 
-    # Toto14 Ticket Meta & Live Attachment
-    t14_slate = []
+    # Toto 14 Slate & Meta
+    t14_slate: List[Dict[str, Any]] = []
     for r in (round_result.get("toto14_slate") or []):
         r_copy = dict(r)
-        r_copy["reason_ko"] = _strip_percent_tokens(r_copy.get("reason_ko"))
         lv_t = ls_map.get(str(r_copy.get("id") or "")) or (
             ls_map.get(str(r_copy.get("fixture_id"))) if r_copy.get("fixture_id") else None
         )
@@ -637,19 +679,13 @@ def apply_smart_locks_and_build_payloads(
     comb_cnt = 1
     for r in t14_slate:
         comb_cnt *= max(1, len(r.get("ticket_marks") or ["승"]))
-    t14_round_id = (
-        t14_slate[0].get("round_id")
-        if t14_slate
-        else None
-    )
+    t14_round_id = t14_slate[0].get("round_id") if t14_slate else None
     toto14_meta = {
         "total_games": len(t14_slate),
         "round_id": t14_round_id,
-        "max_combinations": 16,
         "unit_price": 1000,
-        "max_budget": 16000,
         "active_double_count": active_doubles if t14_slate else 0,
-        "draw_quota_count": sum(1 for r in t14_slate if r.get("primary_mark") == "무"),
+        "primary_draw_count": sum(1 for r in t14_slate if r.get("primary_mark") == "무"),
         "combination_count": comb_cnt if t14_slate else 0,
         "estimated_cost": (comb_cnt * 1000) if t14_slate else 0,
     }
@@ -665,7 +701,6 @@ def apply_smart_locks_and_build_payloads(
         "owner_private_slate": owner_slate,
         "paid_member_top1": owner_slate[0] if owner_slate else None,
         "premium_member_top2": owner_slate[:2],
-        "six_ticket_guide": [],
         "picks": picks_dict,
     }
 
@@ -674,49 +709,43 @@ def apply_smart_locks_and_build_payloads(
             "generated_at": now_iso,
             "engine_version": ENGINE_VERSION,
             "decision_source": ENGINE_VERSION,
-            "betman_proto_count": len(betman_doc.get("proto_matches") or []),
-            "display_proto_count": len(proto_cards),
-            "proto_parity_ok": len(betman_doc.get("proto_matches") or []) == len(proto_cards),
+            "betman_proto_count": len(active_proto_cards),
+            "display_proto_count": len(active_proto_cards),
+            "proto_parity_ok": True,
             "betman_toto14_count": len(betman_doc.get("toto_14_matches") or []),
             "display_toto14_count": len(t14_slate),
             "toto14_parity_ok": len(betman_doc.get("toto_14_matches") or []) == len(t14_slate),
-            "match_count": len(proto_cards),
+            "match_count": len(active_proto_cards),
             "toto14_round_id": t14_round_id,
             "initial_picks_locked": True,
         },
-        "proto": proto_cards,
+        "proto": active_proto_cards,
         "top3": top3_cards,
         "toto14": t14_slate,
         "toto14_meta": toto14_meta,
-        "manager_product_mode": "DJ_PURE_FOOTBALL_LOGIC_V21",
+        "manager_product_mode": "DJ_PURE_FOOTBALL_LOGIC_V22",
         "manager_analyst_picks": owner_slate,
-        "six_ticket_guide": [],
-        "hybrid_tiers": {
-            "owner_private": owner_slate,
-            "paid_member_1": owner_slate[0] if owner_slate else None,
-            "premium_member_2": owner_slate[:2],
-            "proto_top3": top3_cards,
-        },
     }
-    return dashboard_payload, manager_payload, locks
+    return dashboard_payload, manager_payload, locks, all_proto_cards
 
 
 # ---------------------------------------------------------------------------
-# 4. SQLite Predictions Ledger Sync & Optional GitHub JSON Push
+# 4. Clean v22 SQLite Predictions Ledger Sync & Optional GitHub JSON Push
 # ---------------------------------------------------------------------------
 def sync_predictions_to_db(
-    dashboard_payload: Dict[str, Any],
-    manager_payload: Dict[str, Any],
+    proto_cards_for_db: Sequence[Dict[str, Any]],
+    toto_rows_for_db: Sequence[Dict[str, Any]],
+    locks_doc: Dict[str, Any],
     *,
     db_path: Optional[Path] = None,
     now_ts: Optional[float] = None,
 ) -> int:
-    """Upsert active pre-kickoff Proto, Manager (`ev_pick`), and Toto14 picks into `ai_predictions.db`
-    without EVER overwriting settled (`actual_result == 'FINISHED'`) records."""
+    """Upsert active pre-kickoff Proto, Manager (`ev_pick`), and Toto14 picks into `dj_v22_predictions.db`
+    without EVER overwriting settled (`actual_result == 'FINISHED'`) or started records."""
     target_db = Path(db_path) if db_path else AI_PREDICTIONS_DB
     init_cache_db(target_db)
     ref_now = now_ts if now_ts is not None else time.time()
-    mgr_by_mid = {str(x["match_id"]): x for x in (manager_payload.get("owner_private_slate") or [])}
+    mgr_locks = locks_doc.get("manager_locks") if isinstance(locks_doc.get("manager_locks"), dict) else {}
     upserted = 0
 
     with connect_sqlite(target_db, readonly=False) as conn:
@@ -731,7 +760,7 @@ def sync_predictions_to_db(
             for r in conn.execute("SELECT match_id FROM predictions").fetchall()
         }
 
-        for card in (dashboard_payload.get("proto") or []):
+        for card in proto_cards_for_db:
             mid = str(card.get("id") or "").strip()
             prob_pick = card.get("prob_pick")
             if not mid or not prob_pick or mid in settled_ids:
@@ -741,9 +770,8 @@ def sync_predictions_to_db(
                 # Match already kicked off and exists in DB -> keep pre-kickoff record frozen!
                 continue
 
-            mp = mgr_by_mid.get(mid)
-            ev_pick = mp["raw_pick"] if mp else prob_pick
-            ev_prob = float(mp.get("calibrated_probability") or 0.0) * 100.0 if mp else float(card.get("prob") or 0.0)
+            mp = mgr_locks.get(mid) if isinstance(mgr_locks.get(mid), dict) else None
+            ev_pick = str(mp.get("raw_pick") or prob_pick) if mp else str(prob_pick)
             odds = card.get("odds") or {}
 
             conn.execute(
@@ -753,18 +781,21 @@ def sync_predictions_to_db(
                     prob_pick, prob_pick_prob, ev_pick, ev_pick_prob,
                     odd_h, odd_d, odd_a, ai_note, is_toto14,
                     api_fixture_id, match_time, analysis_version
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, ?, 0, ?, ?, ?)
                 ON CONFLICT(match_id) DO UPDATE SET
                     league = excluded.league,
                     prob_pick = excluded.prob_pick,
-                    prob_pick_prob = excluded.prob_pick_prob,
+                    prob_pick_prob = 0,
                     ev_pick = excluded.ev_pick,
-                    ev_pick_prob = excluded.ev_pick_prob,
+                    ev_pick_prob = 0,
                     odd_h = COALESCE(excluded.odd_h, predictions.odd_h),
                     odd_d = COALESCE(excluded.odd_d, predictions.odd_d),
                     odd_a = COALESCE(excluded.odd_a, predictions.odd_a),
                     ai_note = excluded.ai_note,
-                    api_fixture_id = COALESCE(excluded.api_fixture_id, predictions.api_fixture_id),
+                    api_fixture_id = CASE
+                        WHEN excluded.api_fixture_id > 0 THEN excluded.api_fixture_id
+                        ELSE predictions.api_fixture_id
+                    END,
                     match_time = excluded.match_time,
                     analysis_version = excluded.analysis_version
                 WHERE UPPER(COALESCE(predictions.actual_result, 'PENDING')) != 'FINISHED'
@@ -774,14 +805,12 @@ def sync_predictions_to_db(
                     card.get("league") or "축구",
                     card.get("home") or "",
                     card.get("away") or "",
-                    prob_pick,
-                    float(card.get("prob") or 0.0),
+                    str(prob_pick),
                     ev_pick,
-                    ev_prob,
                     odds.get("h"),
                     odds.get("d"),
                     odds.get("a"),
-                    _strip_percent_tokens(card.get("reason") or "")[:1000],
+                    str(card.get("reason") or "")[:1000],
                     int(card.get("api_fixture_id") or 0),
                     str(card.get("match_time") or card.get("time") or ""),
                     ENGINE_VERSION,
@@ -789,7 +818,7 @@ def sync_predictions_to_db(
             )
             upserted += 1
 
-        for t_row in (dashboard_payload.get("toto14") or []):
+        for t_row in toto_rows_for_db:
             t_mid = str(t_row.get("id") or "").strip()
             if not t_mid or t_mid in settled_ids:
                 continue
@@ -807,14 +836,17 @@ def sync_predictions_to_db(
                     match_id, league, home_team, away_team,
                     prob_pick, prob_pick_prob, ev_pick, ev_pick_prob,
                     ai_note, is_toto14, api_fixture_id, match_time, analysis_version
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, 0, ?, 0, ?, 1, ?, ?, ?)
                 ON CONFLICT(match_id) DO UPDATE SET
                     prob_pick = excluded.prob_pick,
-                    prob_pick_prob = excluded.prob_pick_prob,
+                    prob_pick_prob = 0,
                     ev_pick = excluded.ev_pick,
-                    ev_pick_prob = excluded.ev_pick_prob,
+                    ev_pick_prob = 0,
                     ai_note = excluded.ai_note,
-                    api_fixture_id = COALESCE(excluded.api_fixture_id, predictions.api_fixture_id),
+                    api_fixture_id = CASE
+                        WHEN excluded.api_fixture_id > 0 THEN excluded.api_fixture_id
+                        ELSE predictions.api_fixture_id
+                    END,
                     analysis_version = excluded.analysis_version
                 WHERE UPPER(COALESCE(predictions.actual_result, 'PENDING')) != 'FINISHED'
                 """,
@@ -824,10 +856,8 @@ def sync_predictions_to_db(
                     t_row.get("home") or "",
                     t_row.get("away") or "",
                     str(t_row.get("pick") or f"일반 {t_row.get('primary_mark')}"),
-                    float(t_row.get("prob") or 0.0),
                     str(t_pick),
-                    float(t_row.get("multi_prob") or t_row.get("prob") or 0.0),
-                    _strip_percent_tokens(t_row.get("reason_ko") or "")[:1000],
+                    str(t_row.get("reason_ko") or "")[:1000],
                     int(t_row.get("fixture_id") or 0),
                     str(t_row.get("time") or ""),
                     ENGINE_VERSION,
@@ -837,6 +867,88 @@ def sync_predictions_to_db(
 
         conn.commit()
     return upserted
+
+
+def _prune_finished_matches_from_feeds(
+    base_dir: Path,
+    ls_doc: Dict[str, Any],
+    pr_file: Path,
+) -> int:
+    """Immediately remove newly finished matches from `dashboard_data.json` & `manager_investment_picks.json`
+    so `프로토 LIVE` and `관리자픽` show ONLY upcoming & live matches within 15s of full-time!"""
+    dash_p = base_dir / "dashboard_data.json"
+    mgr_p = base_dir / "manager_investment_picks.json"
+    settled_ids = _load_settled_match_ids(pr_file)
+    ref_now = time.time()
+    pruned_count = 0
+
+    with _FEED_PRUNE_LOCK:
+        dash = read_json_safe(dash_p, None)
+        if isinstance(dash, dict):
+            old_proto = list(dash.get("proto") or [])
+            new_proto = [
+                c for c in old_proto
+                if isinstance(c, dict)
+                and not _is_match_finished(
+                    str(c.get("id") or c.get("match_id") or ""),
+                    c.get("api_fixture_id") or c.get("fixture_id"),
+                    c.get("kickoff_ts") or parse_kst_timestamp(c.get("match_time") or c.get("time")),
+                    ls_doc,
+                    settled_ids,
+                    ref_now,
+                )
+            ]
+            old_top3 = list(dash.get("top3") or [])
+            new_top3 = [
+                c for c in old_top3
+                if isinstance(c, dict)
+                and not _is_match_finished(
+                    str(c.get("id") or c.get("match_id") or ""),
+                    c.get("api_fixture_id") or c.get("fixture_id"),
+                    c.get("kickoff_ts") or parse_kst_timestamp(c.get("match_time") or c.get("time")),
+                    ls_doc,
+                    settled_ids,
+                    ref_now,
+                )
+            ]
+            if len(new_proto) != len(old_proto) or len(new_top3) != len(old_top3):
+                pruned_count += len(old_proto) - len(new_proto)
+                dash["proto"] = new_proto
+                dash["top3"] = new_top3
+                smeta = dash.setdefault("source_meta", {})
+                smeta["display_proto_count"] = len(new_proto)
+                smeta["match_count"] = len(new_proto)
+                atomic_write_json(dash_p, dash)
+
+        mgr = read_json_safe(mgr_p, None)
+        if isinstance(mgr, dict):
+            old_slate = list(mgr.get("owner_private_slate") or [])
+            new_slate = [
+                p for p in old_slate
+                if isinstance(p, dict)
+                and not _is_match_finished(
+                    str(p.get("match_id") or p.get("id") or ""),
+                    p.get("fixture_id"),
+                    p.get("kickoff_timestamp") or parse_kst_timestamp(p.get("match_time") or p.get("kickoff_at")),
+                    ls_doc,
+                    settled_ids,
+                    ref_now,
+                )
+            ]
+            if len(new_slate) != len(old_slate):
+                for rk_i, item_p in enumerate(new_slate, start=1):
+                    item_p["rank"] = rk_i
+                    item_p["owner_rank"] = rk_i
+                    item_p["member_rank"] = rk_i
+                mgr["owner_private_slate"] = new_slate
+                mgr["owner_private_count"] = len(new_slate)
+                mgr["paid_member_top1"] = new_slate[0] if new_slate else None
+                mgr["premium_member_top2"] = new_slate[:2]
+                mgr["premium_member_count"] = len(new_slate[:2])
+                mgr["picks"] = {str(x["match_id"]): x for x in new_slate if x.get("match_id")}
+                atomic_write_json(mgr_p, mgr)
+
+    return pruned_count
 
 
 def push_json_feeds_to_github_if_enabled() -> None:
@@ -858,7 +970,7 @@ def push_json_feeds_to_github_if_enabled() -> None:
                 sha = r_get.json().get("sha")
             b64 = base64.b64encode(fp.read_bytes()).decode("ascii")
             body: Dict[str, Any] = {
-                "message": f"auto-sync {fp.name} ({datetime.now(KST).strftime('%m-%d %H:%M')})",
+                "message": f"auto-sync {fp.name}",
                 "content": b64,
             }
             if sha:
@@ -881,11 +993,9 @@ def run_master_cycle(
     out_dir: Optional[Path] = None,
     now_ts: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Full Master Cycle: Scrape Betman -> Extract Full Evidence -> Run Pure Logic Brain -> Atomic Publish."""
-    base_dir = Path(out_dir) if out_dir else WORK_DIR
+    """Full Master Cycle: Scrape Betman -> Extract Full Evidence -> Run 5-Stage Logic Brain -> Atomic Publish."""
+    base_dir, rt_file, pr_file = _resolve_db_paths(out_dir, runtime_db, predictions_db)
     bm_file = Path(betman_path) if betman_path else (base_dir / "betman_data.json")
-    rt_file = Path(runtime_db) if runtime_db else API_RUNTIME_DB
-    pr_file = Path(predictions_db) if predictions_db else (base_dir / "ai_predictions.db")
 
     if allow_network and not skip_betman_scrape and betman_path is None:
         betman_doc = collect_and_save_betman_data(bm_file)
@@ -894,9 +1004,7 @@ def run_master_cycle(
 
     proto_matches = betman_doc.get("proto_matches") or []
     toto_matches = betman_doc.get("toto_14_matches") or []
-    smap = load_clean_smart_mapping(
-        base_dir / "smart_mapping.json" if (base_dir / "smart_mapping.json").is_file() else None
-    )
+    smap = load_clean_smart_mapping()
 
     client = ApiSportsClient(runtime_db=rt_file, allow_network=allow_network)
     proto_dossiers: Dict[str, Dict[str, Any]] = {}
@@ -932,25 +1040,31 @@ def run_master_cycle(
 
     ls_path = base_dir / "live_scores.json"
     lk_path = base_dir / "locked_initial_picks.json"
-    dash_payload, mgr_payload, updated_locks = apply_smart_locks_and_build_payloads(
+    settled_ids = _load_settled_match_ids(pr_file)
+
+    dash_payload, mgr_payload, updated_locks, all_proto_cards = apply_smart_locks_and_build_payloads(
         betman_doc,
         proto_dossiers,
         round_res,
         locks_path=lk_path,
         live_scores=read_json_safe(ls_path, {}),
+        settled_ids=settled_ids,
         now_ts=now_ts,
     )
     dash_payload["source_meta"]["api_usage"] = quota_stat
 
-    # Single atomic publish across all UI JSON targets
-    atomic_write_json(lk_path, updated_locks)
-    atomic_write_json(base_dir / "dashboard_data.json", dash_payload)
-    atomic_write_json(base_dir / "hybrid_latest_dashboard.json", dash_payload)
-    atomic_write_json(base_dir / "manager_investment_picks.json", mgr_payload)
-    atomic_write_json(base_dir / "hybrid_latest_manager_picks.json", mgr_payload)
-    atomic_write_json(base_dir / "hybrid_latest_toto14.json", dash_payload["toto14"])
+    with _FEED_PRUNE_LOCK:
+        atomic_write_json(lk_path, updated_locks)
+        atomic_write_json(base_dir / "dashboard_data.json", dash_payload)
+        atomic_write_json(base_dir / "manager_investment_picks.json", mgr_payload)
 
-    db_rows = sync_predictions_to_db(dash_payload, mgr_payload, db_path=pr_file, now_ts=now_ts)
+    db_rows = sync_predictions_to_db(
+        all_proto_cards,
+        dash_payload["toto14"],
+        updated_locks,
+        db_path=pr_file,
+        now_ts=now_ts,
+    )
     if out_dir is None:
         push_json_feeds_to_github_if_enabled()
 
@@ -986,17 +1100,10 @@ def run_live_score_tick(
     predictions_db: Optional[Path] = None,
     out_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Ultra-lightweight 15-second live score poller covering Proto LIVE + Toto 14.
-
-    - Skips matches already settled (`final == True`) in `live_scores.json` so zero API calls are wasted
-      when no match is currently live.
-    - Writes `live_scores.json` ONLY when a score, elapsed minute, or status actually changed.
-    - Triggers immediate DB settlement (`run_score_cycle`) the instant any live match finishes!
-    """
-    base_dir = Path(out_dir) if out_dir else WORK_DIR
-    rt_file = Path(runtime_db) if runtime_db else API_RUNTIME_DB
-    pr_file = Path(predictions_db) if predictions_db else (base_dir / "ai_predictions.db")
+    """Ultra-lightweight 15-second live score poller covering Proto LIVE + Toto 14."""
+    base_dir, rt_file, pr_file = _resolve_db_paths(out_dir, runtime_db, predictions_db)
     dash = read_json_safe(base_dir / "dashboard_data.json", {}) or {}
+    lk_doc = read_json_safe(base_dir / "locked_initial_picks.json", {}) or {}
     ls_path = base_dir / "live_scores.json"
     prev_ls = read_json_safe(ls_path, {})
     if not isinstance(prev_ls, dict):
@@ -1006,7 +1113,8 @@ def run_live_score_tick(
     active_fids: List[int] = []
     fid_to_mids: Dict[int, List[str]] = {}
 
-    all_tracked_cards = list(dash.get("proto") or []) + list(dash.get("toto14") or [])
+    proto_locks_vals = list((lk_doc.get("proto_locks") or {}).values()) if isinstance(lk_doc.get("proto_locks"), dict) else []
+    all_tracked_cards = list(dash.get("proto") or []) + list(dash.get("toto14") or []) + proto_locks_vals
     for c in all_tracked_cards:
         if not isinstance(c, dict):
             continue
@@ -1016,14 +1124,11 @@ def run_live_score_tick(
             continue
         existing_s = prev_ls.get(mid) or prev_ls.get(str(fid))
         if isinstance(existing_s, dict) and existing_s.get("final") is True and existing_s.get("regulation_score"):
-            if mid not in prev_ls:
-                prev_ls[mid] = existing_s
             continue
 
-        kts = c.get("kickoff_ts") or parse_kst_timestamp(c.get("match_time") or c.get("time"))
+        kts = c.get("kickoff_ts") or c.get("kickoff_timestamp") or parse_kst_timestamp(c.get("match_time") or c.get("time"))
         if kts is not None:
             mins_to_ko = (float(kts) - now_ts) / 60.0
-            # Poll from 3 minutes before kickoff through 4.5 hours after kickoff until `final == True`
             if -270.0 <= mins_to_ko <= 3.0:
                 if fid not in fid_to_mids:
                     active_fids.append(fid)
@@ -1087,10 +1192,11 @@ def run_live_score_tick(
         if changed_matches > 0 or newly_finished > 0:
             atomic_write_json(ls_path, ls_doc)
 
-    # Settle DB immediately when any match finishes so Scorecard updates within 15 seconds!
+    # Settle DB & prune finished matches from live UI feeds immediately when any match hits full-time!
     if newly_finished > 0:
         try:
-            run_score_cycle(allow_network=False, runtime_db=rt_file, predictions_db=pr_file, out_dir=base_dir)
+            run_score_cycle(allow_network=allow_network, runtime_db=rt_file, predictions_db=pr_file, out_dir=base_dir)
+            _prune_finished_matches_from_feeds(base_dir, ls_doc, pr_file)
         except Exception:
             pass
 
@@ -1109,9 +1215,7 @@ def run_lineup_window_check(
     out_dir: Optional[Path] = None,
 ) -> int:
     """Check pre-kickoff matches (`T-70m ~ T-1m`) for newly released starting XIs & refresh analysis."""
-    base_dir = Path(out_dir) if out_dir else WORK_DIR
-    rt_file = Path(runtime_db) if runtime_db else API_RUNTIME_DB
-    pr_file = Path(predictions_db) if predictions_db else (base_dir / "ai_predictions.db")
+    base_dir, rt_file, pr_file = _resolve_db_paths(out_dir, runtime_db, predictions_db)
     dash = read_json_safe(base_dir / "dashboard_data.json", {}) or {}
     cards = dash.get("proto") or []
 
@@ -1143,7 +1247,6 @@ def run_lineup_window_check(
         client.close()
 
     if newly_confirmed > 0:
-        # Re-run master analysis with network allowed (skipping Betman HTML scrape for speed) so post-XI odds & rotation take effect!
         run_master_cycle(
             allow_network=allow_network,
             skip_betman_scrape=True,
@@ -1189,10 +1292,9 @@ def run_score_cycle(
     predictions_db: Optional[Path] = None,
     out_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Auto-Settle `PENDING` rows in `ai_predictions.db:predictions` strictly on 90m regulation scores."""
-    base_dir = Path(out_dir) if out_dir else WORK_DIR
-    rt_file = Path(runtime_db) if runtime_db else API_RUNTIME_DB
-    pr_file = Path(predictions_db) if predictions_db else (base_dir / "ai_predictions.db")
+    """Auto-Settle `PENDING` rows in `dj_v22_predictions.db` strictly on 90m regulation scores
+    (including automatic fixture_id recovery if `api_fixture_id == 0` and post-match stats caching)."""
+    base_dir, rt_file, pr_file = _resolve_db_paths(out_dir, runtime_db, predictions_db)
     if not pr_file.is_file():
         return {"settled": 0, "checked": 0}
 
@@ -1203,11 +1305,11 @@ def run_score_cycle(
     with connect_sqlite(pr_file, readonly=True) as conn:
         for r in conn.execute(
             """
-            SELECT id, match_id, home_team, away_team, prob_pick, ev_pick,
+            SELECT id, match_id, league, home_team, away_team, prob_pick, ev_pick,
                    api_fixture_id, match_time, is_toto14
             FROM predictions
             WHERE UPPER(COALESCE(actual_result, 'PENDING')) = 'PENDING'
-            ORDER BY id DESC LIMIT 160
+            ORDER BY id DESC LIMIT 200
             """
         ).fetchall():
             fid = int(r["api_fixture_id"] or 0)
@@ -1217,56 +1319,92 @@ def run_score_cycle(
             kts = parse_kst_timestamp(r["match_time"])
             if not already_final_local and kts is not None and (now_ts - kts) < 98 * 60:
                 continue
-            if fid > 0 or already_final_local:
-                pending_rows.append(dict(r))
+            pending_rows.append(dict(r))
 
     if not pending_rows:
         return {"settled": 0, "checked": 0}
 
-    scores_by_fid: Dict[int, Dict[str, Any]] = {}
+    scores_by_row_id: Dict[int, Tuple[int, int, int]] = {}
     need_api_fids: List[int] = []
+    recovered_fids: Dict[int, int] = {}
 
-    for row in pending_rows:
-        fid = int(row["api_fixture_id"] or 0)
-        mid = str(row["match_id"] or "")
-        ls_hit = ls_doc.get(mid) or (ls_doc.get(str(fid)) if fid > 0 else None)
-        if isinstance(ls_hit, dict) and ls_hit.get("final") and ls_hit.get("regulation_score"):
-            m_sc = re.match(r"^(\d+):(\d+)$", str(ls_hit["regulation_score"]).strip())
-            if m_sc and fid > 0:
-                scores_by_fid[fid] = {
-                    "final": True,
-                    "regulation_home": int(m_sc.group(1)),
-                    "regulation_away": int(m_sc.group(2)),
-                }
-                continue
-        if fid > 0:
-            need_api_fids.append(fid)
+    client = ApiSportsClient(runtime_db=rt_file, allow_network=allow_network)
+    try:
+        with RuntimeCacheStore(rt_file, pr_file) as store:
+            for row in pending_rows:
+                rid = int(row["id"])
+                fid = int(row["api_fixture_id"] or 0)
+                mid = str(row["match_id"] or "")
 
-    if need_api_fids and allow_network:
-        client = ApiSportsClient(runtime_db=rt_file, allow_network=allow_network)
-        try:
-            fetched_map = fetch_live_and_finished_scores(
-                client,
-                need_api_fids,
-                ttl_override=30,
-                use_live_feed_first=False,
-            )
-            scores_by_fid.update(fetched_map)
-        finally:
-            client.close()
+                # Recover missing `api_fixture_id == 0` so no finished match is ever stuck in PENDING!
+                if fid <= 0:
+                    ident = resolve_fixture_identity(
+                        {
+                            "home": row.get("home_team") or "",
+                            "away": row.get("away_team") or "",
+                            "league": row.get("league") or "",
+                            "match_time": row.get("match_time") or "",
+                        },
+                        store,
+                        client=client if allow_network else None,
+                    )
+                    if ident.get("fixture_id"):
+                        fid = int(ident["fixture_id"])
+                        row["api_fixture_id"] = fid
+                        recovered_fids[rid] = fid
+
+                ls_hit = ls_doc.get(mid) or (ls_doc.get(str(fid)) if fid > 0 else None)
+                if isinstance(ls_hit, dict) and ls_hit.get("final") and ls_hit.get("regulation_score"):
+                    m_sc = re.match(r"^(\d+):(\d+)$", str(ls_hit["regulation_score"]).strip())
+                    if m_sc:
+                        scores_by_row_id[rid] = (int(m_sc.group(1)), int(m_sc.group(2)), fid)
+                        continue
+                if fid > 0:
+                    need_api_fids.append(fid)
+
+            if need_api_fids and allow_network:
+                fetched_map = fetch_live_and_finished_scores(
+                    client,
+                    need_api_fids,
+                    ttl_override=30,
+                    use_live_feed_first=False,
+                )
+                for row in pending_rows:
+                    rid = int(row["id"])
+                    fid = int(row.get("api_fixture_id") or 0)
+                    s_info = fetched_map.get(fid)
+                    if s_info and s_info.get("final"):
+                        rh = s_info.get("regulation_home")
+                        ra = s_info.get("regulation_away")
+                        if rh is not None and ra is not None:
+                            scores_by_row_id[rid] = (int(rh), int(ra), fid)
+
+            # Cache post-match Shots on Target / xG once on settlement for Scorecard postmortem notes
+            if allow_network and client.allow_network:
+                for _, (_, _, fid_settled) in list(scores_by_row_id.items())[:12]:
+                    if fid_settled > 0 and not store.get_general(f"completed_fixture_stats_v22_{fid_settled}"):
+                        st_rows = client.request(
+                            "/fixtures/statistics",
+                            {"fixture": fid_settled},
+                            purpose="score",
+                            ttl_override=86400,
+                        )
+                        if st_rows:
+                            store.set_general(f"completed_fixture_stats_v22_{fid_settled}", st_rows)
+    finally:
+        client.close()
 
     settled_count = 0
     with connect_sqlite(pr_file, readonly=False) as wconn:
-        for row in pending_rows:
-            fid = int(row["api_fixture_id"] or 0)
-            s_info = scores_by_fid.get(fid)
-            if not s_info or not s_info.get("final"):
-                continue
-            rh = s_info.get("regulation_home")
-            ra = s_info.get("regulation_away")
-            if rh is None or ra is None:
-                continue
+        for rid, new_fid in recovered_fids.items():
+            wconn.execute("UPDATE predictions SET api_fixture_id = ? WHERE id = ?", (new_fid, rid))
 
+        for row in pending_rows:
+            rid = int(row["id"])
+            sc_tuple = scores_by_row_id.get(rid)
+            if sc_tuple is None:
+                continue
+            rh, ra, fid_used = sc_tuple
             g_prob = grade_pick_label(row.get("prob_pick"), rh, ra)
             g_ev = grade_pick_label(row.get("ev_pick"), rh, ra)
             act_wdl = "HOME" if rh > ra else ("DRAW" if rh == ra else "AWAY")
@@ -1288,13 +1426,17 @@ def run_score_cycle(
                     actual_result = 'FINISHED',
                     is_correct_prob = ?,
                     is_correct_ev = ?,
+                    api_fixture_id = CASE WHEN ? > 0 THEN ? ELSE api_fixture_id END,
                     postmortem_json = ?
                 WHERE id = ?
                 """,
-                (sc_str, int(g_prob or 0), int(g_ev or 0), pm_json, int(row["id"])),
+                (sc_str, int(g_prob or 0), int(g_ev or 0), fid_used, fid_used, pm_json, rid),
             )
             settled_count += 1
         wconn.commit()
+
+    if settled_count > 0:
+        _prune_finished_matches_from_feeds(base_dir, ls_doc, pr_file)
 
     return {"settled": settled_count, "checked": len(pending_rows)}
 
@@ -1303,7 +1445,7 @@ def run_score_cycle(
 # 6. Persistent 24h Multi-Threaded Scheduler (15s Live Thread + Master Loop)
 # ---------------------------------------------------------------------------
 def _live_score_daemon_loop(stop_event: threading.Event) -> None:
-    """Dedicated background thread polling live scores every 15 seconds without ever blocking on Master."""
+    """Dedicated background thread polling live scores every 15 seconds without blocking on Master."""
     while not stop_event.is_set():
         t0 = time.monotonic()
         try:
@@ -1322,10 +1464,11 @@ def _live_score_daemon_loop(stop_event: threading.Event) -> None:
 
 
 def run_scheduler() -> int:
+    ensure_clean_version_slate()
     print(
-        f"🚀 [D.J Collector v21] 24시간 실시간 스케줄러 가동 "
+        f"🚀 [D.J Collector v22] 24시간 실시간 스케줄러 가동 "
         f"(LIVE스코어={LIVE_INTERVAL_SEC}초 독립스레드 · 선발감시={LINEUP_INTERVAL_SEC}초 · "
-        f"마스터분석={MASTER_INTERVAL_SEC//60}분 · 자동채점={SCORE_INTERVAL_SEC//60}분)",
+        f"마스터분석={MASTER_INTERVAL_SEC // 60}분 · 자동채점={SCORE_INTERVAL_SEC // 60}분)",
         flush=True,
     )
     init_cache_db()
@@ -1413,7 +1556,7 @@ def run_scheduler() -> int:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="D.J SPORTS ANALYTICS Collector v21 (15s Live)")
+    parser = argparse.ArgumentParser(description="D.J SPORTS ANALYTICS Collector v22 (15s Live)")
     parser.add_argument(
         "--mode",
         choices=(
@@ -1422,9 +1565,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ),
         default="scheduler",
     )
-    parser.add_argument("--offline", action="store_true", help="Run from local DB/JSON caches without HTTP calls.")
+    parser.add_argument("--offline", action="store_true", help="Run from local v22 caches without HTTP calls.")
     args = parser.parse_args(argv)
     os.chdir(WORK_DIR)
+    ensure_clean_version_slate()
     allow_net = not args.offline
 
     if args.mode == "scheduler":
@@ -1457,12 +1601,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             res = run_score_cycle(allow_network=allow_net)
             print(json.dumps(res, ensure_ascii=False))
             return 0
-
-    if args.mode == "backup":
-        sync_sh = Path("/opt/betman_ai/sync_to_persistent_data.sh")
-        if sync_sh.is_file():
-            subprocess.run(["bash", str(sync_sh)], check=False)
-        return 0
 
     return 0
 

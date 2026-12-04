@@ -1,26 +1,29 @@
 # -*- coding: utf-8 -*-
-"""D.J SPORTS ANALYTICS — Unified Configuration, Team Identity, Tier & Fast DB Layer.
+"""D.J SPORTS ANALYTICS — Unified Configuration, Team Identity, Tier & Clean-Slate DB Layer.
 
-Clean modular replacement (File 1 of 8):
-- Zero import-time database writes or blocking table scans.
+Clean modular replacement (File 1 of 8 — v22 Clean Slate):
+- Preserves ONLY member/board/inquiry DB (`users.db` / `members.db`) and `.env` / `brand_logo.png`.
+- Isolates all analysis, predictions, and full-evidence caches onto brand-new v22 databases
+  (`dj_v22_predictions.db`, `dj_v22_cache.db`) and automatically purges pre-v22 legacy analysis JSONs,
+  lock files, `predictions.db`, `ai_predictions.db`, `api_runtime.db`, `stats_cache.db`, and `smart_mapping.json`.
 - Strict separation of Women's (W / 여축) and Youth (U23/U21/U20/U19/U17) teams from Men's senior teams.
-- Sanitized Korean->English team dictionary (600+ teams), official crests, national flags, and global league tiers.
-- High-speed SQLite connection helper (`case_sensitive_like=ON` + `mmap_size`) preserving 100% compatibility
-  with existing `ai_predictions.db`, `api_runtime.db`, and `users.db`.
+- Unified Korean->English team dictionary, bidirectional official crest resolver (zero default soccerball leaks
+  on mapped clubs), and collision-safe cross-league / continental / national strength tiers.
 """
 from __future__ import annotations
 
-import difflib
 import hashlib
 import json
 import os
 import re
 import sqlite3
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 KST = timezone(timedelta(hours=9))
+CLEAN_SLATE_VERSION: str = "dj_pure_football_logic_v22"
 
 WORK_DIR = Path(__file__).resolve().parent
 APP_ROOT = WORK_DIR.parent.parent if WORK_DIR.parent.name == "work" else WORK_DIR.parent
@@ -69,7 +72,6 @@ API_KEY: Optional[str] = (
 GITHUB_TOKEN: Optional[str] = (os.getenv("GITHUB_TOKEN") or "").strip() or None
 GITHUB_REPO: str = (os.getenv("GITHUB_REPO") or "chleowhd77-ops/betman-ai-server").strip()
 API_HOST: str = "v3.football.api-sports.io"
-headers: Dict[str, str] = {"x-apisports-key": API_KEY or ""}
 
 DEFAULT_LOGO: str = "https://upload.wikimedia.org/wikipedia/commons/thumb/d/d3/Soccerball.svg/120px-Soccerball.svg.png"
 STRICT_REFEREES: List[str] = ["Taylor", "Hernandez", "Lahoz", "Orsato", "Oliver", "Dean", "Turpin", "Makkelie"]
@@ -81,14 +83,84 @@ API_ANALYSIS_SOFT_LIMIT: int = max(50, API_DAILY_TOTAL_LIMIT - API_LIVE_RESERVE)
 API_MIN_REQUEST_INTERVAL: float = max(0.0, float(os.getenv("API_MIN_REQUEST_INTERVAL", "0.22")))
 SQLITE_BUSY_TIMEOUT_MS: int = max(5000, min(60000, int(os.getenv("SQLITE_BUSY_TIMEOUT_MS", "30000"))))
 
-AI_PREDICTIONS_DB: Path = WORK_DIR / "ai_predictions.db"
-API_RUNTIME_DB: Path = (
-    WORK_DIR / "api_runtime.db"
-    if (WORK_DIR / "api_runtime.db").exists() or not (DATA_DIR / "api_runtime.db").exists()
-    else DATA_DIR / "api_runtime.db"
-)
+# Clean v22 Databases (100% isolated from legacy ai_predictions.db / api_runtime.db / stats_cache.db)
+AI_PREDICTIONS_DB: Path = WORK_DIR / "dj_v22_predictions.db"
+API_RUNTIME_DB: Path = WORK_DIR / "dj_v22_cache.db"
 MEMBER_DB_PATH: Path = Path(os.getenv("DJ_MEMBER_DB_PATH", str(DATA_DIR / "users.db")))
-SMART_MAPPING_PATH: Path = WORK_DIR / "smart_mapping.json"
+CLEAN_SLATE_MARKER_PATH: Path = WORK_DIR / ".dj_clean_slate_version"
+
+_PROTECTED_MEMBER_PREFIXES: Tuple[str, ...] = ("users.db", "members.db")
+_LEGACY_PURGE_EXACT_NAMES: Tuple[str, ...] = (
+    "dashboard_data.json",
+    "manager_investment_picks.json",
+    "hybrid_latest_dashboard.json",
+    "hybrid_latest_manager_picks.json",
+    "hybrid_latest_toto14.json",
+    "locked_initial_picks.json",
+    "LOCKED_INITIAL_PICKS_SNAPSHOT.json",
+    "scorecard_epoch.json",
+    "v4_backtest_ledger.json",
+    "betman_data.json",
+    "wisetoto_toto14_raw.json",
+    "live_scores.json",
+    "collector_status.json",
+    "smart_mapping.json",
+)
+_LEGACY_PURGE_DB_STEMS: Tuple[str, ...] = (
+    "predictions.db",
+    "ai_predictions.db",
+    "hybrid_ai_predictions.db",
+    "api_runtime.db",
+    "stats_cache.db",
+)
+
+
+def ensure_clean_version_slate(
+    target_work_dir: Optional[Path] = None,
+    target_data_dir: Optional[Path] = None,
+) -> List[str]:
+    """One-time version upgrade cleaner: preserves `users.db`/`members.db` 100%, purges all legacy analysis/cache files."""
+    wdir = Path(target_work_dir) if target_work_dir else WORK_DIR
+    ddir = Path(target_data_dir) if target_data_dir else DATA_DIR
+    marker = wdir / ".dj_clean_slate_version"
+    try:
+        if marker.is_file() and marker.read_text(encoding="utf-8", errors="ignore").strip() == CLEAN_SLATE_VERSION:
+            return []
+    except OSError:
+        pass
+
+    removed: List[str] = []
+
+    def _safe_unlink(fp: Path) -> None:
+        low_nm = fp.name.lower()
+        if any(low_nm.startswith(pref) for pref in _PROTECTED_MEMBER_PREFIXES):
+            return
+        if low_nm in (".env", "brand_logo.png", "brand_logo.svg"):
+            return
+        try:
+            if fp.is_file() or fp.is_symlink():
+                fp.unlink()
+                removed.append(str(fp))
+        except OSError:
+            pass
+
+    for nm in _LEGACY_PURGE_EXACT_NAMES:
+        _safe_unlink(wdir / nm)
+
+    for folder in (wdir, ddir):
+        if not folder.is_dir():
+            continue
+        for db_stem in _LEGACY_PURGE_DB_STEMS:
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                _safe_unlink(folder / f"{db_stem}{suffix}")
+
+    try:
+        wdir.mkdir(parents=True, exist_ok=True)
+        marker.write_text(CLEAN_SLATE_VERSION + "\n", encoding="utf-8")
+    except OSError:
+        pass
+    return removed
+
 
 # ---------------------------------------------------------------------------
 # 1. Official Crests, Team Translation Maps & Sanitized Direct Info
@@ -105,7 +177,7 @@ OFFICIAL_TEAM_LOGOS: Dict[str, str] = {
     "화성": "https://www.kleague.com/assets/images/emblem/emblem_K39%403x.png",
     "화성FC": "https://www.kleague.com/assets/images/emblem/emblem_K39%403x.png",
     "Hwaseong": "https://www.kleague.com/assets/images/emblem/emblem_K39%403x.png",
-    "Hwaseong FC": "https://www.kleague.com/assets/images/emblem/emblem_K39%403x.png"
+    "Hwaseong FC": "https://www.kleague.com/assets/images/emblem/emblem_K39%403x.png",
 }
 
 OFFICIAL_TEAM_LOGOS_BY_ID: Dict[int, str] = {
@@ -117,10 +189,13 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "ACF피오렌티나": "Fiorentina",
     "AC몬차": "Monza",
     "AC밀란": "AC Milan",
+    "AC오모니아": "Omonia",
     "ADO덴하흐": "ADO Den Haag",
     "AEK아테": "AEK Athens",
+    "AEK아테네": "AEK Athens",
     "AFC본머스": "Bournemouth",
     "AFC아약스": "Ajax",
+    "AGF오르후스": "Aarhus",
     "AJ오세르": "Auxerre",
     "AS 로마": "Roma",
     "AS로마": "Roma",
@@ -136,6 +211,7 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "CA플라텐세": "Platense",
     "CF몽레알": "Montreal Impact",
     "CR플라멩구": "Flamengo",
+    "CSKA소피아": "CSKA Sofia",
     "C삿포로": "Consadole Sapporo",
     "C소피아": "CSKA Sofia",
     "C오사카": "Cerezo Osaka",
@@ -151,13 +227,17 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "FC안양": "FC Anyang",
     "FC이마바리": "Imabari",
     "FC툰": "FC Thun",
+    "FC포르투": "FC Porto",
+    "FK츠르베나 즈베즈다": "Crvena Zvezda",
     "FSV마인츠05": "FSV Mainz 05",
     "F시타르": "Fortuna Sittard",
+    "GNK디나모 자그레브": "Dinamo Zagreb",
     "G오사카": "Gamba Osaka",
     "H베르셰": "Hapoel Beer Sheva",
     "J알파이": "Al Faisaly",
     "J이와타": "Jubilo Iwata",
     "KAA헨트": "Gent",
+    "KF에그나티아": "Egnatia",
     "KuPS쿠오": "KuPS",
     "K도야마": "Kataller Toyama",
     "LA 갤럭시": "LA Galaxy",
@@ -165,8 +245,9 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "LASK": "LASK Linz",
     "L소피아": "Levski Sofia",
     "L포즈난": "Lech Poznan",
-    "NK첼레": "NK Celje",
+    "NK첼레": "Celje",
     "OFI크레": "OFI Crete",
+    "OFI크레타": "OFI Crete",
     "OGC니스": "Nice",
     "O알나흐": "Al-Nahda",
     "PEC즈볼러": "PEC Zwolle",
@@ -181,6 +262,7 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "RC셀타데비고": "Celta Vigo",
     "RC스트라": "Strasbourg",
     "RC스트라스부르": "Strasbourg",
+    "RSC안더레흐트": "Anderlecht",
     "SC캄뷔르": "Cambuur",
     "SC코린티안스": "Corinthians",
     "SC프라이부르크": "SC Freiburg",
@@ -189,11 +271,12 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "SE파우메이라스": "Palmeiras",
     "SH도네츠": "Shakhtar Donetsk",
     "SK브란": "Brann",
+    "SK슬로반 브라티슬라바": "Slovan Bratislava",
     "SL벤피카": "Benfica",
     "SSC나폴리": "Napoli",
     "SS라치오": "Lazio",
     "S그라츠": "Sturm Graz",
-    "S알이티": "Al-Ittihad",
+    "S알이티": "Al-Ittihad FC",
     "US 레체": "Lecce",
     "US레체": "Lecce",
     "US사수올로": "Sassuolo",
@@ -213,6 +296,7 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "가시와R": "Kashiwa Reysol",
     "가와사키": "Kawasaki Frontale",
     "가와사키 프론탈레": "Kawasaki Frontale",
+    "갈라타사": "Galatasaray",
     "갈라타사라이": "Galatasaray",
     "감바 오사카": "Gamba Osaka",
     "강원FC": "Gangwon FC",
@@ -232,13 +316,16 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "꽁안하노이": "Cong An Ha Noi",
     "나고야 그램퍼스": "Nagoya Grampus",
     "나고야G": "Nagoya Grampus",
+    "나사프": "Nasaf",
     "나폴리": "Napoli",
     "남딘FC": "Nam Dinh",
     "내슈빌SC": "Nashville SC",
     "네이메헌": "NEC Nijmegen",
+    "네프페르": "Neftchi Fergana",
     "노르셸란": "FC Nordsjaelland",
     "노리치 시티": "Norwich City",
     "노리치C": "Norwich City",
+    "노팅엄 포레스트": "Nottingham Forest",
     "노팅엄 포리스트": "Nottingham Forest",
     "노팅엄F": "Nottingham Forest",
     "뉴욕 레드불스": "New York Red Bulls",
@@ -281,8 +368,12 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "레알 소시에다드": "Real Sociedad",
     "레알 솔트레이크": "Real Salt Lake",
     "레알마드": "Real Madrid",
+    "레알소시": "Real Sociedad",
     "레알솔트": "Real Salt Lake",
+    "레인저스": "Rangers",
     "레체": "Lecce",
+    "레프스키 소피아": "Levski Sofia",
+    "레흐 포즈난": "Lech Poznan",
     "렉섬": "Wrexham",
     "로리앙": "Lorient",
     "로마": "Roma",
@@ -295,12 +386,15 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "리옹": "Lyon",
     "리즈 유나이티드": "Leeds",
     "리즈U": "Leeds",
+    "릴": "Lille",
     "릴OSC": "Lille",
     "릴레스트": "Lillestrom",
+    "릴레스트룀SK": "Lillestrom",
     "링컨 시티": "Lincoln",
     "링컨레드": "Lincoln Red Imps FC",
     "마르세유": "Marseille",
     "마인츠05": "FSV Mainz 05",
+    "마치다": "Machida Zelvia",
     "마치다Z": "Machida Zelvia",
     "말라가": "Malaga",
     "맥아서FC": "Macarthur FC",
@@ -324,6 +418,7 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "미들즈브러": "Middlesbrough",
     "미야자키": "Tegevajaro Miyazaki",
     "미엘뷔": "Mjallby",
+    "미엘뷔AIF": "Mjallby",
     "미토 홀리호크": "Mito Hollyhock",
     "미토홀리": "Mito Hollyhock",
     "미트윌란": "FC Midtjylland",
@@ -331,11 +426,14 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "바르셀로": "Barcelona",
     "바르셀로나": "Barcelona",
     "바이뮌헨": "Bayern Munich",
+    "바이에른": "Bayern Munich",
     "바이에른 뮌헨": "Bayern Munich",
+    "바젤": "FC Basel 1893",
     "반라우레 하치노헤": "Vanraure Hachinohe",
     "반라우레 하치노헤FC": "Vanraure Hachinohe",
     "반포레 고후": "Ventforet",
     "발렌시아": "Valencia",
+    "발렌시아CF": "Valencia",
     "방콕유나": "Bangkok United",
     "밴쿠버 화이트캡스FC": "Vancouver Whitecaps",
     "밴쿠화이": "Vancouver Whitecaps",
@@ -352,6 +450,9 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "베이징궈안": "Beijing Guoan",
     "베트남": "Vietnam",
     "베티스": "Real Betis",
+    "벤피카": "Benfica",
+    "보되글림": "Bodo/Glimt",
+    "보되글림트": "Bodo/Glimt",
     "보라츠바": "Borac Banja Luka",
     "본머스": "Bournemouth",
     "볼로냐": "Bologna",
@@ -369,6 +470,7 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "브라이튼": "Brighton",
     "브레멘": "Werder Bremen",
     "브레스투": "Stade Brestois 29",
+    "브레스트": "Stade Brestois 29",
     "브렌트퍼": "Brentford",
     "브렌트퍼드": "Brentford",
     "브리스C": "Bristol City",
@@ -380,7 +482,9 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "비셀 고베": "Vissel Kobe",
     "비셀고베": "Vissel Kobe",
     "비야레알": "Villarreal",
-    "비킹FK": "Viking FK",
+    "비야레알CF": "Villarreal",
+    "비킹FK": "Viking",
+    "빅토리아 플젠": "Viktoria Plzen",
     "빌럼2": "Willem II",
     "빌럼II": "Willem II",
     "빌바오": "Athletic Club",
@@ -405,6 +509,7 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "새너어스": "San Jose Earthquakes",
     "새너제이 어스퀘이크스": "San Jose Earthquakes",
     "샌디에이고FC": "San Diego",
+    "샤밥알아": "Shabab Al-Ahli Dubai",
     "샬럿FC": "Charlotte",
     "샬케 04": "FC Schalke 04",
     "샬케04": "FC Schalke 04",
@@ -416,9 +521,12 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "선전신펑청FC": "Shenzhen Peng City",
     "성남FC": "Seongnam FC",
     "세레소 오사카": "Cerezo Osaka",
+    "세르베트": "Servette FC",
     "세비야": "Sevilla",
+    "세비야FC": "Sevilla",
     "세인시티": "St. Louis City",
     "세인트루이스 시티SC": "St. Louis City",
+    "세파한": "Sepahan FC",
     "센트매리": "Central Coast Mariners",
     "셀타비고": "Celta Vigo",
     "셀틱": "Celtic",
@@ -434,7 +542,7 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "스완지 시티": "Swansea",
     "스완지C": "Swansea",
     "스타드 렌": "Rennes",
-    "스타드 브레스투아29": "Brest",
+    "스타드 브레스투아29": "Stade Brestois 29",
     "스타드렌": "Rennes",
     "스토크 시티": "Stoke City",
     "스토크C": "Stoke City",
@@ -442,6 +550,7 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "스파르타 로테르담": "Sparta Rotterdam",
     "스파프라": "Sparta Praha",
     "스포르CP": "Sporting CP",
+    "스포르팅": "Sporting CP",
     "스포르팅 CP": "Sporting CP",
     "스포르팅CP": "Sporting CP",
     "스포팅 캔자스시티": "Sporting Kansas City",
@@ -456,8 +565,10 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "시애사운": "Seattle Sounders",
     "시애틀 사운더스FC": "Seattle Sounders",
     "시카고 파이어FC": "Chicago Fire",
+    "신트 트라위던VV": "Sint-Truiden",
     "신트트라": "Sint-Truiden",
     "아라라트": "Ararat-Armenia",
+    "아라라트 아르메니아": "Ararat-Armenia",
     "아르카다": "Arkadag",
     "아비스파 후쿠오카": "Avispa Fukuoka",
     "아비후쿠": "Avispa Fukuoka",
@@ -467,31 +578,45 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "아우크스부르크": "FC Augsburg",
     "아탈란타": "Atalanta",
     "아탈란타BC": "Atalanta",
+    "아틀랜타 유나이티드FC": "Atlanta United",
     "아틀레티코 마드리드": "Atletico Madrid",
+    "아틀레틱 빌바오": "Athletic Club",
     "안더레흐": "Anderlecht",
     "안산 그리너스": "Ansan Greeners",
     "안산그리": "Ansan Greeners",
+    "알가라파": "Al-Gharafa",
     "알나스르": "Al-Nassr",
+    "알두하일": "Al-Duhail SC",
     "알라베스": "Alaves",
     "알라이얀": "Al-Rayyan SC",
     "알비니가": "Albirex Niigata",
     "알비렉스 니가타": "Albirex Niigata",
+    "알사드": "Al-Sadd",
+    "알샤말": "Al-Shamal",
+    "알아인": "Al-Ain",
+    "알아흘리": "Al-Ahli Jeddah",
     "알아흘사": "Al-Ahli Jeddah",
+    "알와슬": "Al-Wasl FC",
+    "알이티사": "Al-Ittihad FC",
+    "알이티하드": "Al-Ittihad FC",
     "알크마르": "AZ Alkmaar",
     "알타아원": "Al Taawon",
-    "알힐랄": "Al-Hilal",
+    "알힐랄": "Al-Hilal Saudi FC",
     "앙제SCO": "Angers",
     "애들유나": "Adelaide United",
     "애스턴 빌라": "Aston Villa",
     "애스턴빌": "Aston Villa",
     "애틀랜타 유나이티드FC": "Atlanta United",
+    "애틀랜타U": "Atlanta United",
     "야기엘로": "Jagiellonia Bialystok",
+    "야기엘로니아 비아위스토크": "Jagiellonia",
     "야마가타": "Montedio Yamagata",
     "야블로네": "FK Jablonec",
     "에그나티": "Egnatia",
     "에버턴": "Everton",
     "에스라플": "Estudiantes L.P.",
     "에스칼데": "Inter Club d'Escaldes",
+    "에스테글": "Esteghlal FC",
     "에스투디안테스 데 라플라타": "Estudiantes L.P.",
     "에스투디안테스데 라플라타": "Estudiantes L.P.",
     "에스파뇰": "Espanyol",
@@ -500,6 +625,7 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "엑셀시오르 로테르담": "Excelsior",
     "엘버스베": "SV Elversberg",
     "엘체": "Elche",
+    "영보이스": "BSC Young Boys",
     "오르후스": "Aarhus",
     "오모니아": "Omonia Nicosia",
     "오미야 아르디자": "Omiya Ardija",
@@ -517,6 +643,7 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "올랭피크 리옹": "Lyon",
     "올랭피크드 마르세유": "Marseille",
     "올림피아": "Olympiakos Piraeus",
+    "올림피아코스": "Olympiakos Piraeus",
     "왓포드": "Watford",
     "요코FC": "Yokohama FC",
     "요코FM": "Yokohama F. Marinos",
@@ -526,6 +653,7 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "요코하마FC": "Yokohama FC",
     "요코하마F마리노스": "Yokohama F. Marinos",
     "용인FC": "Yongin",
+    "우니베르시타테아 크라이오바": "Universitatea Craiova",
     "우디네세": "Udinese",
     "우라와 레드": "Urawa Red Diamonds",
     "우라와R": "Urawa Red Diamonds",
@@ -533,6 +661,7 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "울버햄W": "Wolves",
     "울버햄튼": "Wolves",
     "울버햄튼 원더러스": "Wolves",
+    "울산 HD": "Ulsan Hyundai",
     "울산 HDFC": "Ulsan Hyundai",
     "울산HD": "Ulsan Hyundai",
     "울산HDFC": "Ulsan Hyundai",
@@ -548,11 +677,14 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "유벤투스": "Juventus",
     "이마바리": "Imabari",
     "이베리아": "Iberia 1999",
+    "이베리아1999 트빌리시": "Iberia 1999",
     "이와키": "Iwaki",
     "이와키FC": "Iwaki",
     "인천 유나이티드": "Incheon United",
     "인천유나": "Incheon United",
+    "인터 마이애미": "Inter Miami",
     "인터 마이애미CF": "Inter Miami",
+    "인터 밀란": "Inter",
     "인터마이": "Inter Miami",
     "인터밀란": "Inter",
     "인테르": "Inter",
@@ -563,6 +695,7 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "저장FC": "Zhejiang FC",
     "전남 드래곤즈": "Jeonnam Dragons",
     "전남드래": "Jeonnam Dragons",
+    "전북 현대": "Jeonbuk Motors",
     "전북 현대모터스": "Jeonbuk Motors",
     "전북현대": "Jeonbuk Motors",
     "제노아": "Genoa",
@@ -588,8 +721,10 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "카디프 시티": "Cardiff City",
     "카디프C": "Cardiff",
     "카야일로": "Kaya FC",
+    "카우노 잘기리스": "Kauno Zalgiris",
     "카우노잘": "Kauno Zalgiris",
     "카이라트": "Kairat Almaty",
+    "카이라트 알마티": "Kairat",
     "카탈레 도야마": "Kataller",
     "칼리아리": "Cagliari",
     "캄뷔르": "Cambuur",
@@ -608,6 +743,7 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "퀸즈파크 레인저스": "QPR",
     "크리스털": "Crystal Palace",
     "크리스털 팰리스": "Crystal Palace",
+    "클루브 아메리카": "Club America",
     "클뤼브뤼": "Club Brugge KV",
     "킷치SC": "Kitchee",
     "타이포FC": "Tai Po",
@@ -623,6 +759,7 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "토트넘 홋스퍼": "Tottenham",
     "툴루즈": "Toulouse",
     "트라브존": "Trabzonspor",
+    "트라브존스포르": "Trabzonspor",
     "트루아AC": "Troyes",
     "트벤테": "Twente",
     "파나티나": "Panathinaikos",
@@ -631,18 +768,25 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "파르마": "Parma",
     "파리 생제르맹": "Paris Saint Germain",
     "파리FC": "Paris FC",
+    "파리생제": "Paris Saint Germain",
+    "파리생제르맹": "Paris Saint Germain",
     "파우메이라스": "Palmeiras",
     "파주 프런티어": "Paju Citizen",
     "파주프런": "Paju Citizen",
     "파지아노 오카야마": "Fagiano Okayama",
     "파포스FC": "Pafos",
+    "파흐타코": "Pakhtakor",
     "퍼스글로": "Perth Glory",
     "페네르SK": "Fenerbahce",
+    "페네르바체": "Fenerbahce",
     "페네르바흐체": "Fenerbahce",
     "페네르바흐체SK": "Fenerbahce",
     "페렌츠바": "Ferencvaros",
+    "페렌츠바로시TC": "Ferencvarosi",
+    "페르세폴": "Persepolis FC",
     "페예노르": "Feyenoord",
     "페예노르트": "Feyenoord",
+    "포르투": "FC Porto",
     "포르튀나 시타르트": "Fortuna Sittard",
     "포츠머스": "Portsmouth",
     "포트FC": "Port FC",
@@ -704,7 +848,8 @@ MANUAL_TEAM_MAP: Dict[str, str] = {
     "C삿포로": "Consadole Sapporo",
     "C오사카": "Cerezo Osaka",
     "FC서울": "FC Seoul",
-    "FC툰": "Thun",
+    "FC툰": "FC Thun",
+    "FC포르투": "FC Porto",
     "FK츠르베나 즈베즈다": "Crvena Zvezda",
     "GNK디나모 자그레브": "Dinamo Zagreb",
     "G오사카": "Gamba Osaka",
@@ -715,18 +860,21 @@ MANUAL_TEAM_MAP: Dict[str, str] = {
     "RSC안더레흐트": "Anderlecht",
     "SK슬로반 브라티슬라바": "Slovan Bratislava",
     "SL벤피카": "Benfica",
-    "S알이티": "Al-Ittihad",
+    "S알이티": "Al-Ittihad FC",
     "US레체": "Lecce",
     "가시마A": "Kashima Antlers",
     "가시와R": "Kashiwa Reysol",
     "가와사키": "Kawasaki Frontale",
+    "갈라타사": "Galatasaray",
     "경남FC": "Gyeongnam FC",
     "교토상가": "Kyoto Sanga",
     "김포FC": "Gimpo FC",
     "꽁안하노": "Cong An Ha Noi",
     "꽁안하노이": "Cong An Ha Noi",
     "나고야G": "Nagoya Grampus",
+    "나사프": "Nasaf",
     "남딘FC": "Nam Dinh",
+    "네프페르": "Neftchi Fergana",
     "노팅엄 포레스트": "Nottingham Forest",
     "노팅엄F": "Nottingham Forest",
     "뉴캐슬U": "Newcastle",
@@ -742,12 +890,17 @@ MANUAL_TEAM_MAP: Dict[str, str] = {
     "레알 베티스": "Real Betis",
     "레알 소시에다드": "Real Sociedad",
     "레알마드": "Real Madrid",
+    "레알소시": "Real Sociedad",
+    "레인저스": "Rangers",
     "레프스키 소피아": "Levski Sofia",
     "레흐 포즈난": "Lech Poznan",
     "리가FC": "Riga FC",
     "리즈U": "Leeds",
+    "릴": "Lille",
+    "릴OSC": "Lille",
     "릴레스트룀SK": "Lillestrom",
     "마르세유": "Marseille",
+    "마치다": "Machida Zelvia",
     "마치다Z": "Machida Zelvia",
     "맥아서FC": "Macarthur FC",
     "맨체스C": "Manchester City",
@@ -762,16 +915,24 @@ MANUAL_TEAM_MAP: Dict[str, str] = {
     "바르셀로": "Barcelona",
     "바르셀로나": "Barcelona",
     "바이뮌헨": "Bayern Munich",
+    "바이에른": "Bayern Munich",
+    "바이에른 뮌헨": "Bayern Munich",
+    "바젤": "FC Basel 1893",
     "발렌시아CF": "Valencia",
     "방콕유나": "Bangkok United",
     "베이궈안": "Beijing Guoan",
     "베이징궈": "Beijing Guoan",
     "베이징궈안": "Beijing Guoan",
+    "벤피카": "Benfica",
+    "보되글림": "Bodo/Glimt",
+    "보되글림트": "Bodo/Glimt",
     "볼턴W": "Bolton",
     "부리람": "Buriram United",
     "부리람U": "Buriram United",
     "부산아이": "Busan I Park",
     "부천FC": "Bucheon FC 1995",
+    "브레스투": "Stade Brestois 29",
+    "브레스트": "Stade Brestois 29",
     "브렌트퍼": "Brentford",
     "브리즈번": "Brisbane Roar",
     "비셀고베": "Vissel Kobe",
@@ -789,47 +950,68 @@ MANUAL_TEAM_MAP: Dict[str, str] = {
     "상하이하이강": "Shanghai Port",
     "상하이하이강FC": "Shanghai Port",
     "상하하이": "Shanghai Port",
+    "샤밥알아": "Shabab Al-Ahli Dubai",
     "서울이랜": "Seoul E-Land",
     "선덜랜드": "Sunderland",
     "선전신펑청": "Shenzhen Peng City",
     "선전신펑청FC": "Shenzhen Peng City",
     "성남FC": "Seongnam FC",
+    "세르베트": "Servette FC",
     "세비야": "Sevilla",
     "세비야FC": "Sevilla",
+    "세파한": "Sepahan FC",
     "센트매리": "Central Coast Mariners",
     "셀타비고": "Celta Vigo",
     "소시에다": "Real Sociedad",
     "수원삼성": "Suwon Samsung",
     "슈투트가": "VfB Stuttgart",
+    "스타드 브레스투아29": "Stade Brestois 29",
+    "스포르CP": "Sporting CP",
+    "스포르팅": "Sporting CP",
     "슬랑오르": "Selangor",
     "시미즈S": "Shimizu S-Pulse",
     "신트 트라위던VV": "Sint-Truiden",
     "아라라트 아르메니아": "Ararat-Armenia",
     "아비후쿠": "Avispa Fukuoka",
     "아탈란타": "Atalanta",
+    "아틀랜타 유나이티드FC": "Atlanta United",
     "아틀레티코 마드리드": "Atletico Madrid",
     "아틀레틱 빌바오": "Athletic Club",
     "안산그리": "Ansan Greeners",
+    "알가라파": "Al-Gharafa",
     "알나스르": "Al-Nassr",
+    "알두하일": "Al-Duhail SC",
     "알비니가": "Albirex Niigata",
+    "알사드": "Al-Sadd",
+    "알샤말": "Al-Shamal",
+    "알아인": "Al-Ain",
+    "알아흘리": "Al-Ahli Jeddah",
     "알아흘사": "Al-Ahli Jeddah",
-    "알힐랄": "Al-Hilal",
+    "알와슬": "Al-Wasl FC",
+    "알이티사": "Al-Ittihad FC",
+    "알이티하드": "Al-Ittihad FC",
+    "알힐랄": "Al-Hilal Saudi FC",
     "애들유나": "Adelaide United",
     "애스턴빌": "Aston Villa",
+    "애틀랜타U": "Atlanta United",
     "야기엘로니아 비아위스토크": "Jagiellonia",
+    "에스테글": "Esteghlal FC",
     "에스파뇰": "Espanyol",
     "엑셀시오": "Excelsior",
     "엘버스베": "SV Elversberg",
+    "영보이스": "BSC Young Boys",
     "오사수나": "Osasuna",
     "오세르": "Auxerre",
     "오클FC": "Auckland FC",
+    "올림피아코스": "Olympiakos Piraeus",
     "요코FC": "Yokohama FC",
     "요코FM": "Yokohama F. Marinos",
     "우니베르시타테아 크라이오바": "Universitatea Craiova",
     "우라와R": "Urawa Red Diamonds",
     "우한싼전": "Wuhan Three Towns",
     "울버햄W": "Wolves",
-    "울버햄튼": "Wolverhampton",
+    "울버햄튼": "Wolves",
+    "울버햄튼 원더러스": "Wolves",
     "울산 HD": "Ulsan Hyundai",
     "울산HD": "Ulsan Hyundai",
     "울산HDFC": "Ulsan Hyundai",
@@ -840,6 +1022,7 @@ MANUAL_TEAM_MAP: Dict[str, str] = {
     "인천유나": "Incheon United",
     "인터 마이애미": "Inter Miami",
     "인터 밀란": "Inter",
+    "인터밀란": "Inter",
     "인테르": "Inter",
     "입스위치": "Ipswich",
     "저장FC": "Zhejiang FC",
@@ -869,8 +1052,14 @@ MANUAL_TEAM_MAP: Dict[str, str] = {
     "토트넘 홋스퍼": "Tottenham",
     "트라브존스포르": "Trabzonspor",
     "파리 생제르맹": "Paris Saint Germain",
+    "파리생제": "Paris Saint Germain",
+    "파리생제르맹": "Paris Saint Germain",
+    "파흐타코": "Pakhtakor",
     "퍼스글로": "Perth Glory",
+    "페네르바체": "Fenerbahce",
     "페렌츠바로시TC": "Ferencvarosi",
+    "페르세폴": "Persepolis FC",
+    "포르투": "FC Porto",
     "포트FC": "Port FC",
     "포항 스틸러스": "Pohang Steelers",
     "포항스틸": "Pohang Steelers",
@@ -893,6 +1082,11 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "id": 489,
         "name": "AC Milan",
         "logo": "https://media.api-sports.io/football/teams/489.png"
+    },
+    "AEK아테": {
+        "id": 575,
+        "name": "AEK Athens",
+        "logo": "https://media.api-sports.io/football/teams/575.png"
     },
     "AS로마": {
         "id": 497,
@@ -929,6 +1123,11 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "name": "Blaublitz Akita",
         "logo": "https://media.api-sports.io/football/teams/4315.png"
     },
+    "CF몽레알": {
+        "id": 1614,
+        "name": "CF Montreal",
+        "logo": "https://media.api-sports.io/football/teams/1614.png"
+    },
     "C삿포로": {
         "id": 279,
         "name": "Consadole Sapporo",
@@ -944,6 +1143,11 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "name": "Cerezo Osaka",
         "logo": "https://media.api-sports.io/football/teams/291.png"
     },
+    "DC유나이티드": {
+        "id": 1615,
+        "name": "DC United",
+        "logo": "https://media.api-sports.io/football/teams/1615.png"
+    },
     "D자그레": {
         "id": 620,
         "name": "Dinamo Zagreb",
@@ -951,7 +1155,7 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
     },
     "FC 서울": {
         "id": 2766,
-        "name": "FC 서울",
+        "name": "FC Seoul",
         "logo": "https://media.api-sports.io/football/teams/2766.png"
     },
     "FC 안양": {
@@ -1029,10 +1233,20 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "name": "Kataller Toyama",
         "logo": "https://media.api-sports.io/football/teams/4322.png"
     },
+    "LA 갤럭시": {
+        "id": 1605,
+        "name": "LA Galaxy",
+        "logo": "https://media.api-sports.io/football/teams/1605.png"
+    },
     "LAFC": {
         "id": 1616,
         "name": "Los Angeles FC",
         "logo": "https://media.api-sports.io/football/teams/1616.png"
+    },
+    "LASK": {
+        "id": 1026,
+        "name": "LASK Linz",
+        "logo": "https://media.api-sports.io/football/teams/1026.png"
     },
     "L소피아": {
         "id": 646,
@@ -1104,6 +1318,11 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "name": "Sturm Graz",
         "logo": "https://media.api-sports.io/football/teams/637.png"
     },
+    "S알이티": {
+        "id": 2938,
+        "name": "Al-Ittihad FC",
+        "logo": "https://media.api-sports.io/football/teams/2938.png"
+    },
     "US레체": {
         "id": 867,
         "name": "Lecce",
@@ -1158,6 +1377,11 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "id": 294,
         "name": "Kawasaki Frontale",
         "logo": "https://media.api-sports.io/football/teams/294.png"
+    },
+    "갈라타사라이": {
+        "id": 645,
+        "name": "Galatasaray",
+        "logo": "https://media.api-sports.io/football/teams/645.png"
     },
     "강원FC": {
         "id": 2746,
@@ -1214,6 +1438,11 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "name": "Nagoya Grampus",
         "logo": "https://media.api-sports.io/football/teams/288.png"
     },
+    "나사프": {
+        "id": 2257,
+        "name": "Nasaf",
+        "logo": "https://media.api-sports.io/football/teams/2257.png"
+    },
     "나폴리": {
         "id": 492,
         "name": "Napoli",
@@ -1244,6 +1473,16 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "name": "Nottingham Forest",
         "logo": "https://media.api-sports.io/football/teams/65.png"
     },
+    "뉴욕 레드불스": {
+        "id": 1602,
+        "name": "New York Red Bulls",
+        "logo": "https://media.api-sports.io/football/teams/1602.png"
+    },
+    "뉴욕 시티FC": {
+        "id": 1604,
+        "name": "New York City FC",
+        "logo": "https://media.api-sports.io/football/teams/1604.png"
+    },
     "뉴잉레벌": {
         "id": 1609,
         "name": "New England Revolution",
@@ -1253,6 +1492,16 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "id": 34,
         "name": "Newcastle",
         "logo": "https://media.api-sports.io/football/teams/34.png"
+    },
+    "뉴캐제츠": {
+        "id": 946,
+        "name": "Newcastle Jets",
+        "logo": "https://media.api-sports.io/football/teams/946.png"
+    },
+    "니스": {
+        "id": 84,
+        "name": "Nice",
+        "logo": "https://media.api-sports.io/football/teams/84.png"
     },
     "대구FC": {
         "id": 2747,
@@ -1334,15 +1583,35 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "name": "Real Madrid",
         "logo": "https://media.api-sports.io/football/teams/541.png"
     },
+    "레알소시": {
+        "id": 548,
+        "name": "Real Sociedad",
+        "logo": "https://media.api-sports.io/football/teams/548.png"
+    },
     "레알솔트": {
         "id": 1606,
         "name": "Real Salt Lake",
         "logo": "https://media.api-sports.io/football/teams/1606.png"
     },
+    "레인저스": {
+        "id": 257,
+        "name": "Rangers",
+        "logo": "https://media.api-sports.io/football/teams/257.png"
+    },
+    "렉섬": {
+        "id": 1837,
+        "name": "Wrexham",
+        "logo": "https://media.api-sports.io/football/teams/1837.png"
+    },
     "로리앙": {
         "id": 97,
         "name": "Lorient",
         "logo": "https://media.api-sports.io/football/teams/97.png"
+    },
+    "로마": {
+        "id": 497,
+        "name": "Roma",
+        "logo": "https://media.api-sports.io/football/teams/497.png"
     },
     "루가노": {
         "id": 606,
@@ -1359,6 +1628,26 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "name": "Liverpool",
         "logo": "https://media.api-sports.io/football/teams/40.png"
     },
+    "리옹": {
+        "id": 80,
+        "name": "Lyon",
+        "logo": "https://media.api-sports.io/football/teams/80.png"
+    },
+    "리즈U": {
+        "id": 63,
+        "name": "Leeds",
+        "logo": "https://media.api-sports.io/football/teams/63.png"
+    },
+    "릴": {
+        "id": 79,
+        "name": "Lille",
+        "logo": "https://media.api-sports.io/football/teams/79.png"
+    },
+    "릴OSC": {
+        "id": 79,
+        "name": "Lille",
+        "logo": "https://media.api-sports.io/football/teams/79.png"
+    },
     "릴레스트": {
         "id": 321,
         "name": "Lillestrom",
@@ -1368,6 +1657,11 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "id": 667,
         "name": "Lincoln Red Imps FC",
         "logo": "https://media.api-sports.io/football/teams/667.png"
+    },
+    "마르세유": {
+        "id": 81,
+        "name": "Marseille",
+        "logo": "https://media.api-sports.io/football/teams/81.png"
     },
     "마인츠05": {
         "id": 164,
@@ -1409,6 +1703,11 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "name": "Melbourne City",
         "logo": "https://media.api-sports.io/football/teams/945.png"
     },
+    "모나코": {
+        "id": 91,
+        "name": "Monaco",
+        "logo": "https://media.api-sports.io/football/teams/91.png"
+    },
     "묀헨글라": {
         "id": 163,
         "name": "Borussia Mönchengladbach",
@@ -1418,6 +1717,11 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "id": 5488,
         "name": "Muharraq",
         "logo": "https://media.api-sports.io/football/teams/5488.png"
+    },
+    "미네소타 유나이티드FC": {
+        "id": 1612,
+        "name": "Minnesota United",
+        "logo": "https://media.api-sports.io/football/teams/1612.png"
     },
     "미들즈브": {
         "id": 70,
@@ -1459,6 +1763,16 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "name": "Bayern München",
         "logo": "https://media.api-sports.io/football/teams/157.png"
     },
+    "바이에른": {
+        "id": 157,
+        "name": "Bayern Munich",
+        "logo": "https://media.api-sports.io/football/teams/157.png"
+    },
+    "바젤": {
+        "id": 551,
+        "name": "FC Basel 1893",
+        "logo": "https://media.api-sports.io/football/teams/551.png"
+    },
     "발렌시아": {
         "id": 532,
         "name": "Valencia",
@@ -1489,10 +1803,25 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "name": "Beşiktaş",
         "logo": "https://media.api-sports.io/football/teams/549.png"
     },
+    "베이징궈": {
+        "id": 830,
+        "name": "Beijing Guoan",
+        "logo": "https://media.api-sports.io/football/teams/830.png"
+    },
     "베티스": {
         "id": 543,
         "name": "Real Betis",
         "logo": "https://media.api-sports.io/football/teams/543.png"
+    },
+    "벤피카": {
+        "id": 211,
+        "name": "Benfica",
+        "logo": "https://media.api-sports.io/football/teams/211.png"
+    },
+    "보되글림": {
+        "id": 327,
+        "name": "Bodo/Glimt",
+        "logo": "https://media.api-sports.io/football/teams/327.png"
     },
     "보라츠바": {
         "id": 3364,
@@ -1513,6 +1842,11 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "id": 68,
         "name": "Bolton",
         "logo": "https://media.api-sports.io/football/teams/68.png"
+    },
+    "부리람": {
+        "id": 2778,
+        "name": "Buriram United",
+        "logo": "https://media.api-sports.io/football/teams/2778.png"
     },
     "부산 아이파크": {
         "id": 2752,
@@ -1554,6 +1888,11 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "name": "Stade Brestois 29",
         "logo": "https://media.api-sports.io/football/teams/106.png"
     },
+    "브레스트": {
+        "id": 106,
+        "name": "Stade Brestois 29",
+        "logo": "https://media.api-sports.io/football/teams/106.png"
+    },
     "브렌트퍼": {
         "id": 55,
         "name": "Brentford",
@@ -1563,6 +1902,11 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "id": 56,
         "name": "Bristol City",
         "logo": "https://media.api-sports.io/football/teams/56.png"
+    },
+    "브리즈번": {
+        "id": 941,
+        "name": "Brisbane Roar",
+        "logo": "https://media.api-sports.io/football/teams/941.png"
     },
     "블랙번R": {
         "id": 67,
@@ -1609,6 +1953,11 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "name": "Southampton",
         "logo": "https://media.api-sports.io/football/teams/41.png"
     },
+    "산둥타이": {
+        "id": 836,
+        "name": "Shandong Taishan",
+        "logo": "https://media.api-sports.io/football/teams/836.png"
+    },
     "산프히로": {
         "id": 282,
         "name": "Sanfrecce Hiroshima",
@@ -1619,10 +1968,20 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "name": "Shanghai Shenhua",
         "logo": "https://media.api-sports.io/football/teams/833.png"
     },
+    "상하하이": {
+        "id": 842,
+        "name": "Shanghai Port",
+        "logo": "https://media.api-sports.io/football/teams/842.png"
+    },
     "새너어스": {
         "id": 1596,
         "name": "San Jose Earthquakes",
         "logo": "https://media.api-sports.io/football/teams/1596.png"
+    },
+    "샬럿FC": {
+        "id": 22510,
+        "name": "Charlotte",
+        "logo": "https://media.api-sports.io/football/teams/22510.png"
     },
     "샬케04": {
         "id": 174,
@@ -1636,7 +1995,7 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
     },
     "서울FC": {
         "id": 2766,
-        "name": "서울FC",
+        "name": "FC Seoul",
         "logo": "https://media.api-sports.io/football/teams/2766.png"
     },
     "서울이랜": {
@@ -1659,6 +2018,11 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "name": "Seongnam FC",
         "logo": "https://media.api-sports.io/football/teams/2757.png"
     },
+    "세르베트": {
+        "id": 2184,
+        "name": "Servette FC",
+        "logo": "https://media.api-sports.io/football/teams/2184.png"
+    },
     "세비야": {
         "id": 536,
         "name": "Sevilla",
@@ -1668,6 +2032,11 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "id": 20787,
         "name": "St. Louis City",
         "logo": "https://media.api-sports.io/football/teams/20787.png"
+    },
+    "센트매리": {
+        "id": 942,
+        "name": "Central Coast Mariners",
+        "logo": "https://media.api-sports.io/football/teams/942.png"
     },
     "셀타비고": {
         "id": 538,
@@ -1744,10 +2113,30 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "name": "Sporting CP",
         "logo": "https://media.api-sports.io/football/teams/228.png"
     },
+    "스포르팅": {
+        "id": 228,
+        "name": "Sporting CP",
+        "logo": "https://media.api-sports.io/football/teams/228.png"
+    },
+    "스포팅 캔자스시티": {
+        "id": 1611,
+        "name": "Sporting Kansas City",
+        "logo": "https://media.api-sports.io/football/teams/1611.png"
+    },
     "슬라프라": {
         "id": 560,
         "name": "Slavia Praha",
         "logo": "https://media.api-sports.io/football/teams/560.png"
+    },
+    "슬로반브": {
+        "id": 656,
+        "name": "Slovan Bratislava",
+        "logo": "https://media.api-sports.io/football/teams/656.png"
+    },
+    "시드니FC": {
+        "id": 943,
+        "name": "Sydney FC",
+        "logo": "https://media.api-sports.io/football/teams/943.png"
     },
     "시미즈S": {
         "id": 283,
@@ -1758,6 +2147,11 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "id": 1595,
         "name": "Seattle Sounders",
         "logo": "https://media.api-sports.io/football/teams/1595.png"
+    },
+    "시카고 파이어FC": {
+        "id": 1607,
+        "name": "Chicago Fire",
+        "logo": "https://media.api-sports.io/football/teams/1607.png"
     },
     "신트트라": {
         "id": 735,
@@ -1778,6 +2172,11 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "id": 42,
         "name": "Arsenal",
         "logo": "https://media.api-sports.io/football/teams/42.png"
+    },
+    "아약스": {
+        "id": 194,
+        "name": "Ajax",
+        "logo": "https://media.api-sports.io/football/teams/194.png"
     },
     "아우크스": {
         "id": 170,
@@ -1804,6 +2203,21 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "name": "Ansan Greeners",
         "logo": "https://media.api-sports.io/football/teams/2989.png"
     },
+    "알가라파": {
+        "id": 2899,
+        "name": "Al-Gharafa",
+        "logo": "https://media.api-sports.io/football/teams/2899.png"
+    },
+    "알나스르": {
+        "id": 2939,
+        "name": "Al-Nassr",
+        "logo": "https://media.api-sports.io/football/teams/2939.png"
+    },
+    "알두하일": {
+        "id": 2896,
+        "name": "Al-Duhail SC",
+        "logo": "https://media.api-sports.io/football/teams/2896.png"
+    },
     "알라베스": {
         "id": 542,
         "name": "Alaves",
@@ -1813,6 +2227,31 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "id": 2897,
         "name": "Al-Rayyan SC",
         "logo": "https://media.api-sports.io/football/teams/2897.png"
+    },
+    "알사드": {
+        "id": 2895,
+        "name": "Al-Sadd",
+        "logo": "https://media.api-sports.io/football/teams/2895.png"
+    },
+    "알아인": {
+        "id": 2866,
+        "name": "Al-Ain",
+        "logo": "https://media.api-sports.io/football/teams/2866.png"
+    },
+    "알아흘사": {
+        "id": 2934,
+        "name": "Al-Ahli Jeddah",
+        "logo": "https://media.api-sports.io/football/teams/2934.png"
+    },
+    "알와슬": {
+        "id": 2874,
+        "name": "Al-Wasl FC",
+        "logo": "https://media.api-sports.io/football/teams/2874.png"
+    },
+    "알이티사": {
+        "id": 2938,
+        "name": "Al-Ittihad FC",
+        "logo": "https://media.api-sports.io/football/teams/2938.png"
     },
     "알크마르": {
         "id": 201,
@@ -1824,10 +2263,25 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "name": "Al Taawon",
         "logo": "https://media.api-sports.io/football/teams/2936.png"
     },
+    "알힐랄": {
+        "id": 2932,
+        "name": "Al-Hilal Saudi FC",
+        "logo": "https://media.api-sports.io/football/teams/2932.png"
+    },
+    "앙제SCO": {
+        "id": 77,
+        "name": "Angers",
+        "logo": "https://media.api-sports.io/football/teams/77.png"
+    },
     "애들유나": {
         "id": 948,
         "name": "Adelaide United",
         "logo": "https://media.api-sports.io/football/teams/948.png"
+    },
+    "애틀랜타 유나이티드FC": {
+        "id": 1608,
+        "name": "Atlanta United",
+        "logo": "https://media.api-sports.io/football/teams/1608.png"
     },
     "야기엘로": {
         "id": 336,
@@ -1864,6 +2318,11 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "name": "Inter Club d'Escaldes",
         "logo": "https://media.api-sports.io/football/teams/3342.png"
     },
+    "에스테글": {
+        "id": 2733,
+        "name": "Esteghlal FC",
+        "logo": "https://media.api-sports.io/football/teams/2733.png"
+    },
     "에스파뇰": {
         "id": 540,
         "name": "Espanyol",
@@ -1884,6 +2343,11 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "name": "Elche",
         "logo": "https://media.api-sports.io/football/teams/797.png"
     },
+    "영보이스": {
+        "id": 565,
+        "name": "BSC Young Boys",
+        "logo": "https://media.api-sports.io/football/teams/565.png"
+    },
     "오르후스": {
         "id": 406,
         "name": "Aarhus",
@@ -1898,6 +2362,16 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "id": 727,
         "name": "Osasuna",
         "logo": "https://media.api-sports.io/football/teams/727.png"
+    },
+    "오세르": {
+        "id": 108,
+        "name": "Auxerre",
+        "logo": "https://media.api-sports.io/football/teams/108.png"
+    },
+    "오스틴FC": {
+        "id": 16489,
+        "name": "Austin",
+        "logo": "https://media.api-sports.io/football/teams/16489.png"
     },
     "오이타T": {
         "id": 298,
@@ -1949,6 +2423,16 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "name": "Urawa",
         "logo": "https://media.api-sports.io/football/teams/287.png"
     },
+    "울버햄W": {
+        "id": 39,
+        "name": "Wolves",
+        "logo": "https://media.api-sports.io/football/teams/39.png"
+    },
+    "울버햄튼": {
+        "id": 39,
+        "name": "Wolves",
+        "logo": "https://media.api-sports.io/football/teams/39.png"
+    },
     "울산 HDFC": {
         "id": 2767,
         "name": "Ulsan Hyundai FC",
@@ -1978,6 +2462,11 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "id": 48,
         "name": "West Ham",
         "logo": "https://media.api-sports.io/football/teams/48.png"
+    },
+    "웰링피닉": {
+        "id": 940,
+        "name": "Wellington Phoenix",
+        "logo": "https://media.api-sports.io/football/teams/940.png"
     },
     "위니옹SG": {
         "id": 1393,
@@ -2018,6 +2507,11 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "id": 9568,
         "name": "Inter Miami",
         "logo": "https://media.api-sports.io/football/teams/9568.png"
+    },
+    "인터밀란": {
+        "id": 505,
+        "name": "Inter",
+        "logo": "https://media.api-sports.io/football/teams/505.png"
     },
     "인테르": {
         "id": 505,
@@ -2084,6 +2578,11 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "name": "JEF United Chiba",
         "logo": "https://media.api-sports.io/football/teams/301.png"
     },
+    "조호르DT": {
+        "id": 2527,
+        "name": "Johor Darul Takzim",
+        "logo": "https://media.api-sports.io/football/teams/2527.png"
+    },
     "즈볼러": {
         "id": 193,
         "name": "PEC Zwolle",
@@ -2103,6 +2602,11 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "id": 7060,
         "name": "Cheonan City",
         "logo": "https://media.api-sports.io/football/teams/7060.png"
+    },
+    "청두룽청": {
+        "id": 8372,
+        "name": "Chengdu Rongcheng",
+        "logo": "https://media.api-sports.io/football/teams/8372.png"
     },
     "첼시": {
         "id": 49,
@@ -2174,10 +2678,20 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "name": "Columbus Crew",
         "logo": "https://media.api-sports.io/football/teams/1613.png"
     },
+    "콜로라도 래피즈": {
+        "id": 1610,
+        "name": "Colorado Rapids",
+        "logo": "https://media.api-sports.io/football/teams/1610.png"
+    },
     "쾰른": {
         "id": 192,
         "name": "1. FC Köln",
         "logo": "https://media.api-sports.io/football/teams/192.png"
+    },
+    "퀸즈파크": {
+        "id": 72,
+        "name": "QPR",
+        "logo": "https://media.api-sports.io/football/teams/72.png"
     },
     "크리스털": {
         "id": 52,
@@ -2214,6 +2728,11 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "name": "Torreense",
         "logo": "https://media.api-sports.io/football/teams/4799.png"
     },
+    "토론토FC": {
+        "id": 1601,
+        "name": "Toronto FC",
+        "logo": "https://media.api-sports.io/football/teams/1601.png"
+    },
     "토리노": {
         "id": 503,
         "name": "Torino",
@@ -2223,6 +2742,11 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "id": 47,
         "name": "Tottenham",
         "logo": "https://media.api-sports.io/football/teams/47.png"
+    },
+    "툴루즈": {
+        "id": 96,
+        "name": "Toulouse",
+        "logo": "https://media.api-sports.io/football/teams/96.png"
     },
     "트라브존": {
         "id": 998,
@@ -2254,6 +2778,11 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "name": "Paris FC",
         "logo": "https://media.api-sports.io/football/teams/114.png"
     },
+    "파리생제": {
+        "id": 85,
+        "name": "Paris Saint Germain",
+        "logo": "https://media.api-sports.io/football/teams/85.png"
+    },
     "파주프런": {
         "id": 7098,
         "name": "Paju Citizen",
@@ -2263,6 +2792,11 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "id": 3403,
         "name": "Pafos",
         "logo": "https://media.api-sports.io/football/teams/3403.png"
+    },
+    "파흐타코": {
+        "id": 2258,
+        "name": "Pakhtakor",
+        "logo": "https://media.api-sports.io/football/teams/2258.png"
     },
     "페네르SK": {
         "id": 611,
@@ -2274,10 +2808,20 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "name": "Ferencvarosi TC",
         "logo": "https://media.api-sports.io/football/teams/651.png"
     },
+    "페르세폴": {
+        "id": 2742,
+        "name": "Persepolis FC",
+        "logo": "https://media.api-sports.io/football/teams/2742.png"
+    },
     "페예노르": {
         "id": 209,
         "name": "Feyenoord",
         "logo": "https://media.api-sports.io/football/teams/209.png"
+    },
+    "포르투": {
+        "id": 212,
+        "name": "FC Porto",
+        "logo": "https://media.api-sports.io/football/teams/212.png"
     },
     "포틀팀버": {
         "id": 1617,
@@ -2406,9 +2950,26 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
 # ---------------------------------------------------------------------------
 _COUNTRY_FLAG_ROWS: Tuple[Tuple[str, ...], ...] = (('af', 'Afghanistan', '아프가니스탄'), ('al', 'Albania', '알바니아'), ('dz', 'Algeria', '알제리'), ('ad', 'Andorra', '안도라'), ('ao', 'Angola', '앙골라'), ('ag', 'Antigua and Barbuda', 'Antigua Barbuda', '앤티가 바부다'), ('ar', 'Argentina', '아르헨티나'), ('am', 'Armenia', '아르메니아', '아르메니'), ('au', 'Australia', '호주', '오스트레일리아'), ('at', 'Austria', '오스트리아'), ('az', 'Azerbaijan', '아제르바이잔'), ('bs', 'Bahamas', '바하마'), ('bh', 'Bahrain', '바레인'), ('bd', 'Bangladesh', '방글라데시'), ('bb', 'Barbados', '바베이도스'), ('by', 'Belarus', '벨라루스'), ('be', 'Belgium', '벨기에'), ('bz', 'Belize', '벨리즈'), ('bj', 'Benin', '베냉'), ('bt', 'Bhutan', '부탄'), ('bo', 'Bolivia', '볼리비아'), ('ba', 'Bosnia and Herzegovina', 'Bosnia-Herzegovina', '보스니아 헤르체고비나'), ('bw', 'Botswana', '보츠와나'), ('br', 'Brazil', '브라질'), ('bn', 'Brunei', 'Brunei Darussalam', '브루나이'), ('bg', 'Bulgaria', '불가리아'), ('bf', 'Burkina Faso', '부르키나파소'), ('bi', 'Burundi', '부룬디'), ('kh', 'Cambodia', '캄보디아'), ('cm', 'Cameroon', '카메룬'), ('ca', 'Canada', '캐나다'), ('cv', 'Cape Verde', 'Cabo Verde', '카보베르데'), ('cf', 'Central African Republic', '중앙아프리카공화국'), ('td', 'Chad', '차드'), ('cl', 'Chile', '칠레'), ('cn', 'China', 'China PR', '중국'), ('tw', 'Chinese Taipei', 'Taiwan', '대만', '차이니스 타이베이'), ('co', 'Colombia', '콜롬비아'), ('km', 'Comoros', '코모로'), ('cg', 'Congo', 'Congo Republic', '콩고'), ('cd', 'DR Congo', 'Congo DR', 'Democratic Republic of the Congo', '콩고민주공화국'), ('cr', 'Costa Rica', '코스타리카'), ('hr', 'Croatia', '크로아티아', '크로아티'), ('cu', 'Cuba', '쿠바'), ('cw', 'Curacao', 'Curaçao', '퀴라소'), ('cy', 'Cyprus', '키프로스'), ('cz', 'Czech Republic', 'Czechia', '체코'), ('dk', 'Denmark', '덴마크'), ('dj', 'Djibouti', '지부티'), ('dm', 'Dominica', '도미니카 연방'), ('do', 'Dominican Republic', '도미니카공화국'), ('ec', 'Ecuador', '에콰도르'), ('eg', 'Egypt', '이집트'), ('sv', 'El Salvador', '엘살바도르'), ('gb-eng', 'England', '잉글랜드'), ('gq', 'Equatorial Guinea', '적도기니'), ('er', 'Eritrea', '에리트레아'), ('ee', 'Estonia', '에스토니아', '에스토니'), ('sz', 'Eswatini', 'Swaziland', '에스와티니'), ('et', 'Ethiopia', '에티오피아'), ('fo', 'Faroe Islands', '페로 제도'), ('fj', 'Fiji', '피지'), ('fi', 'Finland', '핀란드'), ('fr', 'France', '프랑스'), ('ga', 'Gabon', '가봉'), ('gm', 'Gambia', '감비아'), ('ge', 'Georgia', '조지아'), ('de', 'Germany', '독일'), ('gi', 'Gibraltar', '지브롤터'), ('gh', 'Ghana', '가나'), ('gr', 'Greece', '그리스'), ('gd', 'Grenada', '그레나다'), ('gt', 'Guatemala', '과테말라'), ('gn', 'Guinea', '기니'), ('gw', 'Guinea-Bissau', 'Guinea Bissau', '기니비사우'), ('gy', 'Guyana', '가이아나'), ('ht', 'Haiti', '아이티'), ('hn', 'Honduras', '온두라스'), ('hk', 'Hong Kong', 'Hong Kong SAR', '홍콩'), ('hu', 'Hungary', '헝가리'), ('is', 'Iceland', '아이슬란드', '아이슬란'), ('in', 'India', '인도'), ('id', 'Indonesia', '인도네시아'), ('ir', 'Iran', 'Iran Islamic Republic', '이란'), ('iq', 'Iraq', '이라크'), ('ie', 'Republic of Ireland', 'Ireland', '아일랜드'), ('il', 'Israel', '이스라엘'), ('it', 'Italy', '이탈리아'), ('ci', 'Ivory Coast', "Cote d'Ivoire", "Côte d'Ivoire", '코트디부아르'), ('jm', 'Jamaica', '자메이카'), ('jp', 'Japan', '일본'), ('jo', 'Jordan', '요르단'), ('kz', 'Kazakhstan', '카자흐스탄'), ('ke', 'Kenya', '케냐'), ('xk', 'Kosovo', '코소보'), ('kw', 'Kuwait', '쿠웨이트'), ('kg', 'Kyrgyzstan', 'Kyrgyz Republic', '키르기스스탄'), ('la', 'Laos', 'Lao PDR', '라오스'), ('lv', 'Latvia', '라트비아'), ('lb', 'Lebanon', '레바논'), ('ls', 'Lesotho', '레소토'), ('lr', 'Liberia', '라이베리아'), ('ly', 'Libya', '리비아'), ('li', 'Liechtenstein', '리히텐슈타인'), ('lt', 'Lithuania', '리투아니아'), ('lu', 'Luxembourg', '룩셈부르크', '룩셈부르'), ('mo', 'Macau', 'Macao', '마카오'), ('mg', 'Madagascar', '마다가스카르'), ('mw', 'Malawi', '말라위'), ('my', 'Malaysia', '말레이시아'), ('mv', 'Maldives', '몰디브'), ('ml', 'Mali', '말리'), ('mt', 'Malta', '몰타'), ('mr', 'Mauritania', '모리타니'), ('mu', 'Mauritius', '모리셔스'), ('mx', 'Mexico', '멕시코'), ('md', 'Moldova', '몰도바'), ('mn', 'Mongolia', '몽골'), ('me', 'Montenegro', '몬테네그로'), ('ma', 'Morocco', '모로코'), ('mz', 'Mozambique', '모잠비크'), ('mm', 'Myanmar', '미얀마'), ('na', 'Namibia', '나미비아'), ('np', 'Nepal', '네팔'), ('nl', 'Netherlands', 'Holland', '네덜란드'), ('nc', 'New Caledonia', '뉴칼레도니아'), ('nz', 'New Zealand', '뉴질랜드'), ('ni', 'Nicaragua', '니카라과'), ('ne', 'Niger', '니제르'), ('ng', 'Nigeria', '나이지리아'), ('mk', 'North Macedonia', 'Macedonia FYR', '북마케도니아', '북마케도'), ('gb-nir', 'Northern Ireland', '북아일랜드', '북아일랜'), ('kp', 'North Korea', 'Korea DPR', '북한'), ('no', 'Norway', '노르웨이'), ('om', 'Oman', '오만'), ('pk', 'Pakistan', '파키스탄'), ('ps', 'Palestine', '팔레스타인'), ('pa', 'Panama', '파나마'), ('pg', 'Papua New Guinea', '파푸아뉴기니'), ('py', 'Paraguay', '파라과이'), ('pe', 'Peru', '페루'), ('ph', 'Philippines', '필리핀'), ('pl', 'Poland', '폴란드'), ('pt', 'Portugal', '포르투갈'), ('pr', 'Puerto Rico', '푸에르토리코'), ('qa', 'Qatar', '카타르'), ('ro', 'Romania', '루마니아'), ('ru', 'Russia', '러시아'), ('rw', 'Rwanda', '르완다'), ('ws', 'Samoa', '사모아'), ('sm', 'San Marino', '산마리노'), ('sa', 'Saudi Arabia', '사우디아라비아', '사우디'), ('gb-sct', 'Scotland', '스코틀랜드', '스코틀랜'), ('sn', 'Senegal', '세네갈'), ('rs', 'Serbia', '세르비아'), ('sl', 'Sierra Leone', '시에라리온'), ('sg', 'Singapore', '싱가포르'), ('sk', 'Slovakia', '슬로바키아'), ('si', 'Slovenia', '슬로베니아', '슬로베니'), ('sb', 'Solomon Islands', '솔로몬 제도'), ('so', 'Somalia', '소말리아'), ('za', 'South Africa', '남아프리카공화국', '남아공'), ('kr', 'South Korea', 'Korea Republic', '대한민국', '한국'), ('ss', 'South Sudan', '남수단'), ('es', 'Spain', '스페인'), ('lk', 'Sri Lanka', '스리랑카'), ('sd', 'Sudan', '수단'), ('sr', 'Suriname', '수리남'), ('se', 'Sweden', '스웨덴'), ('ch', 'Switzerland', '스위스'), ('sy', 'Syria', '시리아'), ('tj', 'Tajikistan', '타지키스탄'), ('tz', 'Tanzania', '탄자니아'), ('th', 'Thailand', '태국'), ('tl', 'Timor-Leste', 'East Timor', '동티모르'), ('tg', 'Togo', '토고'), ('to', 'Tonga', '통가'), ('tt', 'Trinidad and Tobago', '트리니다드 토바고'), ('tn', 'Tunisia', '튀니지'), ('tr', 'Turkey', 'Turkiye', 'Türkiye', '튀르키예', '터키'), ('tm', 'Turkmenistan', '투르크메니스탄'), ('ug', 'Uganda', '우간다'), ('ua', 'Ukraine', '우크라이나', '우크라이'), ('ae', 'United Arab Emirates', 'UAE', '아랍에미리트'), ('us', 'United States', 'USA', 'United States of America', '미국'), ('uy', 'Uruguay', '우루과이'), ('uz', 'Uzbekistan', '우즈베키스탄'), ('ve', 'Venezuela', '베네수엘라'), ('vn', 'Vietnam', 'Viet Nam', '베트남'), ('gb-wls', 'Wales', '웨일스'), ('ye', 'Yemen', '예멘'), ('zm', 'Zambia', '잠비아'), ('zw', 'Zimbabwe', '짐바브웨'))
 
+_LATIN_FOLD_TABLE = str.maketrans({
+    "ø": "o", "Ø": "o",
+    "æ": "ae", "Æ": "ae",
+    "ß": "ss",
+    "ł": "l", "Ł": "l",
+    "đ": "d", "Đ": "d",
+})
+
 
 def normalize_alias_key(value: Any) -> str:
-    return re.sub(r"[^0-9a-z가-힣]+", "", str(value or "").casefold())
+    """Normalize Korean & Latin team names while preserving Hangul syllables and folding Latin diacritics."""
+    raw = str(value or "").translate(_LATIN_FOLD_TABLE).casefold()
+    folded_chars: List[str] = []
+    for ch in raw:
+        if ord(ch) < 0xAC00:
+            decomp = unicodedata.normalize("NFKD", ch)
+            folded_chars.extend(c for c in decomp if unicodedata.category(c) != "Mn")
+        else:
+            folded_chars.append(ch)
+    return re.sub(r"[^0-9a-z가-힣]+", "", "".join(folded_chars))
 
 
 COUNTRY_FLAG_ISO_BY_ALIAS: Dict[str, str] = {}
@@ -2458,7 +3019,7 @@ def is_womens_team(team_name: str, league_name: str = "") -> bool:
     low = t_raw.casefold()
     if re.search(r"(?:[가-힣]|u\d{1,2})w$", low):
         base = low[:-1].strip()
-        if normalize_alias_key(base) in COUNTRY_FLAG_ISO_BY_ALIAS or base not in _MENS_CLUB_W_SHORTHANDS:
+        if normalize_alias_key(base) in COUNTRY_FLAG_ISO_BY_ALIAS or t_norm not in _MENS_CLUB_W_SHORTHANDS:
             return True
     return False
 
@@ -2532,7 +3093,7 @@ def national_team_english_name(team_name: str, league_name: str = "") -> str:
 
 
 # ---------------------------------------------------------------------------
-# 3. Korean-English Phonetic Similarity & Clean Smart Mapping Loader
+# 3. Korean-English Phonetic Similarity, Bidirectional Crest Index & Static Resolver
 # ---------------------------------------------------------------------------
 _HANGUL_CH = ["k", "k", "n", "d", "t", "l", "m", "b", "p", "s", "s", "", "j", "j", "ch", "k", "t", "p", "h"]
 _HANGUL_JU = ["a", "ae", "ya", "yae", "o", "e", "yo", "ye", "o", "wa", "wae", "oe", "yo", "u", "wo", "we", "wi", "yu", "", "ui", "i"]
@@ -2579,8 +3140,18 @@ def phonetic_similarity(ko_name: str, en_name: str) -> float:
 
 
 _NORMALIZED_TEAM_MAP: Dict[str, str] = {
-    normalize_alias_key(k): v for k, v in {**TEAM_NAME_MAP, **MANUAL_TEAM_MAP}.items()
+    normalize_alias_key(k): v for k, v in TEAM_NAME_MAP.items()
 }
+
+# Bidirectional normalized index over DIRECT_TEAM_INFO (both Korean key AND English canonical name)
+_DIRECT_BY_NORM_KEY: Dict[str, Dict[str, Any]] = {}
+for _dk, _dv in DIRECT_TEAM_INFO.items():
+    _ko_nk = normalize_alias_key(_dk)
+    if _ko_nk:
+        _DIRECT_BY_NORM_KEY[_ko_nk] = _dv
+    _en_nk = normalize_alias_key(_dv.get("name"))
+    if _en_nk and _en_nk not in _DIRECT_BY_NORM_KEY:
+        _DIRECT_BY_NORM_KEY[_en_nk] = _dv
 
 
 def translate_team_name(team_name: str, league_name: str = "") -> str:
@@ -2626,42 +3197,9 @@ def translate_team_name(team_name: str, league_name: str = "") -> str:
 
 
 def load_clean_smart_mapping(path: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
-    """Load `smart_mapping.json` while rejecting any historically mis-mapped entries."""
-    target = path or SMART_MAPPING_PATH
-    out: Dict[str, Dict[str, Any]] = dict(DIRECT_TEAM_INFO)
-    if not target.is_file():
-        return out
-    try:
-        raw_map = json.loads(target.read_text(encoding="utf-8", errors="ignore"))
-    except Exception:
-        return out
-    if not isinstance(raw_map, dict):
-        return out
-
-    for k, v in raw_map.items():
-        if not isinstance(v, dict) or not v.get("id"):
-            continue
-        try:
-            tid = int(v["id"])
-        except (TypeError, ValueError):
-            continue
-        sm_en = str(v.get("name") or "").strip()
-        if not sm_en:
-            continue
-        ref_en = MANUAL_TEAM_MAP.get(k) or TEAM_NAME_MAP.get(k)
-        if ref_en:
-            r1 = re.sub(r"[^a-z0-9]", "", ref_en.lower())
-            r2 = re.sub(r"[^a-z0-9]", "", sm_en.lower())
-            if difflib.SequenceMatcher(None, r1, r2).ratio() < 0.50 and r1 not in r2 and r2 not in r1:
-                continue
-        elif phonetic_similarity(k, sm_en) < 0.52:
-            continue
-        out[k] = {
-            "id": tid,
-            "name": sm_en,
-            "logo": str(v.get("logo") or f"https://media.api-sports.io/football/teams/{tid}.png"),
-        }
-    return out
+    """Return strictly sanitized static team identity map (`DIRECT_TEAM_INFO`); never loads legacy `smart_mapping.json`."""
+    _ = path
+    return {k: dict(v) for k, v in DIRECT_TEAM_INFO.items()}
 
 
 def resolve_team_logo(
@@ -2670,7 +3208,7 @@ def resolve_team_logo(
     api_logo: Optional[str] = None,
     league_name: str = "",
 ) -> str:
-    """Deterministic logo resolver: official K-League crest -> national flag -> verified club logo -> default."""
+    """Deterministic logo resolver: official K-League crest -> national flag -> API logo/ID -> bidirectional static crest."""
     tid = int(team_id or 0)
     if tid in OFFICIAL_TEAM_LOGOS_BY_ID:
         return OFFICIAL_TEAM_LOGOS_BY_ID[tid]
@@ -2685,23 +3223,22 @@ def resolve_team_logo(
     if flag_url:
         return flag_url
 
-    if api_logo and str(api_logo).strip() not in ("", "None", "null", "https://media.api-sports.io/football/teams/0.png"):
+    if api_logo and str(api_logo).strip() not in ("", "None", "null", DEFAULT_LOGO, "https://media.api-sports.io/football/teams/0.png"):
         return str(api_logo).strip()
     if tid > 0:
         return f"https://media.api-sports.io/football/teams/{tid}.png"
 
     if not is_womens_team(team_name, league_name) and not extract_age_group(team_name, league_name):
-        direct = DIRECT_TEAM_INFO.get(team_name)
-        if direct and direct.get("logo") and direct["logo"] != DEFAULT_LOGO:
-            return str(direct["logo"])
-        for dk, dv in DIRECT_TEAM_INFO.items():
-            if normalize_alias_key(dk) == nk and dv.get("logo") and dv["logo"] != DEFAULT_LOGO:
+        en_nk = normalize_alias_key(translate_team_name(team_name, league_name))
+        for cand_k in (nk, en_nk):
+            dv = _DIRECT_BY_NORM_KEY.get(cand_k)
+            if dv and dv.get("logo") and dv["logo"] != DEFAULT_LOGO:
                 return str(dv["logo"])
     return DEFAULT_LOGO
 
 
 def resolve_team_static(team_name: str, league_name: str = "") -> Dict[str, Any]:
-    """Static pre-API lookup with strict Women's & Youth separation."""
+    """Static pre-API lookup with bidirectional English reverse-lookup and strict Women's & Youth separation."""
     raw = str(team_name or "").strip()
     is_w = is_womens_team(raw, league_name)
     age = extract_age_group(raw, league_name)
@@ -2714,13 +3251,9 @@ def resolve_team_static(team_name: str, league_name: str = "") -> Dict[str, Any]
     if nat_iso:
         logo = f"https://flagcdn.com/w160/{nat_iso}.png"
     elif not is_w and not age:
-        sm = DIRECT_TEAM_INFO.get(raw)
-        if not sm:
-            nk = normalize_alias_key(raw)
-            for dk, dv in DIRECT_TEAM_INFO.items():
-                if normalize_alias_key(dk) == nk:
-                    sm = dv
-                    break
+        nk = normalize_alias_key(raw)
+        en_nk = normalize_alias_key(en_name)
+        sm = DIRECT_TEAM_INFO.get(raw) or _DIRECT_BY_NORM_KEY.get(nk) or _DIRECT_BY_NORM_KEY.get(en_nk)
         if sm and sm.get("id"):
             cand_en = str(sm.get("name") or en_name)
             if is_gender_age_compatible(raw, league_name, cand_en):
@@ -2742,195 +3275,255 @@ def resolve_team_static(team_name: str, league_name: str = "") -> Dict[str, Any]
 
 
 # ---------------------------------------------------------------------------
-# 4. Global League & National Team Strength Hierarchy
+# 4. Global League, Club & National Team Strength Hierarchy
 # ---------------------------------------------------------------------------
-CONTINENTAL_COMP_IDS = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 536, 667, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 540, 848, 850}
+CONTINENTAL_COMP_IDS = set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 536, 540, 667, 848, 850])
 
-GLOBAL_LEAGUE_TIERS: Dict[int, float] = {
-    "39": 1.0,
-    "40": 0.86,
-    "41": 0.74,
-    "42": 0.66,
-    "61": 0.95,
-    "62": 0.8,
-    "71": 0.9,
-    "72": 0.77,
-    "78": 0.97,
-    "79": 0.83,
-    "80": 0.71,
-    "88": 0.9,
-    "89": 0.74,
-    "94": 0.91,
-    "95": 0.75,
-    "98": 0.82,
-    "99": 0.72,
-    "100": 0.63,
-    "103": 0.83,
-    "106": 0.82,
-    "110": 0.6,
-    "113": 0.82,
-    "116": 0.69,
-    "119": 0.85,
-    "128": 0.88,
-    "135": 0.97,
-    "136": 0.82,
-    "138": 0.7,
-    "140": 0.98,
-    "141": 0.82,
-    "144": 0.89,
-    "164": 0.69,
-    "169": 0.72,
-    "172": 0.76,
-    "179": 0.84,
-    "180": 0.7,
-    "188": 0.76,
-    "197": 0.85,
-    "203": 0.88,
-    "204": 0.74,
-    "207": 0.85,
-    "210": 0.82,
-    "218": 0.85,
-    "235": 0.85,
-    "239": 0.8,
-    "242": 0.8,
-    "244": 0.71,
-    "250": 0.77,
-    "253": 0.83,
-    "261": 0.64,
-    "262": 0.85,
-    "265": 0.78,
-    "268": 0.79,
-    "271": 0.79,
-    "274": 0.61,
-    "278": 0.62,
-    "281": 0.75,
-    "283": 0.79,
-    "286": 0.81,
-    "290": 0.77,
-    "292": 0.81,
-    "293": 0.7,
-    "294": 0.74,
-    "296": 0.67,
-    "299": 0.65,
-    "301": 0.76,
-    "305": 0.77,
-    "307": 0.84,
-    "310": 0.68,
-    "311": 0.68,
-    "312": 0.46,
-    "315": 0.7,
-    "318": 0.8,
-    "323": 0.61,
-    "327": 0.68,
-    "329": 0.63,
-    "330": 0.62,
-    "332": 0.75,
-    "333": 0.81,
-    "340": 0.62,
-    "342": 0.68,
-    "344": 0.71,
-    "345": 0.85,
-    "355": 0.63,
-    "357": 0.7,
-    "362": 0.66,
-    "365": 0.67,
-    "367": 0.6,
-    "368": 0.48,
-    "369": 0.68,
-    "371": 0.67,
-    "373": 0.74,
-    "383": 0.81,
-    "387": 0.6,
-    "389": 0.72,
-    "393": 0.63,
-    "394": 0.69,
-    "404": 0.4,
-    "408": 0.64,
-    "419": 0.74,
-    "664": 0.69,
-    "758": 0.48
-}
-GLOBAL_LEAGUE_TIERS = {int(k): float(v) for k, v in GLOBAL_LEAGUE_TIERS.items()}
+GLOBAL_LEAGUE_TIERS: Dict[int, float] = {39: 1.0, 40: 0.86, 41: 0.74, 42: 0.66, 61: 0.95, 62: 0.8, 71: 0.9, 72: 0.77, 78: 0.97, 79: 0.83, 80: 0.71, 88: 0.9, 89: 0.74, 94: 0.91, 95: 0.75, 98: 0.82, 99: 0.72, 100: 0.63, 103: 0.83, 106: 0.82, 110: 0.6, 113: 0.82, 116: 0.69, 119: 0.85, 128: 0.88, 135: 0.97, 136: 0.82, 138: 0.7, 140: 0.98, 141: 0.82, 144: 0.89, 164: 0.69, 169: 0.72, 172: 0.76, 179: 0.84, 180: 0.7, 188: 0.76, 197: 0.85, 203: 0.88, 204: 0.74, 207: 0.85, 210: 0.82, 218: 0.85, 235: 0.85, 239: 0.8, 242: 0.8, 244: 0.71, 250: 0.77, 253: 0.83, 261: 0.64, 262: 0.85, 265: 0.78, 268: 0.79, 271: 0.79, 274: 0.61, 278: 0.62, 281: 0.75, 283: 0.79, 286: 0.81, 290: 0.77, 292: 0.81, 293: 0.7, 294: 0.74, 296: 0.67, 299: 0.65, 301: 0.76, 305: 0.77, 307: 0.84, 310: 0.68, 311: 0.68, 312: 0.46, 315: 0.7, 318: 0.8, 323: 0.61, 327: 0.68, 329: 0.63, 330: 0.62, 332: 0.75, 333: 0.81, 340: 0.62, 342: 0.68, 344: 0.71, 345: 0.85, 355: 0.63, 357: 0.7, 362: 0.66, 365: 0.67, 367: 0.6, 368: 0.48, 369: 0.68, 371: 0.67, 373: 0.74, 383: 0.81, 387: 0.6, 389: 0.72, 393: 0.63, 394: 0.69, 404: 0.4, 408: 0.64, 419: 0.74, 664: 0.69, 758: 0.48}
 
 CLUB_DIRECT_TIERS: Dict[str, float] = {
+    "1899hoffenheim": 0.92,
+    "acmilan": 0.96,
     "ac밀란": 0.96,
     "adelaideunited": 0.8,
+    "aekathens": 0.85,
+    "aek아테": 0.85,
+    "ajax": 0.9,
+    "alahlijeddah": 0.88,
+    "alain": 0.82,
+    "alduhailsc": 0.81,
+    "algharafa": 0.79,
+    "alhilal": 0.91,
+    "alhilalsaudifc": 0.91,
+    "alittihad": 0.88,
+    "alittihadfc": 0.88,
+    "aljazira": 0.77,
+    "alnassr": 0.89,
+    "alrayyansc": 0.79,
+    "alsadd": 0.83,
+    "alshamal": 0.68,
+    "altaawon": 0.81,
+    "alwahdafc": 0.78,
+    "alwaslfc": 0.8,
+    "anderlecht": 0.87,
     "apoel": 0.8,
+    "arkadag": 0.64,
     "arsenal": 1.02,
+    "asroma": 0.95,
     "astana": 0.73,
+    "astonvilla": 0.95,
     "as로마": 0.95,
+    "as모나코": 0.94,
+    "atalanta": 0.96,
+    "athleticclub": 0.96,
+    "atlantaunited": 0.82,
     "atleticomadrid": 0.99,
     "at마드": 0.99,
+    "azalkmaar": 0.88,
+    "a빌라": 0.95,
+    "a빌바오": 0.96,
     "barcelona": 1.03,
+    "bayerleverkusen": 0.99,
+    "bayernmunchen": 1.03,
     "bayernmunich": 1.03,
+    "beijingguoan": 0.78,
+    "benfica": 0.93,
+    "besiktas": 0.87,
     "bgpathum": 0.74,
     "bg빠툼유": 0.74,
+    "bodoglimt": 0.85,
+    "bologna": 0.93,
     "borac": 0.7,
+    "borussiadortmund": 0.97,
+    "borussiamonchengladbach": 0.91,
     "bournemouth": 0.94,
     "brentford": 0.93,
+    "brest": 0.91,
+    "brighton": 0.94,
+    "bscyoungboys": 0.83,
+    "buriramunited": 0.77,
     "burnley": 0.87,
+    "busanipark": 0.74,
     "celje": 0.74,
+    "celtavigo": 0.9,
     "celtic": 0.87,
     "cerezoosaka": 0.82,
+    "chelsea": 0.97,
+    "chengdurongcheng": 0.79,
+    "clubbruggekv": 0.89,
     "columbuscrew": 0.85,
+    "coventry": 0.85,
+    "crvenazvezda": 0.84,
     "crystalpalace": 0.93,
     "c오사카": 0.82,
+    "daegufc": 0.79,
+    "daejeoncitizen": 0.81,
+    "dinamozagreb": 0.85,
+    "d자그레": 0.85,
     "egnatia": 0.68,
+    "eintrachtfrankfurt": 0.95,
+    "esteghlalfc": 0.79,
+    "everton": 0.92,
+    "fcbasel1893": 0.83,
     "fccincinnati": 0.84,
+    "fccopenhagen": 0.86,
+    "fcmidtjylland": 0.85,
     "fcnoah": 0.68,
+    "fcporto": 0.92,
     "fcsb": 0.81,
     "fcseoul": 0.82,
     "fcthun": 0.76,
+    "fctokyo": 0.81,
     "fc도쿄": 0.81,
     "fc서울": 0.82,
     "fc신시내": 0.84,
     "fc안양": 0.78,
     "fc툰": 0.76,
+    "fenerbahce": 0.89,
+    "ferencvaros": 0.82,
+    "feyenoord": 0.91,
+    "fiorentina": 0.94,
+    "fsvmainz05": 0.91,
     "fulham": 0.94,
+    "galatasaray": 0.9,
     "gambaosaka": 0.83,
+    "gangwonfc": 0.81,
+    "gent": 0.86,
+    "gimcheonsangmu": 0.82,
+    "girona": 0.92,
+    "gwangjufc": 0.81,
     "g오사카": 0.83,
+    "hapoelbeersheva": 0.8,
     "h베르세": 0.8,
+    "h베르셰": 0.8,
+    "incheonunited": 0.78,
     "inter": 1.01,
+    "interclubdescaldes": 0.46,
     "intermiami": 0.86,
+    "intermilan": 1.01,
+    "internacional": 0.89,
+    "interturku": 0.71,
+    "jejuunited": 0.8,
+    "jeonbukmotors": 0.82,
+    "johordarultakzim": 0.79,
+    "juventus": 0.96,
     "kaa헨트": 0.86,
     "kairat": 0.73,
     "kashimaantlers": 0.84,
+    "kashiwareysol": 0.82,
+    "kawasakifrontale": 0.83,
     "kups": 0.71,
     "kups쿠오": 0.71,
     "lafc": 0.85,
     "larne": 0.64,
+    "lask": 0.82,
+    "lasklinz": 0.82,
+    "lazio": 0.95,
     "lechpoznan": 0.82,
     "leeds": 0.88,
+    "lens": 0.92,
     "leverkusen": 0.99,
     "levskisofia": 0.76,
+    "lille": 0.93,
     "lincolnredimps": 0.48,
     "lioncity": 0.66,
     "liverpool": 1.02,
     "losangelesfc": 0.85,
+    "lyon": 0.92,
     "l소피아": 0.76,
     "l포즈난": 0.82,
+    "machida": 0.84,
     "machidazelvia": 0.84,
     "manchestercity": 1.04,
+    "manchesterunited": 0.94,
+    "marseille": 0.94,
     "melbournevictory": 0.77,
+    "middlesbrough": 0.85,
+    "monaco": 0.94,
+    "nagoyagrampus": 0.81,
+    "napoli": 0.96,
+    "nasaf": 0.74,
+    "neftchifergana": 0.58,
+    "newcastle": 0.95,
+    "nice": 0.92,
     "nottinghamforest": 0.94,
+    "ogc니스": 0.92,
+    "olympiakospiraeus": 0.87,
     "omonia": 0.79,
+    "osasuna": 0.9,
+    "pakhtakor": 0.74,
+    "panathinaikos": 0.85,
+    "parisfc": 0.8,
+    "parissaintgermain": 1.01,
+    "persepolisfc": 0.8,
     "petrocub": 0.69,
+    "pohangsteelers": 0.82,
+    "porto": 0.92,
     "psg": 1.01,
     "psv": 0.92,
+    "psveindhoven": 0.92,
+    "rangers": 0.86,
     "rbleipzig": 0.97,
     "rc랑스": 0.92,
+    "realbetis": 0.94,
     "realmadrid": 1.04,
+    "realsaltlake": 0.82,
+    "realsociedad": 0.94,
+    "redbullsalzburg": 0.86,
+    "rennes": 0.91,
+    "roma": 0.95,
+    "sanfreccehiroshima": 0.84,
+    "scbraga": 0.89,
+    "scfreiburg": 0.93,
+    "seouleland": 0.75,
+    "servettefc": 0.8,
+    "sevilla": 0.91,
+    "shakhtardonetsk": 0.85,
+    "shandongtaishan": 0.79,
     "shanghaiport": 0.8,
+    "shanghaishenhua": 0.8,
     "sheffieldutd": 0.87,
+    "sh도네츠": 0.85,
+    "slaviapraha": 0.87,
+    "slovanbratislava": 0.79,
+    "sl벤피카": 0.93,
+    "spartapraha": 0.86,
+    "sportingcp": 0.93,
+    "stadebrestois29": 0.91,
     "stlouiscity": 0.79,
+    "strasbourg": 0.89,
     "sturmgraz": 0.84,
+    "sunderland": 0.86,
+    "suwonfc": 0.8,
     "s그라츠": 0.84,
+    "s알이티": 0.88,
     "taipo": 0.58,
     "tns": 0.6,
+    "torino": 0.9,
+    "tottenham": 0.95,
+    "trabzonspor": 0.84,
+    "twente": 0.87,
+    "udinese": 0.89,
+    "ulsanhyundai": 0.84,
+    "unionberlin": 0.9,
+    "unionstgilloise": 0.88,
     "universitateacraiova": 0.79,
     "urawared": 0.83,
+    "urawareddiamonds": 0.83,
+    "u알와흐": 0.78,
+    "u알자지": 0.77,
     "u크라이": 0.79,
+    "valencia": 0.9,
+    "vfbstuttgart": 0.95,
     "vikingur": 0.69,
+    "viktoriaplzen": 0.85,
+    "villarreal": 0.95,
+    "visselkobe": 0.85,
+    "werderbremen": 0.91,
+    "westham": 0.92,
+    "wolverhampton": 0.91,
+    "wolves": 0.91,
+    "yokohamafmarinos": 0.83,
     "가시마a": 0.84,
     "가시와r": 0.82,
     "가와사키": 0.83,
@@ -2939,14 +3532,18 @@ CLUB_DIRECT_TIERS: Dict[str, float] = {
     "광주fc": 0.81,
     "김천상무": 0.82,
     "나고야g": 0.81,
+    "나사프": 0.74,
     "나폴리": 0.96,
+    "네프페르": 0.58,
     "노아": 0.68,
     "노팅엄f": 0.94,
     "뉴캐슬": 0.95,
+    "뉴캐슬u": 0.95,
     "니스": 0.92,
     "대구fc": 0.79,
     "대전하나": 0.81,
     "더뉴세인츠": 0.6,
+    "도르트문": 0.97,
     "도르트문트": 0.97,
     "도쿄베르": 0.81,
     "디나모민스크": 0.69,
@@ -2959,39 +3556,54 @@ CLUB_DIRECT_TIERS: Dict[str, float] = {
     "레기아": 0.82,
     "레버쿠젠": 0.99,
     "레알마드리드": 1.04,
+    "레알소시": 0.94,
+    "레알솔트": 0.82,
+    "레인저스": 0.86,
+    "로마": 0.95,
     "루도고레츠": 0.8,
     "리버풀": 1.02,
     "리옹": 0.92,
     "리즈u": 0.88,
     "릴": 0.93,
+    "릴osc": 0.93,
     "링컨레드": 0.48,
     "마르세유": 0.94,
+    "마치다": 0.84,
     "마치다z": 0.84,
     "맨시티": 1.04,
     "맨유": 0.94,
+    "맨체스u": 0.94,
     "맨체스터시티": 1.04,
+    "맨체스터유나이티드": 0.94,
     "멜버른시티": 0.8,
     "멜버빅토": 0.77,
     "모나코": 0.94,
     "미들즈브": 0.85,
     "미트윌란": 0.85,
     "바르셀로나": 1.03,
+    "바이뮌헨": 1.03,
     "바이에른": 1.03,
     "바이에른뮌헨": 1.03,
+    "바젤": 0.83,
     "발카니": 0.69,
     "밴쿠화이": 0.83,
     "번리": 0.87,
     "베식타시": 0.87,
+    "베이징궈": 0.78,
     "베티스": 0.94,
     "벤피카": 0.93,
+    "보되글림": 0.85,
     "보되글림트": 0.85,
     "보라츠": 0.7,
     "본머스": 0.94,
     "볼로냐": 0.93,
     "부리람": 0.77,
+    "부리람u": 0.77,
+    "부산아이": 0.74,
     "브라가": 0.89,
     "브라이턴": 0.94,
     "브레스투": 0.91,
+    "브레스트": 0.91,
     "브렌트퍼": 0.93,
     "비르투스": 0.4,
     "비셀고베": 0.85,
@@ -3001,12 +3613,15 @@ CLUB_DIRECT_TIERS: Dict[str, float] = {
     "빌바오": 0.96,
     "산둥타이": 0.79,
     "산타콜로마": 0.46,
+    "산프히로": 0.84,
     "상하선화": 0.8,
     "상하하이": 0.8,
     "샤흐타르": 0.85,
     "샴록": 0.7,
     "샴록로버스": 0.7,
+    "서울이랜": 0.75,
     "선덜랜드": 0.86,
+    "세르베트": 0.8,
     "세인시티": 0.79,
     "센트매리": 0.75,
     "셀틱": 0.87,
@@ -3018,31 +3633,53 @@ CLUB_DIRECT_TIERS: Dict[str, float] = {
     "스타드렌": 0.91,
     "스파르타프라하": 0.86,
     "스파프라": 0.86,
+    "스포르cp": 0.93,
     "스포르팅": 0.93,
     "슬라비아프라하": 0.87,
+    "슬라프라": 0.87,
+    "슬로반브": 0.79,
     "시드니fc": 0.8,
     "시애사운": 0.83,
+    "아르카다": 0.64,
     "아스널": 1.02,
     "아스타나": 0.73,
     "아약스": 0.9,
     "아탈란타": 0.96,
+    "안더레흐": 0.87,
     "안더레흐트": 0.87,
-    "알나스르": 0.87,
-    "알아흘리": 0.86,
+    "알가라파": 0.79,
+    "알나스르": 0.89,
+    "알두하일": 0.81,
+    "알라이얀": 0.79,
+    "알사드": 0.83,
+    "알샤말": 0.68,
+    "알아인": 0.82,
+    "알아흘리": 0.88,
+    "알아흘사": 0.88,
+    "알와슬": 0.8,
+    "알이티사": 0.88,
     "알이티하드": 0.86,
     "알크마르": 0.88,
-    "알힐랄": 0.89,
+    "알타아원": 0.81,
+    "알힐랄": 0.91,
     "애들유나": 0.8,
+    "애스턴빌": 0.95,
     "애스턴빌라": 0.95,
     "야기엘로니아": 0.81,
     "에그나티": 0.68,
     "에버턴": 0.92,
+    "에스칼데": 0.46,
+    "에스테글": 0.79,
+    "영보이스": 0.83,
     "오모니아": 0.79,
     "올랜시티": 0.82,
     "올림피아": 0.84,
     "올림피아코스": 0.87,
+    "요코fm": 0.83,
+    "요코마리": 0.83,
     "요코하마fm": 0.83,
     "우라와r": 0.83,
+    "울버햄w": 0.91,
     "울버햄튼": 0.91,
     "울산hd": 0.84,
     "웨스트햄": 0.92,
@@ -3050,10 +3687,14 @@ CLUB_DIRECT_TIERS: Dict[str, float] = {
     "유벤투스": 0.96,
     "인천유나": 0.78,
     "인터마이": 0.86,
+    "인터밀란": 1.01,
     "인테르": 1.01,
+    "인테르나치오날레밀라노": 1.01,
+    "잘츠부르": 0.86,
     "전북현대": 0.82,
     "제주skfc": 0.8,
     "조호르dt": 0.79,
+    "조호르다": 0.79,
     "청두룽청": 0.79,
     "첼레": 0.74,
     "첼시": 0.97,
@@ -3066,20 +3707,34 @@ CLUB_DIRECT_TIERS: Dict[str, float] = {
     "클락스비크": 0.61,
     "클럽브뤼헤": 0.89,
     "클루지": 0.79,
+    "클뤼브뤼": 0.89,
     "킷치": 0.62,
     "타이포fc": 0.58,
     "토트넘": 0.95,
+    "트라브존": 0.84,
+    "트벤테": 0.87,
+    "파나티나": 0.85,
     "파나티나이코스": 0.85,
+    "파리fc": 0.8,
+    "파리생제": 1.01,
     "파리생제르맹": 1.01,
     "파옥": 0.86,
+    "파흐타코": 0.74,
+    "페네르sk": 0.89,
     "페네르바체": 0.89,
+    "페네르바흐체": 0.89,
+    "페렌츠바": 0.82,
+    "페르세폴": 0.8,
+    "페예노르": 0.91,
     "페예노르트": 0.91,
     "페트로쿠브": 0.69,
     "포르투": 0.92,
     "포항": 0.82,
+    "포항스틸": 0.82,
     "풀럼": 0.94,
     "프라이부": 0.93,
     "프랑크푸": 0.95,
+    "플젠": 0.85,
     "피오렌티": 0.94,
     "호펜하임": 0.92,
     "히로시마": 0.84
@@ -3275,6 +3930,21 @@ NATIONAL_TEAM_TIERS: Dict[str, float] = {
 
 LEAGUE_NAME_HINTS: Tuple[Tuple[str, float], ...] = (('gibraltar', 0.48), ('지브롤터', 0.48), ('andorra', 0.46), ('안도라', 0.46), ('san marino', 0.4), ('산마리노', 0.4), ('faroe', 0.6), ('페로', 0.6), ('cymru', 0.6), ('wales', 0.6), ('malta', 0.63), ('estonia', 0.63), ('meistriliiga', 0.63), ('luxembourg', 0.64), ('northern ireland', 0.64), ('nifl', 0.64), ('lithuania', 0.66), ('a lyga', 0.66), ('latvia', 0.67), ('virsliga', 0.67), ('kategoria superiore', 0.68), ('albania', 0.68), ('erovnuli', 0.68), ('kosovo', 0.69), ('moldova', 0.69), ('vysshaya', 0.69), ('premijer liga', 0.7), ('veikkausliiga', 0.71), ('kazakhstan', 0.72), ('prva liga', 0.74), ('parva liga', 0.76), ('nb i', 0.79), ('liga i', 0.79), ('ekstraklasa', 0.82), ('allsvenskan', 0.82), ('eliteserien', 0.83), ('superliga', 0.84), ('eredivisie', 0.9), ('primeira liga', 0.91))
 
+# Prevent generic prefixes ('inter', 'apoel', 'real', 'paris', 'city', 'united') from false-matching small clubs
+_AMBIGUOUS_SUBSTRING_TIER_KEYS = {
+    "inter", "apoel", "real", "paris", "city", "united", "sporting", "athletic", "dynamo", "borac", "kups", "tns"
+}
+_SORTED_SAFE_SUBSTRING_TIERS: List[Tuple[str, float]] = sorted(
+    [
+        (k, v)
+        for k, v in CLUB_DIRECT_TIERS.items()
+        if k not in _AMBIGUOUS_SUBSTRING_TIER_KEYS
+        and (len(k) >= 5 or (len(k) >= 3 and any(0xAC00 <= ord(c) <= 0xD7A3 for c in k)))
+    ],
+    key=lambda kv: len(kv[0]),
+    reverse=True,
+)
+
 
 def is_cup_or_international(comp_id: Optional[int], comp_name: str = "") -> bool:
     cn = str(comp_name or "").lower()
@@ -3293,7 +3963,7 @@ def infer_team_tier(
     league_name: str = "",
     recent_league_ids: Sequence[int] = (),
 ) -> float:
-    """Return normalized strength tier (~0.40 to ~1.04) for cross-league & cup comparison."""
+    """Return normalized strength tier (~0.38 to ~1.04) for cross-league, continental & cup comparison."""
     nk = normalize_alias_key(team_name)
     en_nk = normalize_alias_key(translate_team_name(team_name, league_name))
     nat_iso = national_team_country_code(team_name)
@@ -3308,11 +3978,16 @@ def infer_team_tier(
     for cand in (nk, en_nk):
         if cand in CLUB_DIRECT_TIERS:
             return CLUB_DIRECT_TIERS[cand]
-    for kw, val in CLUB_DIRECT_TIERS.items():
-        if len(kw) >= 3 and (kw in nk or kw in en_nk):
+
+    for kw, val in _SORTED_SAFE_SUBSTRING_TIERS:
+        if kw in nk or kw in en_nk:
             return val
 
-    dom_vals = [GLOBAL_LEAGUE_TIERS[lid] for lid in recent_league_ids if lid in GLOBAL_LEAGUE_TIERS and lid not in CONTINENTAL_COMP_IDS]
+    dom_vals = [
+        GLOBAL_LEAGUE_TIERS[lid]
+        for lid in recent_league_ids
+        if lid in GLOBAL_LEAGUE_TIERS and lid not in CONTINENTAL_COMP_IDS
+    ]
     if dom_vals:
         return round(sum(dom_vals) / len(dom_vals), 3)
 
@@ -3351,7 +4026,7 @@ def infer_team_tier(
 
 
 # ---------------------------------------------------------------------------
-# 5. Fast SQLite Connection, Schema Preservation & Cache Helpers
+# 5. Fast SQLite Connection & Clean v22 Database Initializer
 # ---------------------------------------------------------------------------
 def connect_sqlite(db_path: Path | str, *, readonly: bool = False) -> sqlite3.Connection:
     """Open SQLite with memory temp_store, mmap, and case_sensitive_like=ON (0.001s index lookup)."""
@@ -3376,46 +4051,10 @@ def connect_sqlite(db_path: Path | str, *, readonly: bool = False) -> sqlite3.Co
     return conn
 
 
-def preserve_prediction_columns(connection: sqlite3.Connection) -> None:
-    """Add missing prediction columns without removing existing rows."""
-    fields = {
-        "match_id": "TEXT",
-        "league": "TEXT",
-        "home_team": "TEXT",
-        "away_team": "TEXT",
-        "prob_pick": "TEXT",
-        "prob_pick_prob": "REAL",
-        "ev_pick": "TEXT",
-        "ev_pick_prob": "REAL",
-        "odd_h": "REAL",
-        "odd_d": "REAL",
-        "odd_a": "REAL",
-        "actual_score": "TEXT DEFAULT '-:-'",
-        "actual_result": "TEXT DEFAULT 'PENDING'",
-        "is_correct_prob": "INTEGER DEFAULT 0",
-        "is_correct_ev": "INTEGER DEFAULT 0",
-        "ai_note": "TEXT DEFAULT ''",
-        "created_at": "TIMESTAMP",
-        "is_toto14": "INTEGER DEFAULT 0",
-        "api_fixture_id": "INTEGER DEFAULT 0",
-        "match_time": "TEXT DEFAULT ''",
-        "analysis_version": "TEXT DEFAULT ''",
-        "postmortem_json": "TEXT DEFAULT '{}'",
-    }
-    columns = {row[1] for row in connection.execute("PRAGMA table_info(predictions)")}
-    if "id" not in columns:
-        raise ValueError("Existing predictions schema lacks row identity")
-    for name, definition in fields.items():
-        if name not in columns:
-            connection.execute(f"ALTER TABLE predictions ADD COLUMN {name} {definition}")
-    rows = connection.execute("SELECT version FROM db_meta").fetchall()
-    if not rows:
-        connection.execute("INSERT INTO db_meta(version) VALUES(3)")
-    else:
-        connection.execute("UPDATE db_meta SET version=3 WHERE version IS NULL OR version<3")
-
-
 def init_cache_db(db_path: Optional[Path | str] = None) -> None:
+    """Initialize clean v22 predictions & cache schema (wipes pre-v22 legacy artifacts on first v22 boot)."""
+    if db_path is None or Path(db_path).resolve() == AI_PREDICTIONS_DB.resolve():
+        ensure_clean_version_slate()
     target = Path(db_path) if db_path else AI_PREDICTIONS_DB
     with connect_sqlite(target, readonly=False) as conn:
         conn.execute("CREATE TABLE IF NOT EXISTS db_meta (version INTEGER)")
@@ -3432,9 +4071,9 @@ def init_cache_db(db_path: Optional[Path | str] = None) -> None:
                 home_team TEXT,
                 away_team TEXT,
                 prob_pick TEXT,
-                prob_pick_prob REAL,
+                prob_pick_prob REAL DEFAULT 0,
                 ev_pick TEXT,
-                ev_pick_prob REAL,
+                ev_pick_prob REAL DEFAULT 0,
                 odd_h REAL,
                 odd_d REAL,
                 odd_a REAL,
@@ -3452,7 +4091,6 @@ def init_cache_db(db_path: Optional[Path | str] = None) -> None:
             )
             """
         )
-        preserve_prediction_columns(conn)
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS prediction_snapshots (
@@ -3462,9 +4100,9 @@ def init_cache_db(db_path: Optional[Path | str] = None) -> None:
                 stage TEXT NOT NULL,
                 confidence REAL DEFAULT 0,
                 prob_pick TEXT,
-                prob_pick_prob REAL,
+                prob_pick_prob REAL DEFAULT 0,
                 ev_pick TEXT,
-                ev_pick_prob REAL,
+                ev_pick_prob REAL DEFAULT 0,
                 odd_h REAL,
                 odd_d REAL,
                 odd_a REAL,
@@ -3476,89 +4114,19 @@ def init_cache_db(db_path: Optional[Path | str] = None) -> None:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_prediction_snapshots_match ON prediction_snapshots(match_id, created_at)"
         )
+        if not conn.execute("SELECT 1 FROM db_meta LIMIT 1").fetchone():
+            conn.execute("INSERT INTO db_meta(version) VALUES(22)")
         conn.commit()
 
 
 def shared_dossier_cache_key(
     home: str, away: str, kickoff_ts: Optional[float], raw_time: str = ""
 ) -> str:
-    """100% byte-identical cache key with `api_runtime.db` (`shared_fixture_dossier_v1_<24hex>`)."""
+    """Clean v22 dossier cache key (`dossier_v22_<24hex>`) — never reuses legacy incomplete `v1` caches."""
     if kickoff_ts is not None:
         ko_key = datetime.fromtimestamp(float(kickoff_ts), tz=KST).strftime("%Y-%m-%dT%H:%M")
     else:
         ko_key = str(raw_time or "").strip()
     ident = f"{str(home or '').strip().casefold()}|{str(away or '').strip().casefold()}|{ko_key}"
     digest = hashlib.sha256(ident.encode("utf-8")).hexdigest()[:24]
-    return f"shared_fixture_dossier_v1_{digest}"
-
-
-def get_db_cache(key: str, ttl_hours: float = 24.0) -> Any:
-    """Fast indexed lookup across `api_runtime.db:general_cache` and `ai_predictions.db:api_cache`."""
-    now_epoch = datetime.now(timezone.utc).timestamp()
-    ttl_sec = float(ttl_hours) * 3600.0
-
-    if API_RUNTIME_DB.is_file():
-        try:
-            with connect_sqlite(API_RUNTIME_DB, readonly=True) as rconn:
-                row = rconn.execute(
-                    "SELECT cache_value, updated_at FROM general_cache WHERE cache_key = ? LIMIT 1",
-                    (key,),
-                ).fetchone()
-                if row and row["cache_value"]:
-                    upd = float(row["updated_at"] or 0.0)
-                    if upd <= 0 or (now_epoch - upd) <= ttl_sec:
-                        return json.loads(row["cache_value"])
-        except Exception:
-            pass
-
-    if AI_PREDICTIONS_DB.is_file():
-        try:
-            with connect_sqlite(AI_PREDICTIONS_DB, readonly=True) as pconn:
-                row = pconn.execute(
-                    "SELECT cache_value, updated_at FROM api_cache WHERE cache_key = ? LIMIT 1",
-                    (key,),
-                ).fetchone()
-                if row and row["cache_value"]:
-                    upd_raw = str(row["updated_at"] or "").strip()
-                    if upd_raw:
-                        upd_dt = datetime.strptime(upd_raw[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-                        if (now_epoch - upd_dt.timestamp()) <= ttl_sec:
-                            return json.loads(row["cache_value"])
-        except Exception:
-            pass
-    return None
-
-
-def set_db_cache(key: str, value: Any, *, write_runtime: bool = True) -> bool:
-    """Persist JSON cache cleanly into `api_runtime.db:general_cache` (or `ai_predictions.db:api_cache`)."""
-    payload = json.dumps(value, ensure_ascii=False)
-    now_epoch = datetime.now(timezone.utc).timestamp()
-
-    if write_runtime:
-        try:
-            with connect_sqlite(API_RUNTIME_DB, readonly=False) as rconn:
-                rconn.execute(
-                    "CREATE TABLE IF NOT EXISTS general_cache ("
-                    "cache_key TEXT PRIMARY KEY, cache_value TEXT NOT NULL, updated_at REAL NOT NULL)"
-                )
-                rconn.execute(
-                    "INSERT OR REPLACE INTO general_cache (cache_key, cache_value, updated_at) VALUES (?, ?, ?)",
-                    (key, payload, now_epoch),
-                )
-                rconn.commit()
-                return True
-        except Exception:
-            pass
-
-    try:
-        init_cache_db()
-        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-        with connect_sqlite(AI_PREDICTIONS_DB, readonly=False) as pconn:
-            pconn.execute(
-                "INSERT OR REPLACE INTO api_cache (cache_key, cache_value, updated_at) VALUES (?, ?, ?)",
-                (key, payload, now_str),
-            )
-            pconn.commit()
-            return True
-    except Exception:
-        return False
+    return f"dossier_v22_{digest}"

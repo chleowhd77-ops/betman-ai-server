@@ -1,17 +1,16 @@
 # -*- coding: utf-8 -*-
 """D.J SPORTS ANALYTICS — Member Auth, Tier Access, Proof Board & Private Club Manager.
 
-Clean modular replacement (File 6 of 8):
-- 100% binary & schema compatible with existing `/opt/betman_ai/data/users.db`:
+Clean modular replacement (File 6 of 8 — v22 Clean Slate Member Preservation):
+- Preserves existing member, board, notice, support-request, and 1:1 inquiry database (`users.db` or `members.db`)
+  without loss across version upgrades:
+  * Auto-discovers existing non-empty `users.db` or `members.db` in `DATA_DIR` or `WORK_DIR` before creating new files.
   * Preserves exact PBKDF2-HMAC-SHA256 (`240,000` rounds) password hashes, `legacy$` auto-upgrade,
     and SHA-256 browser session tokens so zero existing members or active logins are disrupted.
   * Preserves all tables: `users`, `posts`, `support_requests`, `audit_log`, `auth_sessions`,
     `club_settings`, `member_inquiries`, and `admin_user_notes`.
-- Fixes 3 legacy defects:
-  1) Resolves `KeyError: 'tier3'` crash in `list_active_notices()` when 3rd-tier paid members log in.
-  2) Removes import-time blocking DB/S3 side effects; unifies all queries (including club quota,
-     1:1 inquiries, and admin user notes) under WAL + 20s busy-timeout `_connect()`.
-  3) Centralizes `ACCESS_RULES` and `get_access_profile()` for clean consumption by `app.py`.
+- Unifies all tier labels (`1차 일반회원`, `2차 유료회원`, `3차 유료회원`, `4차 VIP회원`, `관리자`) across every message,
+  eliminates duplicate DB connections in `register_user()`, and unifies all queries under WAL + 20s busy-timeout `_connect()`.
 """
 from __future__ import annotations
 
@@ -181,12 +180,31 @@ def _private_setting(name: str) -> str:
 
 
 def get_db_path() -> Path:
+    """Discover existing non-empty `users.db` or `members.db` first so zero member records are ever orphaned."""
     configured = _private_setting("DJ_MEMBER_DB_PATH")
     if configured:
-        return Path(configured).expanduser().resolve()
-    persistent_candidate = DATA_DIR / "users.db"
-    if persistent_candidate.exists() or DATA_DIR.is_dir():
-        return persistent_candidate
+        cfg_p = Path(configured).expanduser().resolve()
+        if cfg_p.is_file() and cfg_p.stat().st_size > 0:
+            return cfg_p
+        alt_sibling = cfg_p.with_name("members.db" if cfg_p.name == "users.db" else "users.db")
+        if alt_sibling.is_file() and alt_sibling.stat().st_size > 0:
+            return alt_sibling
+        return cfg_p
+
+    for candidate in (
+        DATA_DIR / "users.db",
+        DATA_DIR / "members.db",
+        WORK_DIR / "users.db",
+        WORK_DIR / "members.db",
+    ):
+        try:
+            if candidate.is_file() and candidate.stat().st_size > 0:
+                return candidate
+        except OSError:
+            continue
+
+    if DATA_DIR.is_dir():
+        return DATA_DIR / "users.db"
     return WORK_DIR / "users.db"
 
 
@@ -349,7 +367,7 @@ def get_member_storage_status() -> Dict[str, Any]:
             "error": "",
             "message": "회원 DB S3 영구 저장 정상",
         }
-    if not configured and (_private_setting("DJ_PERSISTENT_DISK") == "1" or get_db_path().parent == DATA_DIR):
+    if not configured and (_private_setting("DJ_PERSISTENT_DISK") == "1" or get_db_path().resolve().parent == DATA_DIR.resolve()):
         return {
             "configured": True,
             "persistent": True,
@@ -739,10 +757,7 @@ def register_user(username: str, password: str, display_name: str = "") -> Tuple
         return False, "아이디는 한글·영문·숫자·밑줄로 3~24자까지 입력해주세요."
     if len(password) < 8:
         return False, "비밀번호는 8자 이상으로 만들어주세요."
-    if get_club_quota_status().get("is_closed"):
-        return False, "🔒 현재 D.J 프라이빗 클럽 정원 마감(비공개 잠금) 상태입니다. 결원 발생 시에만 가입이 열립니다."
 
-    password_hash, salt = hash_password(password)
     try:
         with _connect() as conn:
             cfg_rows = {str(r["key"]): str(r["val"]) for r in conn.execute("SELECT key, val FROM club_settings").fetchall()}
@@ -751,6 +766,10 @@ def register_user(username: str, password: str, display_name: str = "") -> Tuple
             tot = int(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0])
             if lk or tot >= mx:
                 return False, "🔒 현재 D.J 프라이빗 클럽 정원 마감(비공개 잠금) 상태입니다. 결원 발생 시에만 가입이 열립니다."
+            dup = conn.execute("SELECT 1 FROM users WHERE username = ? COLLATE NOCASE LIMIT 1", (username,)).fetchone()
+            if dup:
+                return False, "이미 사용 중인 아이디입니다."
+            password_hash, salt = hash_password(password)
             conn.execute(
                 """
                 INSERT INTO users
@@ -1176,7 +1195,7 @@ def create_post(
         _expire_supporter_memberships(conn, force=True)
         user = conn.execute("SELECT role, status FROM users WHERE id=?", (int(author_id),)).fetchone()
         if not user or user["status"] != "active" or not can_write_board(user["role"]):
-            return False, "결제회원·프리미엄회원 및 관리자만 글을 작성할 수 있습니다."
+            return False, "2차·3차 유료회원, 4차 VIP회원 및 관리자만 글을 작성할 수 있습니다."
         if category == "notice" and normalize_role(user["role"]) != ROLE_ADMIN:
             return False, "공지사항은 관리자만 작성할 수 있습니다."
         now = utc_now()
@@ -1493,7 +1512,7 @@ def request_supporter(
             """,
             (int(user_id), depositor_name, note.strip()[:500], target_tier, safe_days, utc_now()),
         )
-    tier_label = ROLE_LABELS.get(target_tier, "결제회원")
+    tier_label = ROLE_LABELS.get(target_tier, "2차 유료회원 (2.9만)")
     return True, f"{tier_label}({safe_days}일) 확인 요청이 접수되었습니다."
 
 
@@ -1572,7 +1591,7 @@ def review_support_request(
             (int(actor_id), f"support_request_{decision}", f"{request_id}:{chosen_role}:{chosen_days}d:{supporter_expires_at or '-'}", now),
         )
 
-    role_label = ROLE_LABELS.get(chosen_role, "결제회원")
+    role_label = ROLE_LABELS.get(chosen_role, "2차 유료회원 (2.9만)")
     if decision == "approved" and supporter_expires_at:
         expiry_kst = datetime.fromisoformat(supporter_expires_at).astimezone(KST)
         return True, f"{role_label}({chosen_days}일) 전환·연장 요청을 승인했습니다. 권한은 {expiry_kst:%Y-%m-%d %H:%M}까지 유지됩니다."
