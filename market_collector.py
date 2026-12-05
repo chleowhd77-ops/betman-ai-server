@@ -185,6 +185,29 @@ _AUX_LINE_SKIP_RE = re.compile(
 _ODD_EVEN_CELL_TOKEN_RE = re.compile(r"(?:^|\s)(?:홀|짝|SUM|홀짝)(?:\s|$)", re.IGNORECASE)
 
 
+def _extract_official_opening_odds(ul: str) -> Dict[str, float]:
+    """Extract Betman's official 1st-round opening odds (`-1차- 기존`) from Wisetoto `msgset_list` tooltip."""
+    out: Dict[str, float] = {}
+    for m_msg in re.finditer(r"msgset_list\(\s*(['\"])([\s\S]*?)\1\s*\)", ul, flags=re.IGNORECASE):
+        txt = re.sub(r"<[^>]+>", " ", html.unescape(m_msg.group(2)))
+        if "(기존)" not in txt:
+            continue
+        for key, pat in (
+            ("w", r"승\s*\(기존\)\s*([0-9]+(?:\.[0-9]+)?)"),
+            ("d", r"무\s*\(기존\)\s*([0-9]+(?:\.[0-9]+)?)"),
+            ("l", r"패\s*\(기존\)\s*([0-9]+(?:\.[0-9]+)?)"),
+            ("u", r"(?:U|언더)\s*\(기존\)\s*([0-9]+(?:\.[0-9]+)?)"),
+            ("o", r"(?:O|오버)\s*\(기존\)\s*([0-9]+(?:\.[0-9]+)?)"),
+        ):
+            if key not in out:
+                m_v = re.search(pat, txt, flags=re.IGNORECASE)
+                if m_v:
+                    ov = _valid_odd(m_v.group(1))
+                    if ov is not None:
+                        out[key] = ov
+    return out
+
+
 def _normalize_handicap_markets(markets: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Deduplicate by line, preserve 2-way fractional (`draw=None`) & 3-way integer lines, sorted cleanly."""
     by_line: Dict[float, Dict[str, Any]] = {}
@@ -456,22 +479,39 @@ def parse_wisetoto_proto_html(html_text: str, game_year: str) -> List[Dict[str, 
                     visible_non_team = visible_non_team.replace(safe_tok, " ")
             if _AUX_LINE_SKIP_RE.search(visible_non_team):
                 continue
-            for cell_cls, ch_key in (("a5", "w"), ("a6", "d"), ("a7", "l")):
-                m_cell = re.search(
-                    rf'<li[^>]*class=["\'][^"\']*\b{cell_cls}\b[^"\']*["\'][^>]*>([\s\S]*?)</li>',
-                    ul,
-                )
-                if m_cell:
-                    txt_c = re.sub(r"<[^>]+>", " ", html.unescape(m_cell.group(1)))
+            a9_cells = re.findall(
+                r'<li[^>]*class=["\'][^"\']*\ba9\b[^"\']*["\'][^>]*>([\s\S]*?)</li>',
+                ul,
+                flags=re.IGNORECASE,
+            )
+            if len(a9_cells) >= 3:
+                for ch_key, raw_c in zip(("w", "d", "l"), a9_cells[:3]):
+                    txt_c = re.sub(r"<[^>]+>", " ", html.unescape(raw_c))
                     if _ODD_EVEN_CELL_TOKEN_RE.search(txt_c):
                         has_odd_even_text = True
-                    m_odd = re.search(r"\b(\d+\.\d{2})\b", txt_c)
+                    m_odd = re.search(r"(?<!\d)(\d+\.\d+)(?!\d)", txt_c)
                     if m_odd:
                         ov = _valid_odd(m_odd.group(1))
                         if ov is not None:
                             closed_cells[ch_key] = ov
+            else:
+                for cell_cls, ch_key in (("a5", "w"), ("a6", "d"), ("a7", "l")):
+                    m_cell = re.search(
+                        rf'<li[^>]*class=["\'][^"\']*\b{cell_cls}\b[^"\']*["\'][^>]*>([\s\S]*?)</li>',
+                        ul,
+                    )
+                    if m_cell:
+                        txt_c = re.sub(r"<[^>]+>", " ", html.unescape(m_cell.group(1)))
+                        if _ODD_EVEN_CELL_TOKEN_RE.search(txt_c):
+                            has_odd_even_text = True
+                        m_odd = re.search(r"\b(\d+\.\d{2})\b", txt_c)
+                        if m_odd:
+                            ov = _valid_odd(m_odd.group(1))
+                            if ov is not None:
+                                closed_cells[ch_key] = ov
         if has_odd_even_text:
             continue
+        official_open = _extract_official_opening_odds(ul)
 
         dt = _format_wisetoto_dt(tm[0], game_year, has_december_in_round=has_dec)
         gk = (hi[2], hn, an)
@@ -491,10 +531,15 @@ def parse_wisetoto_proto_html(html_text: str, game_year: str) -> List[Dict[str, 
             order_keys.append(gk)
 
         rec = gm[gk]
-        is_hcap_row = (ln_cls in ("hm", "hp")) or lt.upper().startswith("H")
-        is_uo_row = (ln_cls == "un") or lt.upper().startswith("U")
+        has_1x2_rs = any(k[1:] == ("", "n") for k in rm)
+        has_hcap_rs = any(k[2] == "y" for k in rm)
+        has_uo_rs = any(k[2] == "u" for k in rm)
+        has_line_num = bool(re.search(r"[+-]?\d+(?:\.\d+)?", lt))
 
-        if not is_hcap_row and not is_uo_row and lt == "":
+        is_uo_row = bool(has_uo_rs or (((ln_cls == "un") or lt.upper().startswith("U")) and has_line_num))
+        is_hcap_row = bool(not is_uo_row and (has_hcap_rs or (((ln_cls in ("hm", "hp")) or lt.upper().startswith("H")) and has_line_num)))
+
+        if not is_hcap_row and not is_uo_row and (has_1x2_rs or lt == ""):
             if has_any_rs:
                 oh = _valid_odd(rm.get(("w", "", "n")))
                 od = _valid_odd(rm.get(("d", "", "n")))
@@ -509,6 +554,12 @@ def parse_wisetoto_proto_html(html_text: str, game_year: str) -> List[Dict[str, 
             if oh and oa:
                 rec["id"] = no[0]
                 rec["odd_h"], rec["odd_d"], rec["odd_a"] = oh, od, oa
+                if official_open.get("w"):
+                    rec["opening_odd_h"] = official_open["w"]
+                if official_open.get("d"):
+                    rec["opening_odd_d"] = official_open["d"]
+                if official_open.get("l"):
+                    rec["opening_odd_a"] = official_open["l"]
 
         elif is_hcap_row:
             mh = re.search(r"[+-]?\d+(?:\.\d+)?", lt)
@@ -527,17 +578,23 @@ def parse_wisetoto_proto_html(html_text: str, game_year: str) -> List[Dict[str, 
                     hd2 = _valid_odd(closed_cells.get("d"))
                     ha = _valid_odd(closed_cells.get("l"))
                 if hh or ha:
-                    rec["handicap_markets"].append(
-                        {
-                            "source_market_id": no[0],
-                            "line": hb,
-                            "home": hh,
-                            "draw": None if abs(hb - round(hb)) > 1e-9 else hd2,
-                            "away": ha,
-                            "is_two_way": bool(abs(hb - round(hb)) > 1e-9 or hd2 is None),
-                            "odds_source": "betman",
-                        }
-                    )
+                    is_frac_line = abs(hb - round(hb)) > 1e-9
+                    hm_entry: Dict[str, Any] = {
+                        "source_market_id": no[0],
+                        "line": hb,
+                        "home": hh,
+                        "draw": None if is_frac_line else hd2,
+                        "away": ha,
+                        "is_two_way": bool(is_frac_line or hd2 is None),
+                        "odds_source": "betman",
+                    }
+                    if official_open.get("w"):
+                        hm_entry["opening_home"] = official_open["w"]
+                    if official_open.get("d") and not is_frac_line:
+                        hm_entry["opening_draw"] = official_open["d"]
+                    if official_open.get("l"):
+                        hm_entry["opening_away"] = official_open["l"]
+                    rec["handicap_markets"].append(hm_entry)
 
         elif is_uo_row:
             mu = re.search(r"\d+(?:\.\d+)?", lt)
@@ -550,15 +607,18 @@ def parse_wisetoto_proto_html(html_text: str, game_year: str) -> List[Dict[str, 
                     uu = _valid_odd(closed_cells.get("w"))
                     uo = _valid_odd(closed_cells.get("l"))
                 if uu or uo:
-                    rec["totals_markets"].append(
-                        {
-                            "source_market_id": no[0],
-                            "line": ub,
-                            "under": uu,
-                            "over": uo,
-                            "odds_source": "betman",
-                        }
-                    )
+                    tm_entry: Dict[str, Any] = {
+                        "source_market_id": no[0],
+                        "line": ub,
+                        "under": uu,
+                        "over": uo,
+                        "odds_source": "betman",
+                    }
+                    if official_open.get("u"):
+                        tm_entry["opening_under"] = official_open["u"]
+                    if official_open.get("o"):
+                        tm_entry["opening_over"] = official_open["o"]
+                    rec["totals_markets"].append(tm_entry)
 
     results: List[Dict[str, Any]] = []
     for gk in order_keys:
