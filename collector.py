@@ -267,6 +267,7 @@ def _load_locks(path: Optional[Path] = None) -> Dict[str, Any]:
     doc.setdefault("proto_locks", {})
     doc.setdefault("manager_locks", {})
     doc.setdefault("top3_locks", {})
+    doc.setdefault("toto14_locks", {})
     return doc
 
 
@@ -365,6 +366,7 @@ def apply_smart_locks_and_build_payloads(
     proto_dossiers: Dict[str, Dict[str, Any]],
     round_result: Dict[str, Any],
     *,
+    toto_dossiers: Optional[Dict[str, Dict[str, Any]]] = None,
     locks_path: Optional[Path] = None,
     live_scores: Optional[Dict[str, Any]] = None,
     settled_ids: Optional[set[str]] = None,
@@ -383,10 +385,11 @@ def apply_smart_locks_and_build_payloads(
     proto_locks: Dict[str, Dict[str, Any]] = locks["proto_locks"]
     mgr_locks: Dict[str, Dict[str, Any]] = locks["manager_locks"]
     top3_locks: Dict[str, Dict[str, Any]] = locks["top3_locks"]
+    toto14_locks: Dict[str, Dict[str, Any]] = locks["toto14_locks"]
     ls_map = live_scores if isinstance(live_scores, dict) else (read_json_safe(LIVE_SCORES_PATH, {}) or {})
     done_ids = settled_ids if settled_ids is not None else set()
 
-    # Bootstrap `mgr_locks` from existing `manager_investment_picks.json` if needed so active locks never drop
+    # Bootstrap `mgr_locks` & `toto14_locks` from existing feeds if matching `ENGINE_VERSION` so active locks never drop
     mgr_disk_path = (locks_path.parent / "manager_investment_picks.json") if locks_path else MANAGER_JSON_PATH
     existing_mgr_doc = read_json_safe(mgr_disk_path, {})
     if isinstance(existing_mgr_doc, dict) and existing_mgr_doc.get("engine_version") == ENGINE_VERSION:
@@ -397,17 +400,134 @@ def apply_smart_locks_and_build_payloads(
             if b_mid and b_mid not in mgr_locks and boot_mp.get("raw_pick"):
                 mgr_locks[b_mid] = {**boot_mp, "engine_version": ENGINE_VERSION}
 
+    dash_disk_path = (locks_path.parent / "dashboard_data.json") if locks_path else DASHBOARD_JSON_PATH
+    existing_dash_doc = read_json_safe(dash_disk_path, {})
+    if isinstance(existing_dash_doc, dict) and (existing_dash_doc.get("source_meta") or {}).get("engine_version") == ENGINE_VERSION:
+        for idx_bt, boot_t14 in enumerate((existing_dash_doc.get("toto14") or []), start=1):
+            if not isinstance(boot_t14, dict) or boot_t14.get("locked_initial_pick") is False:
+                continue
+            bt_key = str(boot_t14.get("id") or f"T14_{boot_t14.get('round_id')}_{boot_t14.get('game_no') or idx_bt}").strip()
+            if bt_key and bt_key not in toto14_locks and boot_t14.get("primary_mark"):
+                toto14_locks[bt_key] = {
+                    **boot_t14,
+                    "engine_version": ENGINE_VERSION,
+                    "locked_at": boot_t14.get("initial_pick_locked_at") or now_iso,
+                }
+
     # Purge any legacy-version locks
-    for lk_bucket in (proto_locks, mgr_locks, top3_locks):
+    for lk_bucket in (proto_locks, mgr_locks, top3_locks, toto14_locks):
         for k_old in list(lk_bucket.keys()):
             v_old = lk_bucket.get(k_old)
             if not isinstance(v_old, dict) or v_old.get("engine_version") != ENGINE_VERSION:
                 lk_bucket.pop(k_old, None)
 
+    # --- Toto 14 Permanent Initial-Pick Lock (Never locks DATA_PENDING; once ready, freezes all 14 marks for the round!) ---
+    t14_raw_rows = [r for r in (round_result.get("toto14_slate") or []) if isinstance(r, dict)]
+    t14_round_id = t14_raw_rows[0].get("round_id") if t14_raw_rows else None
+    if t14_round_id is not None:
+        for k_tr in list(toto14_locks.keys()):
+            v_tr = toto14_locks.get(k_tr)
+            if isinstance(v_tr, dict) and v_tr.get("round_id") not in (None, "", t14_round_id):
+                toto14_locks.pop(k_tr, None)
+
+    proto_dos_by_pair = {
+        (str(d.get("home_ko") or ""), str(d.get("away_ko") or "")): d
+        for d in (proto_dossiers or {}).values()
+        if isinstance(d, dict)
+    }
+    used_swing_ranks: set[int] = set()
+    for idx_t, r_raw in enumerate(t14_raw_rows, start=1):
+        tid_k = str(r_raw.get("id") or f"T14_{t14_round_id}_{r_raw.get('game_no') or idx_t}").strip()
+        prev_tlk = toto14_locks.get(tid_k)
+        if isinstance(prev_tlk, dict) and prev_tlk.get("primary_mark"):
+            srk_old = int(prev_tlk.get("swing_rank") or 0)
+            if 1 <= srk_old <= 3:
+                used_swing_ranks.add(srk_old)
+
+    t14_slate: List[Dict[str, Any]] = []
+    for idx_t, r in enumerate(t14_raw_rows, start=1):
+        r_copy = dict(r)
+        tid_raw = str(r_copy.get("id") or "").strip()
+        tid_k = tid_raw or f"T14_{t14_round_id}_{r_copy.get('game_no') or idx_t}"
+        t_dos = (
+            ((toto_dossiers or {}).get(tid_raw) if tid_raw else None)
+            or proto_dos_by_pair.get((str(r_copy.get("home") or ""), str(r_copy.get("away") or "")))
+            or {}
+        )
+        t_data_state = str(t_dos.get("data_state") or "READY")
+        prev_tlk = toto14_locks.get(tid_k) if isinstance(toto14_locks.get(tid_k), dict) else None
+
+        if prev_tlk and prev_tlk.get("primary_mark"):
+            if not prev_tlk.get("fixture_id") and r_copy.get("fixture_id"):
+                prev_tlk["fixture_id"] = r_copy["fixture_id"]
+            for fk in (
+                "primary_mark",
+                "is_pillar",
+                "swing_rank",
+                "candidate_multi_marks",
+                "candidate_multi_label",
+                "ticket_marks",
+                "pick",
+                "multi_pick_label",
+                "expected_score",
+                "stat_badge",
+                "reason_ko",
+            ):
+                if fk in prev_tlk:
+                    r_copy[fk] = prev_tlk[fk]
+            r_copy["fixture_id"] = r_copy.get("fixture_id") or prev_tlk.get("fixture_id")
+            r_copy["home_logo"] = r_copy.get("home_logo") or prev_tlk.get("home_logo") or t_dos.get("home_logo")
+            r_copy["away_logo"] = r_copy.get("away_logo") or prev_tlk.get("away_logo") or t_dos.get("away_logo")
+            r_copy["lineup_badge"] = t_dos.get("lineup_badge") or r_copy.get("lineup_badge") or prev_tlk.get("lineup_badge")
+            r_copy["locked_initial_pick"] = True
+            r_copy["initial_pick_locked_at"] = prev_tlk.get("locked_at") or now_iso
+        elif t_data_state != "DATA_PENDING" and r_copy.get("primary_mark"):
+            srk_cur = int(r_copy.get("swing_rank") or 0)
+            if srk_cur > 0:
+                if srk_cur in used_swing_ranks or srk_cur > 3:
+                    avail_slots = [s for s in (1, 2, 3) if s not in used_swing_ranks]
+                    srk_cur = avail_slots[0] if avail_slots else 0
+                if 1 <= srk_cur <= 3:
+                    used_swing_ranks.add(srk_cur)
+                    r_copy["swing_rank"] = srk_cur
+                    c_marks = list(r_copy.get("candidate_multi_marks") or [r_copy["primary_mark"]])
+                    c_lbl = "+".join(c_marks)
+                    r_copy["candidate_multi_label"] = c_lbl
+                    if srk_cur <= 2:
+                        r_copy["ticket_marks"] = c_marks
+                        r_copy["multi_pick_label"] = c_lbl
+                    else:
+                        r_copy["ticket_marks"] = [r_copy["primary_mark"]]
+                        r_copy["multi_pick_label"] = r_copy["primary_mark"]
+                else:
+                    r_copy["swing_rank"] = 0
+                    r_copy["candidate_multi_marks"] = [r_copy["primary_mark"]]
+                    r_copy["candidate_multi_label"] = r_copy["primary_mark"]
+                    r_copy["ticket_marks"] = [r_copy["primary_mark"]]
+                    r_copy["multi_pick_label"] = r_copy["primary_mark"]
+
+            r_copy["locked_initial_pick"] = True
+            r_copy["initial_pick_locked_at"] = now_iso
+            toto14_locks[tid_k] = {
+                **{k: v for k, v in r_copy.items() if k != "live"},
+                "engine_version": ENGINE_VERSION,
+                "locked_at": now_iso,
+            }
+        else:
+            r_copy["locked_initial_pick"] = False
+            r_copy["initial_pick_locked_at"] = None
+
+        lv_t = ls_map.get(tid_raw) or (
+            ls_map.get(str(r_copy.get("fixture_id"))) if r_copy.get("fixture_id") else None
+        )
+        if lv_t:
+            r_copy["live"] = lv_t
+        t14_slate.append(r_copy)
+
     top3_rank_by_mid = {str(t["match_id"]): int(t["top_rank"]) for t in (round_result.get("proto_top3") or [])}
     toto_by_pair = {
         (str(t.get("home") or ""), str(t.get("away") or "")): t
-        for t in (round_result.get("toto14_slate") or [])
+        for t in t14_slate
     }
     pm_by_id = {str(m.get("id") or ""): m for m in (betman_doc.get("proto_matches") or []) if isinstance(m, dict)}
     res_by_id = {str(r.get("match_id") or ""): r for r in (round_result.get("proto_results") or []) if isinstance(r, dict)}
@@ -844,22 +964,11 @@ def apply_smart_locks_and_build_payloads(
 
     locks["updated_at"] = now_iso
 
-    # Toto 14 Slate & Meta
-    t14_slate: List[Dict[str, Any]] = []
-    for r in (round_result.get("toto14_slate") or []):
-        r_copy = dict(r)
-        lv_t = ls_map.get(str(r_copy.get("id") or "")) or (
-            ls_map.get(str(r_copy.get("fixture_id"))) if r_copy.get("fixture_id") else None
-        )
-        if lv_t:
-            r_copy["live"] = lv_t
-        t14_slate.append(r_copy)
-
+    # Toto 14 Meta (computed from permanently locked `t14_slate`)
     active_doubles = sum(1 for r in t14_slate if len(r.get("ticket_marks") or []) >= 2)
     comb_cnt = 1
     for r in t14_slate:
         comb_cnt *= max(1, len(r.get("ticket_marks") or ["승"]))
-    t14_round_id = t14_slate[0].get("round_id") if t14_slate else None
     toto14_meta = {
         "total_games": len(t14_slate),
         "round_id": t14_round_id,
@@ -1053,6 +1162,8 @@ def sync_predictions_to_db(
             upserted += 1
 
         for t_row in toto_rows_for_db:
+            if t_row.get("locked_initial_pick") is False:
+                continue
             t_mid = str(t_row.get("id") or "").strip()
             if not t_mid or t_mid in settled_ids:
                 continue
@@ -1331,6 +1442,7 @@ def run_master_cycle(
         betman_doc,
         proto_dossiers,
         round_res,
+        toto_dossiers=toto_dossiers,
         locks_path=lk_path,
         live_scores=read_json_safe(ls_path, {}),
         settled_ids=settled_ids,
@@ -1401,12 +1513,14 @@ def run_live_score_tick(
 
     proto_locks_vals = list((lk_doc.get("proto_locks") or {}).values()) if isinstance(lk_doc.get("proto_locks"), dict) else []
     mgr_locks_vals = list((lk_doc.get("manager_locks") or {}).values()) if isinstance(lk_doc.get("manager_locks"), dict) else []
+    toto14_locks_vals = list((lk_doc.get("toto14_locks") or {}).values()) if isinstance(lk_doc.get("toto14_locks"), dict) else []
     all_tracked_cards = (
         list(dash.get("proto") or [])
         + list(dash.get("toto14") or [])
         + list(mgr_doc.get("owner_private_slate") or [])
         + proto_locks_vals
         + mgr_locks_vals
+        + toto14_locks_vals
     )
     for c in all_tracked_cards:
         if not isinstance(c, dict):
