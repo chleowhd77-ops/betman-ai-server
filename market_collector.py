@@ -33,6 +33,9 @@ WISETOTO_BASE_URL: str = "https://www.wisetoto.com"
 BETMAN_DATA_PATH: Path = WORK_DIR / "betman_data.json"
 TOTO14_RAW_PATH: Path = WORK_DIR / "wisetoto_toto14_raw.json"
 ACTIVE_MATCH_WINDOW_HOURS: float = 3.25
+BASKETBALL_BETMAN_DATA_PATH: Path = WORK_DIR / "basketball_betman_data.json"
+BASKETBALL_W5L_RAW_PATH: Path = WORK_DIR / "wisetoto_bk_w5l_raw.json"
+BASKETBALL_ACTIVE_MATCH_WINDOW_HOURS: float = 3.5
 PROTO_MIN_SCRAPE_ROWS: int = 1
 
 
@@ -333,11 +336,16 @@ def _sync_primary_summary_fields(rec: Dict[str, Any]) -> Dict[str, Any]:
         ])
     rec["totals_markets"] = t_list
     if t_list:
+        ref_tline = (
+            float(t_list[len(t_list) // 2]["line"])
+            if rec.get("sport") == "basketball"
+            else 2.5
+        )
         scored_t = sorted(
             t_list,
             key=lambda tm: (
                 abs((tm.get("under") or 9.9) - (tm.get("over") or 9.9)),
-                abs(float(tm["line"]) - 2.5),
+                abs(float(tm["line"]) - ref_tline),
             ),
         )
         prim_t = scored_t[0]
@@ -807,9 +815,18 @@ def _merge_single_proto_match(fresh: Dict[str, Any], prev: Dict[str, Any]) -> Di
     else:
         merged["id"] = f_id or p_id
 
-    for meta_k in ("league", "time", "match_time", "deadline_time", "home", "away", "fixture_id", "api_fixture_id"):
+    for meta_k in ("sport", "league", "time", "match_time", "deadline_time", "home", "away", "fixture_id", "api_fixture_id"):
         if fresh.get(meta_k) not in (None, ""):
             merged[meta_k] = fresh[meta_k]
+    if isinstance(fresh.get("w5l_market"), dict) and any(fresh["w5l_market"].get(k) for k in ("home", "five", "away")):
+        prev_w5l = prev.get("w5l_market") if isinstance(prev.get("w5l_market"), dict) else {}
+        w5l_merged = dict(prev_w5l)
+        w5l_merged.update({k: v for k, v in fresh["w5l_market"].items() if v is not None})
+        for sk, ok in (("home", "opening_home"), ("five", "opening_five"), ("away", "opening_away")):
+            op_v = _valid_odd(prev_w5l.get(ok)) or _valid_odd(prev_w5l.get(sk)) or _valid_odd(fresh["w5l_market"].get(sk))
+            if op_v is not None:
+                w5l_merged[ok] = op_v
+        merged["w5l_market"] = w5l_merged
 
     for k_cur, k_open in (("odd_h", "opening_odd_h"), ("odd_d", "opening_odd_d"), ("odd_a", "opening_odd_a")):
         p_cur = _valid_odd(prev.get(k_cur))
@@ -1477,3 +1494,813 @@ def load_betman_data(
     data["toto_14_matches"] = raw_toto if is_toto14_round_active(raw_toto, now_dt=ref_now) else []
     data["toto_14_retained_matches"] = []
     return data
+
+
+# ---------------------------------------------------------------------------
+# 6. Basketball Lossless Multi-Market Collector (`sports=bk` Proto + `bk1` 승5패 14)
+# ---------------------------------------------------------------------------
+_BK_AUX_SKIP_RE = re.compile(
+    r"전반|후반|1쿼터|2쿼터|3쿼터|4쿼터|\b1q\b|\b2q\b|\b3q\b|\b4q\b|홀짝|홀/짝|\bsum\b|\b1h\b|\b2h\b|odd/even|oddeven",
+    re.IGNORECASE,
+)
+_BK_PROTO_W5L_RE = re.compile(r"승\s*[⑤5]\s*패|⑤", re.IGNORECASE)
+
+
+def parse_wisetoto_basketball_proto_html(html_text: str, game_year: str) -> List[Dict[str, Any]]:
+    """Parse Wisetoto Basketball Proto (`a3 bk`) HTML into lossless 2-way ML, Spread, Totals & isolated `w5l_market`.
+
+    Verified against live Wisetoto `a3 bk` markup:
+    - Isolates `<li class="d5"> SUM</li>` (`h == 'e'`) so Odd/Even `1.80 / 1.80` NEVER leaks into 2-way `일반 승·패`.
+    - Isolates `<li class="d5">승⑤패</li>` 3-way sub-rows into `w5l_market` so 2-way `일반 승·패` (`odd_d=None`) stays pure.
+    - Indexes `rs(..., 'bk', c, res_code, h, hf)` by `(c, h)` so pre-game (`'u'`/`''`), in-play, and graded rows all parse without loss.
+    - Retains upcoming `경기전` scheduled fixtures (`odds_pending=True`) when lines (`H 0.0`, `U 0.0`, `-`) are not yet posted.
+    """
+    gm: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+    order_keys: List[Tuple[str, str, str]] = []
+    base_nulls = (
+        "odd_h", "odd_d", "odd_a",
+        "handi_h", "handi_d", "handi_a", "handi_base",
+        "uo_under", "uo_over", "uo_base",
+    )
+
+    all_uls = re.findall(r"<ul[^>]*>[\s\S]*?</ul>", html_text)
+    raw_months = [
+        int(m.group(1))
+        for m in (re.search(r'"a2"[^>]*>\s*(\d{1,2})[.\-/]\d{1,2}', u) for u in all_uls)
+        if m
+    ]
+    has_dec = 12 in raw_months
+
+    for ul in all_uls:
+        if not re.search(r'class=["\'][^"\']*\ba3\s+bk\b', ul):
+            continue
+
+        no = re.findall(r'class=["\'][^"\']*\ba1\b[^"\']*["\'][^>]*>\s*(\d+)\s*<', ul)
+        tm = re.findall(r'class=["\'][^"\']*\ba2\b[^"\']*["\'][^>]*>([^<]+)<', ul)
+        lg = re.findall(r'class=["\'][^"\']*\ba4\b[^"\']*["\'][^>]*>([^<]+)<', ul)
+        ln_matches = re.findall(
+            r'class=["\'][^"\']*\b(hm|hp|un|sm|oe|fh|sh)\b[^"\']*["\'][^>]*>([^<]*)<',
+            ul,
+            flags=re.IGNORECASE,
+        )
+        d5_matches = re.findall(
+            r'class=["\'][^"\']*\bd5\b[^"\']*["\'][^>]*>([^<]*)<',
+            ul,
+            flags=re.IGNORECASE,
+        )
+        ts = re.findall(
+            r"tr\(\s*'(\d+)'\s*,\s*'(\d+)'\s*,\s*'([^']+)'\s*,\s*'([ha])'\s*\)[^<>]*>([^<]+)<",
+            ul,
+        )
+        if not (no and tm and len(ts) >= 2):
+            continue
+
+        ln_cls = (ln_matches[0][0] if ln_matches else "").lower()
+        lt = html.unescape(ln_matches[0][1] if ln_matches else "").strip()
+        d5_txt = " ".join(html.unescape(x).strip() for x in d5_matches if x).strip()
+
+        if ln_cls in ("sm", "oe", "fh", "sh") or _BK_AUX_SKIP_RE.search(lt) or _BK_AUX_SKIP_RE.search(d5_txt):
+            continue
+
+        is_proto_w5l_row = bool(_BK_PROTO_W5L_RE.search(d5_txt) or _BK_PROTO_W5L_RE.search(lt))
+        is_pregame_tag = ">경기전<" in ul
+
+        hi = next((t for t in ts if t[3] == "h"), ts[0])
+        ai = next((t for t in ts if t[3] == "a"), ts[-1])
+        hn = html.unescape(hi[4]).strip()
+        an = html.unescape(ai[4]).strip()
+        if not hn or not an:
+            continue
+
+        lgs = re.sub(r"\s+", "", html.unescape(lg[0] if lg else "농구"))
+
+        rm_by_ch: Dict[Tuple[str, str], float] = {}
+        has_any_rs = False
+        has_aux_rs = False
+        for c, _res_code, h, hf, v in re.findall(
+            r"rs\([^)]*'bk'\s*,\s*'([wdl])'\s*,\s*'([^']*)'\s*,\s*'([^']*)'\s*,\s*'([yn])'\s*\)[^<>]*>(?:\s*<[^>]+>\s*)*\s*([0-9]+(?:\.[0-9]+)?)",
+            ul,
+        ):
+            has_any_rs = True
+            if hf != "n" or h == "e":
+                has_aux_rs = True
+                continue
+            if is_proto_w5l_row:
+                rm_by_ch[(c, "w5l")] = float(v)
+            elif h in ("n", "y", "u"):
+                rm_by_ch[(c, h)] = float(v)
+            else:
+                has_aux_rs = True
+
+        if has_aux_rs and not rm_by_ch:
+            continue
+
+        closed_cells: Dict[str, float] = {}
+        has_odd_even_text = False
+        if not has_any_rs:
+            visible_non_team = re.sub(r"<[^>]+>", " ", html.unescape(ul))
+            for safe_tok in (hn, an, lgs):
+                if safe_tok:
+                    visible_non_team = visible_non_team.replace(safe_tok, " ")
+            if _BK_AUX_SKIP_RE.search(visible_non_team):
+                continue
+            a9_cells = re.findall(
+                r'<li[^>]*class=["\'][^"\']*\ba9\b[^"\']*["\'][^>]*>([\s\S]*?)</li>',
+                ul,
+                flags=re.IGNORECASE,
+            )
+            if len(a9_cells) >= 3:
+                for ch_key, raw_c in zip(("w", "d", "l"), a9_cells[:3]):
+                    txt_c = re.sub(r"<[^>]+>", " ", html.unescape(raw_c))
+                    if _ODD_EVEN_CELL_TOKEN_RE.search(txt_c):
+                        has_odd_even_text = True
+                    m_odd = re.search(r"(?<!\d)(\d+\.\d+)(?!\d)", txt_c)
+                    if m_odd:
+                        ov = _valid_odd(m_odd.group(1))
+                        if ov is not None:
+                            closed_cells[ch_key] = ov
+        if has_odd_even_text:
+            continue
+
+        official_open = _extract_official_opening_odds(ul)
+        dt = _format_wisetoto_dt(tm[0], game_year, has_december_in_round=has_dec)
+        gk = (hi[2], hn, an)
+        if gk not in gm:
+            gm[gk] = {
+                **dict.fromkeys(base_nulls),
+                "id": no[0],
+                "sport": "basketball",
+                "league": lgs,
+                "time": dt,
+                "match_time": dt,
+                "deadline_time": (dt.split()[-1] + " 마감") if dt else "",
+                "home": hn,
+                "away": an,
+                "handicap_markets": [],
+                "totals_markets": [],
+                "w5l_market": None,
+                "_saw_pregame": False,
+            }
+            order_keys.append(gk)
+
+        rec = gm[gk]
+        if is_pregame_tag:
+            rec["_saw_pregame"] = True
+
+        if is_proto_w5l_row:
+            if has_any_rs:
+                wh = _valid_odd(rm_by_ch.get(("w", "w5l")))
+                wf = _valid_odd(rm_by_ch.get(("d", "w5l")))
+                wa = _valid_odd(rm_by_ch.get(("l", "w5l")))
+            else:
+                wh = _valid_odd(closed_cells.get("w"))
+                wf = _valid_odd(closed_cells.get("d"))
+                wa = _valid_odd(closed_cells.get("l"))
+            if wh and wf and wa:
+                w5l_entry: Dict[str, Any] = {
+                    "source_market_id": no[0],
+                    "home": wh,
+                    "five": wf,
+                    "away": wa,
+                    "odds_source": "betman",
+                }
+                if official_open.get("w"):
+                    w5l_entry["opening_home"] = official_open["w"]
+                if official_open.get("d"):
+                    w5l_entry["opening_five"] = official_open["d"]
+                if official_open.get("l"):
+                    w5l_entry["opening_away"] = official_open["l"]
+                rec["w5l_market"] = w5l_entry
+            continue
+
+        has_ml_rs = any(k[1] == "n" for k in rm_by_ch)
+        has_hcap_rs = any(k[1] == "y" for k in rm_by_ch)
+        has_uo_rs = any(k[1] == "u" for k in rm_by_ch)
+        has_line_num = bool(re.search(r"[+-]?\d+(?:\.\d+)?", lt))
+
+        is_uo_row = bool(has_uo_rs or (((ln_cls == "un") or lt.upper().startswith("U")) and has_line_num))
+        is_hcap_row = bool(not is_uo_row and (has_hcap_rs or (((ln_cls in ("hm", "hp")) or lt.upper().startswith("H")) and has_line_num)))
+
+        if not is_hcap_row and not is_uo_row and (has_ml_rs or lt == ""):
+            if has_any_rs:
+                oh = _valid_odd(rm_by_ch.get(("w", "n")))
+                od = _valid_odd(rm_by_ch.get(("d", "n")))
+                oa = _valid_odd(rm_by_ch.get(("l", "n")))
+            else:
+                oh = _valid_odd(closed_cells.get("w"))
+                od = _valid_odd(closed_cells.get("d"))
+                oa = _valid_odd(closed_cells.get("l"))
+            # Basketball `일반 승·패` is strictly 2-way (`od is None`); any 3-way row is `승⑤패` and never main ML!
+            if od is not None:
+                if oh and oa:
+                    rec["w5l_market"] = rec.get("w5l_market") or {
+                        "source_market_id": no[0],
+                        "home": oh,
+                        "five": od,
+                        "away": oa,
+                        "odds_source": "betman",
+                    }
+                continue
+            if oh and oa:
+                rec["id"] = no[0]
+                rec["odd_h"], rec["odd_d"], rec["odd_a"] = oh, None, oa
+                if official_open.get("w"):
+                    rec["opening_odd_h"] = official_open["w"]
+                if official_open.get("l"):
+                    rec["opening_odd_a"] = official_open["l"]
+            elif is_pregame_tag and not rec.get("odd_h"):
+                rec["id"] = no[0]
+
+        elif is_hcap_row:
+            mh = re.search(r"[+-]?\d+(?:\.\d+)?", lt)
+            if mh:
+                hb = float(mh.group(0))
+                if abs(hb) < 1e-9:
+                    continue
+                if ln_cls == "hm" and hb > 0:
+                    hb = -hb
+                elif ln_cls == "hp" and hb < 0:
+                    hb = abs(hb)
+                if has_any_rs:
+                    hh = _valid_odd(rm_by_ch.get(("w", "y")))
+                    hd2 = _valid_odd(rm_by_ch.get(("d", "y")))
+                    ha = _valid_odd(rm_by_ch.get(("l", "y")))
+                else:
+                    hh = _valid_odd(closed_cells.get("w"))
+                    hd2 = _valid_odd(closed_cells.get("d"))
+                    ha = _valid_odd(closed_cells.get("l"))
+                if hh or ha:
+                    is_frac_line = abs(hb - round(hb)) > 1e-9
+                    hm_entry: Dict[str, Any] = {
+                        "source_market_id": no[0],
+                        "line": hb,
+                        "home": hh,
+                        "draw": None if is_frac_line else hd2,
+                        "away": ha,
+                        "is_two_way": bool(is_frac_line or hd2 is None),
+                        "odds_source": "betman",
+                    }
+                    if official_open.get("w"):
+                        hm_entry["opening_home"] = official_open["w"]
+                    if official_open.get("l"):
+                        hm_entry["opening_away"] = official_open["l"]
+                    rec["handicap_markets"].append(hm_entry)
+
+        elif is_uo_row:
+            mu = re.search(r"\d+(?:\.\d+)?", lt)
+            if mu:
+                ub = float(mu.group(0))
+                if ub <= 0.0:
+                    continue
+                if has_any_rs:
+                    uu = _valid_odd(rm_by_ch.get(("w", "u")))
+                    uo = _valid_odd(rm_by_ch.get(("l", "u")))
+                else:
+                    uu = _valid_odd(closed_cells.get("w"))
+                    uo = _valid_odd(closed_cells.get("l"))
+                if uu or uo:
+                    tm_entry: Dict[str, Any] = {
+                        "source_market_id": no[0],
+                        "line": ub,
+                        "under": uu,
+                        "over": uo,
+                        "odds_source": "betman",
+                    }
+                    if official_open.get("u") or official_open.get("w"):
+                        tm_entry["opening_under"] = official_open.get("u") or official_open.get("w")
+                    if official_open.get("o") or official_open.get("l"):
+                        tm_entry["opening_over"] = official_open.get("o") or official_open.get("l")
+                    rec["totals_markets"].append(tm_entry)
+
+    results: List[Dict[str, Any]] = []
+    for gk in order_keys:
+        raw_rec = gm[gk]
+        saw_pre = bool(raw_rec.pop("_saw_pregame", False))
+        rec = _sync_primary_summary_fields(raw_rec)
+        rec["odd_d"] = None
+        has_quotes = bool(rec["odd_h"] or rec["handicap_markets"] or rec["totals_markets"])
+        if has_quotes or saw_pre:
+            rec["odds_pending"] = not bool(rec["odd_h"] and rec["odd_a"])
+            results.append(rec)
+    return results
+
+
+def fetch_basketball_proto(session: Optional[requests.Session] = None) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    """Fetch current Betman Basketball Proto (`sports=bk`) round via Wisetoto AJAX."""
+    own_session = session is None
+    s = session or requests.Session()
+    try:
+        hd = {"User-Agent": "Mozilla/5.0", "Referer": f"{WISETOTO_BASE_URL}/index.htm?tab_type=proto"}
+        ix = _get_decoded_html(s, hd["Referer"], headers=hd, timeout=12).replace(" ", "")
+        m = re.search(
+            r"get_gameinfo_body\('proto','pt1','(\d{4})','(\d+)','[^']*','[^']*','(\d+)'",
+            ix,
+        )
+        if not m:
+            raise RuntimeError("와이즈토토 프로토(농구) 회차 파라미터를 찾지 못했습니다.")
+        gy, gr, gs = m.groups()
+        u1 = (
+            f"{WISETOTO_BASE_URL}/util/gameinfo/get_proto_list.htm"
+            f"?game_category=pt1&game_year={gy}&game_round={gr}&game_info_master_seq={gs}&sports=bk&tab_type=proto"
+        )
+        tx = _get_decoded_html(s, u1, headers={**hd, "X-Requested-With": "XMLHttpRequest"}, timeout=15)
+        matches = parse_wisetoto_basketball_proto_html(tx, gy)
+        gts = f"{gy[-2:]}{int(gr):04d}"
+        meta = {
+            "gm_id": "G101_BK",
+            "gm_ts": gts,
+            "round_id": gts,
+            "display_round": str(int(gr)),
+            "url": u1,
+        }
+        return meta, matches
+    finally:
+        if own_session:
+            s.close()
+
+
+def parse_wisetoto_basketball_w5l_html(html_text: str, game_year: str, round_no: str) -> List[Dict[str, Any]]:
+    """Parse Basketball Toto `승5패 14경기` (`game_category=bk1`) schedule cleanly (ZERO `vote` fields)."""
+    raw_rows = parse_wisetoto_toto14_html(html_text, game_year, round_no)
+    ys = str(game_year)[-2:]
+    gts = f"{ys}{int(round_no):04d}"
+    out: List[Dict[str, Any]] = []
+    for row in raw_rows:
+        num = int(row.get("num") or len(out) + 1)
+        lg = str(row.get("league") or "").strip()
+        if not lg or lg == "축구":
+            lg = "농구"
+        out.append({
+            **row,
+            "id": f"BK_W5L_{gts}_{num:02d}",
+            "sport": "basketball",
+            "league": lg,
+        })
+    return out
+
+
+def fetch_basketball_w5l(session: Optional[requests.Session] = None) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Fetch current Betman Basketball Toto `승5패 14경기` (`bk1`) round schedule via Wisetoto AJAX."""
+    own_session = session is None
+    s = session or requests.Session()
+    try:
+        hd = {"User-Agent": "Mozilla/5.0", "Referer": f"{WISETOTO_BASE_URL}/index.htm?tab_type=toto"}
+        ix = _get_decoded_html(
+            s,
+            f"{WISETOTO_BASE_URL}/index.htm?tab_type=toto&game_type=bk&game_category=bk1",
+            headers=hd,
+            timeout=12,
+        )
+        m = re.search(
+            r"get_gameinfo_body\('toto'\s*,\s*'bk1'\s*,\s*'(\d{4})'\s*,\s*'(\d+)'\s*,\s*'[^']*'\s*,\s*'[^']*'\s*,\s*'(\d+)'",
+            ix.replace(" ", ""),
+        )
+        if not m:
+            return None, []
+        gy, gr, gs = m.groups()
+        gts = f"{gy[-2:]}{int(gr):04d}"
+        u1 = (
+            f"{WISETOTO_BASE_URL}/util/gameinfo/get_toto_list.htm"
+            f"?game_category=bk1&game_year={gy}&game_round={gr}&game_info_master_seq={gs}"
+        )
+        tx = _get_decoded_html(s, u1, headers={**hd, "X-Requested-With": "XMLHttpRequest"}, timeout=15)
+        out = parse_wisetoto_basketball_w5l_html(tx, gy, gr)
+        meta = {
+            "gm_id": "BK_W5L",
+            "gm_ts": gts,
+            "round_id": str(int(gr)),
+            "display_round": str(int(gr)),
+            "url": u1,
+        }
+        return meta, out
+    finally:
+        if own_session:
+            s.close()
+
+
+def build_basketball_offered_options(bm: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Convert Basketball Betman markets (2-way `일반 승·패`, 2-way point spreads, multi-line U/O) into options."""
+    raw = dict(bm or {})
+    raw["sport"] = "basketball"
+    raw["odd_d"] = None
+    rec = _sync_primary_summary_fields(raw)
+    options: List[Dict[str, Any]] = []
+    seen: set[Tuple[str, str, Optional[float]]] = set()
+
+    oh, oa = _valid_odd(rec.get("odd_h")), _valid_odd(rec.get("odd_a"))
+    p_ml, pay_ml = devig_probabilities([oh, oa])
+    for idx, (side, lbl, cur_o, op_k) in enumerate((
+        ("home", "일반 승", oh, "opening_odd_h"),
+        ("away", "일반 패", oa, "opening_odd_a"),
+    )):
+        if cur_o is None:
+            continue
+        seen.add(("1x2", side, None))
+        op_o = _valid_odd(rec.get(op_k)) or cur_o
+        drift = round(cur_o - op_o, 3)
+        options.append({
+            "option_id": f"ml_{side}",
+            "source_candidate_index": len(options),
+            "market_key": "1x2",
+            "selection_side": side,
+            "line": None,
+            "is_two_way": True,
+            "label": lbl,
+            "raw_pick": lbl,
+            "decimal_odds": cur_o,
+            "observed_decimal_price": cur_o,
+            "opening_odds": op_o,
+            "odds_drift": drift,
+            "betman_steam_drop": bool(drift <= -max(0.04, round(op_o * 0.025, 3))),
+            "betman_reverse_rise": bool(drift >= max(0.05, round(op_o * 0.032, 3))),
+            "betman_fair_prob": p_ml[idx],
+            "payout_rate": pay_ml,
+            "source_product": {"market_key": "1x2", "selection_side": side, "raw_pick": lbl},
+        })
+
+    for hm in (rec.get("handicap_markets") or []):
+        ln = float(hm["line"])
+        l_str = _format_line_str(ln, signed=True)
+        hh, ha = _valid_odd(hm.get("home")), _valid_odd(hm.get("away"))
+        probs_h, pay_h = devig_probabilities([hh, ha])
+        for idx, (side, stxt, cur_o, op_k) in enumerate((
+            ("home", "핸디승", hh, "opening_home"),
+            ("away", "핸디패", ha, "opening_away"),
+        )):
+            if cur_o is None or ("handicap", side, ln) in seen:
+                continue
+            seen.add(("handicap", side, ln))
+            op_o = _valid_odd(hm.get(op_k)) or cur_o
+            drift = round(cur_o - op_o, 3)
+            lbl = f"홈 {l_str} {stxt}"
+            options.append({
+                "option_id": f"hcap_{l_str}_{side}",
+                "source_candidate_index": len(options),
+                "market_key": "handicap",
+                "selection_side": side,
+                "line": ln,
+                "is_two_way": True,
+                "label": lbl,
+                "raw_pick": lbl,
+                "decimal_odds": cur_o,
+                "observed_decimal_price": cur_o,
+                "opening_odds": op_o,
+                "odds_drift": drift,
+                "betman_steam_drop": bool(drift <= -max(0.04, round(op_o * 0.025, 3))),
+                "betman_reverse_rise": bool(drift >= max(0.05, round(op_o * 0.032, 3))),
+                "betman_fair_prob": probs_h[idx],
+                "payout_rate": pay_h,
+                "source_market_id": hm.get("source_market_id"),
+                "source_product": {
+                    "market_key": "handicap",
+                    "selection_side": side,
+                    "handicap_base": ln,
+                    "is_two_way": True,
+                    "raw_pick": lbl,
+                },
+            })
+
+    for tm in (rec.get("totals_markets") or []):
+        ln = float(tm["line"])
+        l_str = _format_line_str(ln, signed=False)
+        uu, uo = _valid_odd(tm.get("under")), _valid_odd(tm.get("over"))
+        probs_t, pay_t = devig_probabilities([uu, uo])
+        for idx, (side, stxt, cur_o, op_k) in enumerate((
+            ("under", "언더", uu, "opening_under"),
+            ("over", "오버", uo, "opening_over"),
+        )):
+            if cur_o is None or ("totals", side, ln) in seen:
+                continue
+            seen.add(("totals", side, ln))
+            op_o = _valid_odd(tm.get(op_k)) or cur_o
+            drift = round(cur_o - op_o, 3)
+            lbl = f"{l_str} {stxt}"
+            options.append({
+                "option_id": f"tot_{l_str}_{side}",
+                "source_candidate_index": len(options),
+                "market_key": "totals",
+                "selection_side": side,
+                "line": ln,
+                "is_two_way": True,
+                "label": lbl,
+                "raw_pick": lbl,
+                "decimal_odds": cur_o,
+                "observed_decimal_price": cur_o,
+                "opening_odds": op_o,
+                "odds_drift": drift,
+                "betman_steam_drop": bool(drift <= -max(0.04, round(op_o * 0.025, 3))),
+                "betman_reverse_rise": bool(drift >= max(0.05, round(op_o * 0.032, 3))),
+                "betman_fair_prob": probs_t[idx],
+                "payout_rate": pay_t,
+                "source_market_id": tm.get("source_market_id"),
+                "source_product": {
+                    "market_key": "totals",
+                    "selection_side": side,
+                    "totals_base": ln,
+                    "raw_pick": lbl,
+                },
+            })
+
+    return options
+
+
+def analyze_basketball_board(bm: Dict[str, Any]) -> Dict[str, Any]:
+    """Decode Betman Basketball 2-way Moneyline, Point-Spread & Total-Points board structure."""
+    opts = build_basketball_offered_options(bm)
+    odds_1x2: Dict[str, float] = {}
+    fair_1x2: Dict[str, float] = {}
+    drift_1x2: Dict[str, float] = {}
+    hcap_by_line: Dict[float, Dict[str, Any]] = {}
+    tot_by_line: Dict[float, Dict[str, Any]] = {}
+    steam_options: List[str] = []
+    reverse_options: List[str] = []
+
+    for o in opts:
+        mk = o["market_key"]
+        sd = o["selection_side"]
+        od = o["decimal_odds"]
+        ln = o["line"]
+        if o.get("betman_steam_drop"):
+            steam_options.append(o["raw_pick"])
+        if o.get("betman_reverse_rise"):
+            reverse_options.append(o["raw_pick"])
+        if mk == "1x2":
+            odds_1x2[sd] = od
+            fair_1x2[sd] = o["betman_fair_prob"]
+            drift_1x2[sd] = o["odds_drift"]
+        elif mk == "handicap" and ln is not None:
+            slot = hcap_by_line.setdefault(ln, {"is_two_way": True, "odds": {}, "fair": {}, "drift": {}})
+            slot["odds"][sd] = od
+            slot["fair"][sd] = o["betman_fair_prob"]
+            slot["drift"][sd] = o["odds_drift"]
+        elif mk == "totals" and ln is not None:
+            tslot = tot_by_line.setdefault(ln, {"odds": {}, "fair": {}, "drift": {}})
+            tslot["odds"][sd] = od
+            tslot["fair"][sd] = o["betman_fair_prob"]
+            tslot["drift"][sd] = o["odds_drift"]
+
+    oh = odds_1x2.get("home", 0.0)
+    oa = odds_1x2.get("away", 0.0)
+    has_1x2 = bool(oh > 1.0 and oa > 1.0)
+    complete_1x2 = has_1x2
+    has_hcap = len(hcap_by_line) >= 1
+    has_totals = len(tot_by_line) >= 1
+
+    h_lines = sorted(hcap_by_line.keys())
+    main_spread_line: Optional[float] = None
+    if hcap_by_line:
+        ranked_h = sorted(
+            hcap_by_line.items(),
+            key=lambda kv: abs(kv[1]["odds"].get("home", 9.9) - kv[1]["odds"].get("away", 9.9)),
+        )
+        main_spread_line = float(ranked_h[0][0])
+
+    if main_spread_line is not None:
+        if main_spread_line <= -8.5:
+            regime = "DEEP_HOME_SPREAD_OPEN"
+            board_fav = "home"
+            intent_ko = f"홈 대형 마핸({main_spread_line:+.1f}점) 개설 — 두 자릿수 체급·화력 압도 우세 배당판"
+        elif main_spread_line >= 8.5:
+            regime = "DEEP_AWAY_SPREAD_OPEN"
+            board_fav = "away"
+            intent_ko = f"원정 대형 마핸(홈 {main_spread_line:+.1f}점) 개설 — 원정 강팀 두 자릿수 우세 배당판"
+        elif main_spread_line <= -4.5:
+            regime = "SOLID_HOME_SPREAD"
+            board_fav = "home"
+            intent_ko = f"홈 중형 기준점({main_spread_line:+.1f}점) 개설 — 홈 2~3포제션 주도권 우세 배당판"
+        elif main_spread_line >= 4.5:
+            regime = "SOLID_AWAY_SPREAD"
+            board_fav = "away"
+            intent_ko = f"원정 중형 기준점(홈 {main_spread_line:+.1f}점) 개설 — 원정 2~3포제션 주도권 우세 배당판"
+        else:
+            regime = "TIGHT_CLUTCH_SPREAD"
+            board_fav = "home" if main_spread_line < 0 else ("away" if main_spread_line > 0 else "neutral")
+            intent_ko = f"초박빙 클러치 기준점(홈 {main_spread_line:+.1f}점) 개설 — 4쿼터 원포제션 접전 및 플핸 저항 우위 배당판"
+    else:
+        regime = "NO_HANDICAP_ML_ONLY"
+        if has_1x2:
+            board_fav = "home" if oh + 0.18 < oa else ("away" if oa + 0.18 < oh else "neutral")
+        else:
+            board_fav = "neutral"
+        intent_ko = "핸디캡 미개설(일반 승·패 단독 또는 기준점 오픈 대기 구간)"
+
+    t_lines = sorted(tot_by_line.keys())
+    main_tline = 165.5
+    tot_lean = "neutral"
+    tot_intent_ko = ""
+    if tot_by_line:
+        ranked_t = sorted(
+            tot_by_line.items(),
+            key=lambda kv: abs(kv[1]["odds"].get("under", 9.9) - kv[1]["odds"].get("over", 9.9)),
+        )
+        main_tline, main_tv = ranked_t[0]
+        uu = main_tv["odds"].get("under", 0.0)
+        uo = main_tv["odds"].get("over", 0.0)
+        ov_drift = main_tv["drift"].get("over", 0.0)
+        un_drift = main_tv["drift"].get("under", 0.0)
+        if uo > 1.0 and uu > 1.0 and uo + 0.05 < uu:
+            tot_lean = "over"
+            tot_intent_ko = f"총점 {main_tline:.1f} 오버({uo:.2f}) 우세 흐름"
+        elif uu > 1.0 and uo > 1.0 and uu + 0.05 < uo:
+            tot_lean = "under"
+            tot_intent_ko = f"총점 {main_tline:.1f} 언더({uu:.2f}) 저득점 수비 흐름"
+        else:
+            tot_intent_ko = f"총점 {main_tline:.1f} 기준 언더({uu:.2f})·오버({uo:.2f}) 균형"
+        if ov_drift <= -0.04:
+            tot_lean = "over"
+            tot_intent_ko += f" · 베트맨 오버 배당하락({ov_drift:+.2f})"
+        elif un_drift <= -0.04:
+            tot_lean = "under"
+            tot_intent_ko += f" · 베트맨 언더 배당하락({un_drift:+.2f})"
+
+    odds_gap = round(abs(oa - oh), 3) if has_1x2 else 0.0
+    fav_odd = min(oh, oa) if has_1x2 else 0.0
+    is_tight_balance = bool(
+        (has_1x2 and odds_gap <= 0.35 and fav_odd >= 1.65)
+        or (main_spread_line is not None and abs(main_spread_line) <= 3.5)
+    )
+
+    return {
+        "sport": "basketball",
+        "regime": regime,
+        "board_fav": board_fav,
+        "complete_1x2": complete_1x2,
+        "is_tight_1x2_balance": is_tight_balance,
+        "intent_ko": intent_ko,
+        "odds_1x2": odds_1x2,
+        "fair_1x2": fair_1x2,
+        "drift_1x2": drift_1x2,
+        "handicap_lines": h_lines,
+        "main_spread_line": main_spread_line,
+        "deepest_minus": min([x for x in h_lines if x < 0.0], default=0.0),
+        "deepest_plus": max([x for x in h_lines if x > 0.0], default=0.0),
+        "has_fractional_handicap": True,
+        "hcap_by_line": hcap_by_line,
+        "steam_options": steam_options,
+        "reverse_options": reverse_options,
+        "totals_lines": t_lines,
+        "main_totals_line": main_tline,
+        "max_totals_line": max(t_lines) if t_lines else 0.0,
+        "tot_lean": tot_lean,
+        "tot_intent_ko": tot_intent_ko,
+        "tot_by_line": tot_by_line,
+        "full_markets_open": bool(has_1x2 and has_hcap and has_totals),
+        "has_1x2": has_1x2,
+        "has_handicap": has_hcap,
+        "has_totals": has_totals,
+        "offered_options": opts,
+    }
+
+
+def collect_and_save_basketball_betman_data(
+    out_path: Optional[Path | str] = None,
+    *,
+    session: Optional[requests.Session] = None,
+) -> Dict[str, Any]:
+    """Scrape fresh Basketball Proto (`sports=bk`) & Toto `승5패 14` (`bk1`) without touching soccer files."""
+    target_path = Path(out_path) if out_path else BASKETBALL_BETMAN_DATA_PATH
+    old_data = read_json_safe(target_path, {})
+    if not isinstance(old_data, dict):
+        old_data = {}
+
+    old_proto = old_data.get("proto_matches") if isinstance(old_data.get("proto_matches"), list) else []
+    old_w5l = old_data.get("w5l_14_matches") if isinstance(old_data.get("w5l_14_matches"), list) else []
+    old_status = old_data.get("source_status") if isinstance(old_data.get("source_status"), dict) else {}
+    old_proto_st = old_status.get("proto") if isinstance(old_status.get("proto"), dict) else {}
+    old_w5l_st = old_status.get("w5l14") if isinstance(old_status.get("w5l14"), dict) else {}
+
+    now_dt = datetime.now(KST)
+    now_iso = now_dt.isoformat(timespec="seconds")
+
+    own_session = session is None
+    s = session or requests.Session()
+    proto_meta: Dict[str, Any] = {}
+    fresh_proto: List[Dict[str, Any]] = []
+    proto_ok = False
+    proto_err = ""
+
+    w5l_meta: Optional[Dict[str, Any]] = None
+    fresh_w5l: List[Dict[str, Any]] = []
+    w5l_ok = False
+    w5l_err = ""
+
+    try:
+        try:
+            proto_meta, fresh_proto = fetch_basketball_proto(s)
+            proto_ok = True
+        except Exception as e:
+            proto_err = f"{type(e).__name__}: {e}"
+
+        try:
+            w5l_meta, fresh_w5l = fetch_basketball_w5l(s)
+            w5l_ok = len(fresh_w5l) == 14
+            if (
+                w5l_ok
+                and target_path.resolve() == BASKETBALL_BETMAN_DATA_PATH.resolve()
+                and is_toto14_round_active(fresh_w5l, now_dt=now_dt, post_finish_grace_hours=3.0)
+            ):
+                atomic_write_json(BASKETBALL_W5L_RAW_PATH, fresh_w5l)
+        except Exception as e:
+            w5l_err = f"{type(e).__name__}: {e}"
+    finally:
+        if own_session:
+            s.close()
+
+    final_proto = merge_proto_preserving_odds(
+        fresh_proto if proto_ok else [],
+        old_proto,
+        now_dt=now_dt,
+        active_window_hours=BASKETBALL_ACTIVE_MATCH_WINDOW_HOURS,
+    )
+    for item in final_proto:
+        item["sport"] = "basketball"
+        item["odd_d"] = None
+        item["odds_pending"] = not bool(_valid_odd(item.get("odd_h")) and _valid_odd(item.get("odd_a")))
+
+    w5l_round_expired = False
+    if w5l_ok:
+        if is_toto14_round_active(fresh_w5l, now_dt=now_dt, post_finish_grace_hours=3.0):
+            final_w5l = sorted(fresh_w5l, key=lambda r: int(r.get("num") or 0))
+        else:
+            w5l_round_expired = True
+            final_w5l = []
+            if target_path.resolve() == BASKETBALL_BETMAN_DATA_PATH.resolve():
+                atomic_write_json(BASKETBALL_W5L_RAW_PATH, [])
+    else:
+        if is_toto14_round_active(old_w5l, now_dt=now_dt, post_finish_grace_hours=3.0):
+            cleaned_old = [
+                {k: v for k, v in r.items() if not str(k).startswith("vote")}
+                for r in old_w5l
+                if isinstance(r, dict)
+            ]
+            final_w5l = sorted(cleaned_old, key=lambda r: int(r.get("num") or 0))
+        else:
+            w5l_round_expired = bool(old_w5l)
+            final_w5l = []
+
+    payload: Dict[str, Any] = {
+        "sport": "basketball",
+        "proto_matches": final_proto,
+        "w5l_14_matches": final_w5l,
+        "collected_at": now_iso,
+        "source_status": {
+            "proto": {
+                "fresh": proto_ok,
+                "fresh_count": len(fresh_proto),
+                "published_count": len(final_proto),
+                "round_id": proto_meta.get("round_id") if proto_ok else old_proto_st.get("round_id"),
+                "display_round": proto_meta.get("display_round") if proto_ok else old_proto_st.get("display_round"),
+                "last_success_at": now_iso if proto_ok else old_proto_st.get("last_success_at"),
+                "last_attempt_at": now_iso,
+                "last_error": "" if proto_ok else proto_err[:500],
+            },
+            "w5l14": {
+                "fresh": w5l_ok,
+                "active_round": bool(final_w5l),
+                "round_expired": w5l_round_expired,
+                "fresh_count": len(fresh_w5l),
+                "published_count": len(final_w5l),
+                "round_id": ((w5l_meta or {}).get("round_id") if w5l_ok else old_w5l_st.get("round_id")) if final_w5l else None,
+                "gm_ts": (w5l_meta or {}).get("gm_ts") if w5l_ok else old_w5l_st.get("gm_ts"),
+                "last_success_at": now_iso if w5l_ok else old_w5l_st.get("last_success_at"),
+                "last_attempt_at": now_iso,
+                "last_error": "" if w5l_ok else w5l_err[:500],
+            },
+        },
+    }
+    atomic_write_json(target_path, payload)
+    return payload
+
+
+def load_basketball_betman_data(
+    path: Optional[Path | str] = None,
+    *,
+    now_dt: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    target = Path(path) if path else BASKETBALL_BETMAN_DATA_PATH
+    data = read_json_safe(target, {})
+    if not isinstance(data, dict):
+        return {"sport": "basketball", "proto_matches": [], "w5l_14_matches": [], "source_status": {}}
+    ref_now = now_dt or datetime.now(KST)
+    cleaned_proto: List[Dict[str, Any]] = []
+    for m in (data.get("proto_matches") or []):
+        if not isinstance(m, dict):
+            continue
+        if not is_match_upcoming_or_inplay(m, now_dt=ref_now, active_window_hours=BASKETBALL_ACTIVE_MATCH_WINDOW_HOURS):
+            continue
+        item = dict(m)
+        item["sport"] = "basketball"
+        item = _sync_primary_summary_fields(item)
+        item["odd_d"] = None
+        item["odds_pending"] = not bool(_valid_odd(item.get("odd_h")) and _valid_odd(item.get("odd_a")))
+        cleaned_proto.append(item)
+
+    raw_w5l = [
+        {k: v for k, v in m.items() if not str(k).startswith("vote")}
+        for m in (data.get("w5l_14_matches") or [])
+        if isinstance(m, dict)
+    ]
+    data["proto_matches"] = cleaned_proto
+    data["w5l_14_matches"] = raw_w5l if is_toto14_round_active(raw_w5l, now_dt=ref_now, post_finish_grace_hours=3.0) else []
+    return data
+
