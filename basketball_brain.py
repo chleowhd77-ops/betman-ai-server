@@ -125,8 +125,12 @@ def _interpret_bk_team_evidence(
     base_pf_anchor = season_pf if season_pf is not None else pf10
     base_pa_anchor = season_pa if season_pa is not None else pa10
 
-    eff_pf = round(0.42 * v_pf + 0.36 * pf5 + 0.22 * base_pf_anchor, 2)
-    eff_pa = round(0.42 * v_pa + 0.36 * pa5 + 0.22 * base_pa_anchor, 2)
+    # Sample-proportional venue weight so 2-3 noisy venue games never outweigh 20+ game season & recent-5 form
+    v_w = min(0.28, 0.06 * v_matches) if v_matches >= 2 else 0.0
+    r5_w = 0.40
+    s_w = round(1.0 - v_w - r5_w, 4)
+    eff_pf = round(v_w * v_pf + r5_w * pf5 + s_w * base_pf_anchor, 2)
+    eff_pa = round(v_w * v_pa + r5_w * pa5 + s_w * base_pa_anchor, 2)
     eff_net = round(eff_pf - eff_pa, 2)
 
     fh_pf = _fn(p.get("first_half_pf"), round(eff_pf * 0.495, 1))
@@ -143,14 +147,30 @@ def _interpret_bk_team_evidence(
     loss_10plus_rate = _fn(p.get("loss_10plus_rate"), 0.15)
     ot_rate = _fn(p.get("ot_rate"), 0.05)
 
-    pace_poss = _f(p.get("pace_poss"))
-    off_rtg = _f(p.get("off_rtg"))
-    def_rtg = _f(p.get("def_rtg"))
-    net_rtg = round(off_rtg - def_rtg, 2) if (off_rtg is not None and def_rtg is not None) else None
-
     fg_pct = _f(p.get("fg_pct"))
     fg3_made = _f(p.get("fg3_made_pg"))
     fg3_att = _f(p.get("fg3_att_pg"))
+
+    # API-BASKETBALL reports 2-point attempts in `field_goals.attempts` and 3-point attempts separately in `threepoint_goals.attempts`.
+    # Reconstruct true total-FGA possessions (`2PA + 3PA + 0.44*FTA - OREB + TOV`) and true OffRtg/DefRtg per 100 possessions.
+    raw_pace_poss = _f(p.get("pace_poss"))
+    raw_off_rtg = _f(p.get("off_rtg"))
+    raw_def_rtg = _f(p.get("def_rtg"))
+    min_realistic_poss = 84.0 if reg_minutes == 48 else (58.0 if wkbl_mode else 63.0)
+    if (
+        raw_pace_poss is not None
+        and fg3_att is not None
+        and fg3_att > 0.0
+        and (raw_pace_poss < min_realistic_poss or (raw_off_rtg is not None and raw_off_rtg >= 132.0))
+    ):
+        pace_poss: Optional[float] = round(raw_pace_poss + fg3_att, 1)
+        off_rtg: Optional[float] = round((pf5 / pace_poss) * 100.0, 1) if pace_poss > 40.0 else raw_off_rtg
+        def_rtg: Optional[float] = round((pa5 / pace_poss) * 100.0, 1) if pace_poss > 40.0 else raw_def_rtg
+    else:
+        pace_poss = raw_pace_poss
+        off_rtg = raw_off_rtg
+        def_rtg = raw_def_rtg
+    net_rtg = round(off_rtg - def_rtg, 2) if (off_rtg is not None and def_rtg is not None) else None
     fg3_pct = _f(p.get("fg3_pct"))
     ft_att = _f(p.get("ft_att_pg"))
     ft_pct = _f(p.get("ft_pct"))
@@ -211,14 +231,24 @@ def _interpret_bk_team_evidence(
         or (off_rtg is not None and off_rtg <= 104.0)
         or eff_pf <= lo_pts_cut
     )
+    above_avg_pa_cut = 113.0 if reg_minutes == 48 else (66.5 if wkbl_mode else 81.5)
     lockdown_defense = bool(
         not severe_fatigue
-        and ((def_rtg is not None and def_rtg <= 107.5) or eff_pa <= tight_pa_cut)
+        and (
+            eff_pa <= tight_pa_cut
+            or (def_rtg is not None and def_rtg <= (108.5 if reg_minutes == 48 else 101.5) and eff_pa <= above_avg_pa_cut)
+        )
     )
+    # Never label a low-conceding defense (`eff_pa < above_avg_pa_cut`) as porous!
     porous_defense = bool(
-        (def_rtg is not None and def_rtg >= 116.5)
-        or eff_pa >= leak_pa_cut
-        or loss_10plus_rate >= 0.40
+        eff_pa >= leak_pa_cut
+        or (
+            eff_pa >= above_avg_pa_cut
+            and (
+                (def_rtg is not None and def_rtg >= (117.0 if reg_minutes == 48 else 112.0))
+                or loss_10plus_rate >= 0.40
+            )
+        )
     )
     board_dominance = bool(reb_margin is not None and reb_margin >= 3.2)
     board_weakness = bool(reb_margin is not None and reb_margin <= -3.2)
@@ -402,32 +432,35 @@ def _synthesize_5step_basketball(
         )
     )
 
-    # Step 2: Inspect Favorite Fatigue / Star Absence / Rebound-4Q Matchup Traps
-    trap_signals: List[str] = []
+    # Step 2: Inspect Favorite Structural Cracks (Fatigue / Star Absence / Market Reverse) & Matchup Traps
+    hard_fav_cracks: List[str] = []
+    soft_matchup_notes: List[str] = []
     if fav_side in ("home", "away") and not is_overwhelming_giant:
         if fav_p["is_road_b2b"] and not dog_p["is_b2b"]:
-            trap_signals.append(f"{fav_nm} 원정 백투백(B2B) 연전 강행군에 따른 3·4쿼터 야투·수비 발걸음 저하")
+            hard_fav_cracks.append(f"{fav_nm} 원정 백투백(B2B) 연전 강행군에 따른 3·4쿼터 야투·수비 발걸음 저하")
         elif fav_p["severe_fatigue"] and not dog_p["moderate_fatigue"]:
-            trap_signals.append(f"{fav_nm} 단기 연전 체력 부하 대비 {dog_nm} 충분한 휴식일 우위")
+            hard_fav_cracks.append(f"{fav_nm} 단기 연전 체력 부하 대비 {dog_nm} 충분한 휴식일 우위")
         elif fav_p["is_b2b"] and not dog_p["is_b2b"] and fav_p["ace_heavy_b2b"]:
-            trap_signals.append(f"{fav_nm} 백투백 연전 및 직전 경기 주전 과부하 출전 부담")
+            hard_fav_cracks.append(f"{fav_nm} 백투백 연전 및 직전 경기 주전 과부하 출전 부담")
 
         if fav_p["ace_missing"] and not dog_p["ace_missing"]:
             ace_lbl = f"({fav_p['ace_name']})" if fav_p["ace_name"] else ""
-            trap_signals.append(f"{fav_nm} 핵심 에이스{ace_lbl} 최근 결장 공백으로 클러치 득점력 반감")
+            hard_fav_cracks.append(f"{fav_nm} 핵심 에이스{ace_lbl} 최근 결장 공백으로 클러치 득점력 반감")
         elif fav_p["second_star_missing"] and fav_p["moderate_fatigue"] and not dog_p["lineup_compromised"]:
-            trap_signals.append(f"{fav_nm} 주축 득점원 이탈 및 연전 로테이션 뎁스 약화")
-
-        if fav_p["board_weakness"] and dog_p["board_dominance"]:
-            trap_signals.append(f"{dog_nm} 보드 장악력(리바운드 마진 +{dog_p['reb_margin']:.1f}) 기반 세컨찬스 우위")
-
-        if fav_p["weak_4q_fade"] and dog_p["strong_4q_closer"]:
-            trap_signals.append(f"{fav_nm} 4쿼터 뒷심 저하({fav_p['q4_net']:+.1f}점) vs {dog_nm} 4쿼터 클러치 집중력({dog_p['q4_net']:+.1f}점)")
+            hard_fav_cracks.append(f"{fav_nm} 주축 득점원 이탈 및 연전 로테이션 뎁스 약화")
 
         if (fav_side in ov["reverse_sides"] and (dog_side in ov["steam_sides"] or dog_side in ov["spread_steam_sides"])) or (
             fav_side in bm_rev_sides and dog_side in ov["spread_steam_sides"]
         ):
-            trap_signals.append(f"해외·국내 시장에서 {fav_nm} 배당 역주행 및 {dog_nm} 핸디캡 지지 이동")
+            hard_fav_cracks.append(f"해외·국내 시장에서 {fav_nm} 배당 역주행 및 {dog_nm} 핸디캡 지지 이동")
+
+        if fav_p["board_weakness"] and dog_p["board_dominance"]:
+            soft_matchup_notes.append(f"{dog_nm} 보드 장악력(리바운드 마진 {dog_p['reb_margin']:+.1f}) 기반 세컨찬스 우위")
+
+        if fav_p["weak_4q_fade"] and dog_p["strong_4q_closer"]:
+            soft_matchup_notes.append(f"{fav_nm} 4쿼터 뒷심 저하({fav_p['q4_net']:+.1f}점) vs {dog_nm} 4쿼터 클러치 집중력({dog_p['q4_net']:+.1f}점)")
+
+    trap_signals: List[str] = hard_fav_cracks + soft_matchup_notes
 
     # Step 3: Pure Basketball Pace, Efficiency, Rebound/Turnover & Fatigue Point Projection
     raw_h_pts = 0.52 * hp["eff_pf"] + 0.48 * ap["eff_pa"]
@@ -455,6 +488,22 @@ def _synthesize_5step_basketball(
     if abs(tier_gap) >= 0.05:
         raw_h_pts += tier_gap * 12.0
         raw_a_pts -= tier_gap * 12.0
+    elif hp["matches_n"] >= 5 and ap["matches_n"] >= 5:
+        # Full-season standing win-rate class differential (e.g. 19-5 conference #1 vs sub-.500 team)
+        win_pct_gap = hp["season_win_pct"] - ap["season_win_pct"]
+        if abs(win_pct_gap) >= 0.08:
+            class_edge_home = max(-4.4, min(4.4, win_pct_gap * 9.6))
+            raw_h_pts += class_edge_home * 0.55
+            raw_a_pts -= class_edge_home * 0.45
+
+    # Active Superstar Go-To Scoring Creation Differential (NBA half-court alpha creator advantage)
+    if reg_minutes == 48:
+        h_star = float(hp["ace_ppg"]) if (hp["ace_ppg"] is not None and not hp["ace_missing"]) else 0.0
+        a_star = float(ap["ace_ppg"]) if (ap["ace_ppg"] is not None and not ap["ace_missing"]) else 0.0
+        if max(h_star, a_star) >= 24.0 and abs(h_star - a_star) >= 6.0:
+            star_edge_home = max(-3.2, min(3.2, (h_star - a_star) * 0.095))
+            raw_h_pts += star_edge_home * 0.58
+            raw_a_pts -= star_edge_home * 0.42
 
     # Extra possessions: Rebound margin & Turnover control differential
     if hp["reb_margin"] is not None and ap["reb_margin"] is not None:
@@ -565,7 +614,7 @@ def _synthesize_5step_basketball(
     # Classify Basketball Score Grain
     if fav_side in ("home", "away") and dom_side == dog_side and (trap_signals or abs_margin >= 2):
         score_grain = "FAV_FATIGUE_OR_TRAP_UPSET"
-    elif fav_side in ("home", "away") and trap_signals and abs_margin <= 5:
+    elif fav_side in ("home", "away") and hard_fav_cracks and abs_margin <= 5:
         score_grain = "FAV_TRAP_PLUS_SHIELD"
     elif abs_margin >= 11:
         score_grain = "BLOWOUT_CRUSH"
@@ -596,7 +645,10 @@ def _synthesize_5step_basketball(
     domain_badges: List[Dict[str, str]] = []
     domain_badges.append({"label": "평균득점", "detail": f"{hp['eff_pf']:.1f} : {ap['eff_pf']:.1f}"})
     if hp["reb_for"] is not None and ap["reb_for"] is not None:
-        domain_badges.append({"label": "리바운드", "detail": f"{hp['reb_for']:.1f} : {ap['reb_for']:.1f}"})
+        if hp["reb_margin"] is not None and ap["reb_margin"] is not None and abs(hp["reb_for"] - ap["reb_for"]) < 0.8:
+            domain_badges.append({"label": "리바운드마진", "detail": f"{hp['reb_margin']:+.1f} : {ap['reb_margin']:+.1f}"})
+        else:
+            domain_badges.append({"label": "리바운드", "detail": f"{hp['reb_for']:.1f} : {ap['reb_for']:.1f}"})
     if hp["fg3_made"] is not None and ap["fg3_made"] is not None:
         domain_badges.append({"label": "3점적중", "detail": f"{hp['fg3_made']:.1f}개 : {ap['fg3_made']:.1f}개"})
     domain_badges.append({"label": "4Q뒷심", "detail": f"{hp['q4_net']:+.1f} : {ap['q4_net']:+.1f}"})
@@ -647,6 +699,7 @@ def _synthesize_5step_basketball(
         "tot_diff_vs_line": tot_diff_vs_line,
         "totals_lean": totals_lean,
         "strong_totals_consensus": strong_totals_consensus,
+        "hard_fav_cracks": hard_fav_cracks,
         "trap_signals": trap_signals,
         "domain_badges": domain_badges[:5],
         "lambda_home": float(proj_h_int),
@@ -855,12 +908,22 @@ def _compose_bk_reason_ko(
             f"{t_nm} {venue_ko} 평균 {tp['eff_pf']:.1f}득점·{tp['eff_pa']:.1f}실점(득실 {tp['eff_net']:+.1f}점)의 공수 밸런스 우위"
         )
 
-    if tp["reb_margin"] is not None and op["reb_margin"] is not None and (tp["reb_margin"] - op["reb_margin"]) >= 2.2:
-        clauses.append(f"골밑 리바운드 우위({tp['reb_for']:.1f} : {op['reb_for']:.1f})로 세컨찬스 공격권 장악")
+    has_4q_clause = any("4쿼터" in c for c in clauses)
+    if (
+        tp["reb_for"] is not None
+        and op["reb_for"] is not None
+        and (tp["reb_for"] - op["reb_for"]) >= 1.8
+        and (tp["reb_margin"] is None or op["reb_margin"] is None or tp["reb_margin"] > op["reb_margin"])
+    ):
+        clauses.append(f"골밑 리바운드 우위(평균 {tp['reb_for']:.1f}개 vs {op['reb_for']:.1f}개)로 세컨찬스 공격권 장악")
+    elif tp["reb_margin"] is not None and op["reb_margin"] is not None and (tp["reb_margin"] - op["reb_margin"]) >= 2.5:
+        clauses.append(f"보드 장악력 우위(리바운드 마진 {tp['reb_margin']:+.1f} vs {op['reb_margin']:+.1f})로 세컨찬스 공격권 확보")
     elif tp["perimeter_firepower"] and tp["fg3_made"] is not None:
         clauses.append(f"외곽 3점슛 경기당 {tp['fg3_made']:.1f}개 적중 화력으로 수비 간격 파괴")
-    elif tp["strong_4q_closer"] and tp["q4_net"] > op["q4_net"]:
+    elif tp["strong_4q_closer"] and tp["q4_net"] > op["q4_net"] and not has_4q_clause:
         clauses.append(f"4쿼터 승부처 득실 마진({tp['q4_net']:+.1f}점) 뒷심 집중력 우위")
+    elif tp["lockdown_defense"] and tp["eff_pa"] + 2.0 < op["eff_pa"]:
+        clauses.append(f"{t_nm} 평균 {tp['eff_pa']:.1f}실점의 탄탄한 수비 제어력 우위")
 
     if op["is_road_b2b"] and not tp["is_b2b"]:
         clauses.append(f"{o_nm} 원정 백투백 연전 체력 저하 노출")
@@ -1005,24 +1068,14 @@ def _evaluate_single_bk_proto(
 
     else:  # CLUTCH_5PT_DOGFIGHT (1~5pt 4th-quarter clutch game)
         if open_dom_plus_shield is not None:
+            # Our projected winner (`dom_side`) ALSO receives a `+플핸` cushion — easiest possible two-way shield!
             proto_opt = open_dom_plus_shield
-        elif synth["strong_totals_consensus"]:
+        elif fav_side == "neutral" and abs_margin <= 2 and synth["strong_totals_consensus"]:
+            # True pick'em coin-flip with strong pace/efficiency totals consensus -> main totals line
             proto_opt = _opt_bk_main_totals(options, tot_lean, main_tline)
         else:
-            # Check if the slight underdog has a generous `+5.5` or larger plus-spread cushion covering our 1~3pt margin
-            opp_sd = _opp_side(dom_side)
-            opp_shield = _opt_bk_plus_shield(options, opp_sd)
-            opp_p = hp if opp_sd == "home" else ap
-            if (
-                opp_shield is not None
-                and abs(_fn(opp_shield.get("line"), 0.0)) >= abs_margin + 2.5
-                and not opp_p["lineup_compromised"]
-                and not opp_p["severe_fatigue"]
-                and opp_p["strong_4q_closer"]
-            ):
-                proto_opt = opp_shield
-            else:
-                proto_opt = _opt_bk_ml(options, dom_side)
+            # Healthy projected winner (`dom_side`) with ZERO hard cracks -> straight `일반 승·패` (OT included, zero spread burden!)
+            proto_opt = _opt_bk_ml(options, dom_side)
 
     if proto_opt is None:
         proto_opt = _opt_bk_ml(options, dom_side) or options[0]
@@ -1069,7 +1122,7 @@ def _evaluate_single_bk_proto(
         and proto_opt.get("market_key") == "1x2"
         and not dom_p["lineup_compromised"]
         and not dom_p["severe_fatigue"]
-        and not synth["trap_signals"]
+        and not synth["hard_fav_cracks"]
         and dom_side not in ov["reverse_sides"]
     ):
         # Require at least a +1.5 pt real causal cushion over the minus-spread line!
@@ -1179,7 +1232,7 @@ def _evaluate_single_bk_proto(
         and data_state == "READY"
         and board.get("complete_1x2")
         and proto_opt.get("market_key") in ("1x2", "handicap")
-        and not synth["trap_signals"]
+        and not synth["hard_fav_cracks"]
     ):
         g_rk = 0 if grain == "BLOWOUT_CRUSH" else (1 if grain == "SOLID_MULTI_POSSESSION_WIN" else 2)
         box_hit = 0 if dossier.get("both_boxscores_observed") else 1
