@@ -1513,7 +1513,7 @@ def parse_wisetoto_basketball_proto_html(html_text: str, game_year: str) -> List
     - Isolates `<li class="d5"> SUM</li>` (`h == 'e'`) so Odd/Even `1.80 / 1.80` NEVER leaks into 2-way `일반 승·패`.
     - Isolates `<li class="d5">승⑤패</li>` 3-way sub-rows into `w5l_market` so 2-way `일반 승·패` (`odd_d=None`) stays pure.
     - Indexes `rs(..., 'bk', c, res_code, h, hf)` by `(c, h)` so pre-game (`'u'`/`''`), in-play, and graded rows all parse without loss.
-    - Retains upcoming `경기전` scheduled fixtures (`odds_pending=True`) when lines (`H 0.0`, `U 0.0`, `-`) are not yet posted.
+    - Excludes unpriced `[발매전]` scheduled fixtures (`- - -`, `H 0.0`, `U 0.0`) so only purchasable `[발매중]` / in-play games with real 2-way `일반 승·패` odds are collected.
     """
     gm: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
     order_keys: List[Tuple[str, str, str]] = []
@@ -1563,7 +1563,6 @@ def parse_wisetoto_basketball_proto_html(html_text: str, game_year: str) -> List
             continue
 
         is_proto_w5l_row = bool(_BK_PROTO_W5L_RE.search(d5_txt) or _BK_PROTO_W5L_RE.search(lt))
-        is_pregame_tag = ">경기전<" in ul
 
         hi = next((t for t in ts if t[3] == "h"), ts[0])
         ai = next((t for t in ts if t[3] == "a"), ts[-1])
@@ -1639,13 +1638,10 @@ def parse_wisetoto_basketball_proto_html(html_text: str, game_year: str) -> List
                 "handicap_markets": [],
                 "totals_markets": [],
                 "w5l_market": None,
-                "_saw_pregame": False,
             }
             order_keys.append(gk)
 
         rec = gm[gk]
-        if is_pregame_tag:
-            rec["_saw_pregame"] = True
 
         if is_proto_w5l_row:
             if has_any_rs:
@@ -1708,8 +1704,6 @@ def parse_wisetoto_basketball_proto_html(html_text: str, game_year: str) -> List
                     rec["opening_odd_h"] = official_open["w"]
                 if official_open.get("l"):
                     rec["opening_odd_a"] = official_open["l"]
-            elif is_pregame_tag and not rec.get("odd_h"):
-                rec["id"] = no[0]
 
         elif is_hcap_row:
             mh = re.search(r"[+-]?\d+(?:\.\d+)?", lt)
@@ -1774,13 +1768,10 @@ def parse_wisetoto_basketball_proto_html(html_text: str, game_year: str) -> List
 
     results: List[Dict[str, Any]] = []
     for gk in order_keys:
-        raw_rec = gm[gk]
-        saw_pre = bool(raw_rec.pop("_saw_pregame", False))
-        rec = _sync_primary_summary_fields(raw_rec)
+        rec = _sync_primary_summary_fields(gm[gk])
         rec["odd_d"] = None
-        has_quotes = bool(rec["odd_h"] or rec["handicap_markets"] or rec["totals_markets"])
-        if has_quotes or saw_pre:
-            rec["odds_pending"] = not bool(rec["odd_h"] and rec["odd_a"])
+        if _valid_odd(rec.get("odd_h")) and _valid_odd(rec.get("odd_a")):
+            rec["odds_pending"] = False
             results.append(rec)
     return results
 
@@ -2163,7 +2154,11 @@ def collect_and_save_basketball_betman_data(
     if not isinstance(old_data, dict):
         old_data = {}
 
-    old_proto = old_data.get("proto_matches") if isinstance(old_data.get("proto_matches"), list) else []
+    old_proto = [
+        m
+        for m in (old_data.get("proto_matches") if isinstance(old_data.get("proto_matches"), list) else [])
+        if isinstance(m, dict) and _valid_odd(m.get("odd_h")) and _valid_odd(m.get("odd_a"))
+    ]
     old_w5l = old_data.get("w5l_14_matches") if isinstance(old_data.get("w5l_14_matches"), list) else []
     old_status = old_data.get("source_status") if isinstance(old_data.get("source_status"), dict) else {}
     old_proto_st = old_status.get("proto") if isinstance(old_status.get("proto"), dict) else {}
@@ -2206,16 +2201,20 @@ def collect_and_save_basketball_betman_data(
         if own_session:
             s.close()
 
-    final_proto = merge_proto_preserving_odds(
+    merged_proto = merge_proto_preserving_odds(
         fresh_proto if proto_ok else [],
         old_proto,
         now_dt=now_dt,
         active_window_hours=BASKETBALL_ACTIVE_MATCH_WINDOW_HOURS,
     )
-    for item in final_proto:
+    final_proto: List[Dict[str, Any]] = []
+    for item in merged_proto:
+        if not (_valid_odd(item.get("odd_h")) and _valid_odd(item.get("odd_a"))):
+            continue
         item["sport"] = "basketball"
         item["odd_d"] = None
-        item["odds_pending"] = not bool(_valid_odd(item.get("odd_h")) and _valid_odd(item.get("odd_a")))
+        item["odds_pending"] = False
+        final_proto.append(item)
 
     w5l_round_expired = False
     if w5l_ok:
@@ -2292,7 +2291,9 @@ def load_basketball_betman_data(
         item["sport"] = "basketball"
         item = _sync_primary_summary_fields(item)
         item["odd_d"] = None
-        item["odds_pending"] = not bool(_valid_odd(item.get("odd_h")) and _valid_odd(item.get("odd_a")))
+        if not (_valid_odd(item.get("odd_h")) and _valid_odd(item.get("odd_a"))):
+            continue
+        item["odds_pending"] = False
         cleaned_proto.append(item)
 
     raw_w5l = [
