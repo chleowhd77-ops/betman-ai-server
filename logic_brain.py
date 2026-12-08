@@ -2,25 +2,26 @@
 """D.J SPORTS ANALYTICS — Pure Football Causal Reasoning Engine (`logic_brain.py`).
 
 100% Drop-in Compatible with `collector.py`, `stats_extractor.py`, and `app.py`:
-- Exports `ENGINE_VERSION` (`DJ_PURE_CAUSAL_V29`) and `analyze_full_round(...)` with exact schema parity.
+- Exports `ENGINE_VERSION` (`DJ_PURE_CAUSAL_V30`) and `analyze_full_round(...)` with exact schema parity.
 - ZERO 9x9 Poisson score-grid probability math, ZERO `EV = prob * odds`, ZERO minimum-odds cutoffs,
   ZERO `vote` public-popularity fallbacks, ZERO percent symbols, ZERO duplicate/contradictory commentary.
-- Key V29 Precision Upgrades:
-  1. Strict Manager Investment Pick Differentiation & Purity (Zero Forced 10-Slot Padding):
+- Key V30 Real-Server Calibration Upgrades:
+  1. Stage-4 Betman `±1` Handicap Board Polarity Decoder (Fixes Overseas `-0.75` / `(0:1)` False Rejections):
+     * Evaluates Betman's actual `±1` handicap pair (`minus1_odd` vs `plus1_odd`) rather than brittle raw overseas
+       main-line string depth, restoring genuine home/class firepower minus-handicaps (`알나스르`, `AS로마`, `버밍엄`,
+       `알아흘리`, `웨스브로` types) while strictly blocking contested away trips (`A빌라 vs PSG`, `노리치`, `울버햄튼`)
+       and peer heavyweight clashes (`바르셀로나 vs 맨시티`, `맨유 vs 라이프치히`) where Betman's board backs the `+1` shield.
+     * Reserves `BLOWOUT_ROUT` (`3:0`, `4:1`, `4:0`) strictly for boards where `-1` is clearly favored over `+1`
+       (`minus1_odd <= plus1_odd - 0.35`), eliminating false `0:4 / 4:0` badges on contested matches.
+  2. Strict Manager Investment Pick Differentiation & Purity (Zero Forced 10-Slot Padding):
      * 100% EXCLUDES `언더/오버`, `±핸디무`, `일반 무`, `+1 방어 플핸`, and any pick identical to `프로토 LIVE`.
-     * Selects ONLY two verified non-overlapping escalation ladders:
-       (A) True Firepower/Class 2+ Goal Minus-Handicaps (`홈 -1/-2 핸디승`, `홈 +1/+2 핸디패`) where Proto LIVE took safe `일반 승·패`.
-       (B) Verified Favorite-Collapse Direct Winners (`일반 승·패`) where Proto LIVE took safe `+1 플핸` shield.
-     * Blocks fake minus-handicap jumps on shallow global Asian lines (`< 1.0` goal), heavy `+1` dog-shield boards,
-       peer elite heavyweight clashes (e.g. Barca vs Man City, Man Utd vs Leipzig, Villa vs PSG), and contested away trips
-       (e.g. Norwich at Blackburn, Wolves at QPR) so those stay cleanly in `프로토 LIVE 일반 승·패`.
-  2. Realistic Score-Grain Calibration (`2:0`, `3:1`, `3:0`, `3:2`, `2:1`, `1:1`, `2:2`):
-     * Reserves `BLOWOUT_ROUT` (`3:0`, `4:1`, `4:0`) strictly for true deep-handicap / `-1`-favored mismatches,
-       preventing inflated `4:0 / 0:4` badges on standard 1-goal or 2-goal matches.
-  3. Dedicated Pure-1X2 Causal Resolver for `승무패 14` (`_evaluate_toto14_slate`):
-     * Decouples Toto 14 from Proto LIVE's wide `+1 플핸` balance bucket (`BALANCED_CONTEST`): breaks even matchups
-       via 5-stage pitch tiebreakers (venue 득실, 유효슈팅/xG, 해외배당 흐름, 동기부여, 선발/로테이션, 맞대결) into `승` or `패`,
-       while preserving honest `무` singles strictly on genuine low-block / stalemate deadlocks.
+     * Selects ONLY verified 2+ goal minus-handicaps (where Proto LIVE took safe `일반 승·패`) and verified
+       favorite-collapse direct winners (where Proto LIVE took safe `+1 플핸` shield).
+  3. Realistic Score-Grain Calibration (Eliminating Defense-Blind `3:2 / 2:3` Spam):
+     * Requires BOTH defenses to genuinely concede (`eff_def_ga >= 1.38` each, zero solid/low-block defense,
+       real leaking-defense evidence, and non-Under market flow) before projecting `3:2 / 2:3 / 2:2` shootouts,
+       calibrating standard elite clashes to realistic `2:1 / 1:2 / 2:0 / 3:0 / 3:1` textures.
+  4. Dedicated Pure-1X2 Causal Resolver for `승무패 14` (`_evaluate_toto14_slate`).
 """
 from __future__ import annotations
 
@@ -31,7 +32,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from market_collector import analyze_betman_board, build_offered_options, parse_kst_timestamp
 
-ENGINE_VERSION: str = "DJ_PURE_CAUSAL_V29"
+ENGINE_VERSION: str = "DJ_PURE_CAUSAL_V30"
 
 
 # ---------------------------------------------------------------------------
@@ -199,7 +200,11 @@ def _interpret_team_evidence(side: str, team_ko: str, raw_prof: Dict[str, Any]) 
     style_low_block = "수비블록" in tactical_style or (
         ga_eff <= 0.90 and gf_eff <= 1.25 and (sot_against is None or sot_against <= 3.6)
     )
-    style_open_shootout = "맞불" in tactical_style or (avg_tot_5 >= 3.20) or ((v_gf_eff + v_ga_eff) >= 3.20)
+    # Open shootout requires BOTH strong attack AND porous defense (never labels a 3:0 shutout team as leaky shootout!)
+    style_open_shootout = bool(
+        "맞불" in tactical_style
+        or (eff_attack_gf >= 1.55 and eff_def_ga >= 1.45 and avg_tot_5 >= 3.25)
+    )
 
     lineup_compromised = bool(
         genuine_heavy_rot
@@ -230,13 +235,13 @@ def _interpret_team_evidence(side: str, team_ko: str, raw_prof: Dict[str, Any]) 
         or (
             not lineup_compromised
             and not ace_missing
-            and eff_attack_gf >= 1.55
+            and eff_attack_gf >= 1.50
             and (
-                (sot_for is not None and sot_for >= 4.9)
-                or (inside_for is not None and inside_for >= 8.2)
-                or (xg_for is not None and xg_for >= 1.60)
-                or scored_2plus_rate >= 0.48
-                or win_2plus_rate >= 0.35
+                (sot_for is not None and sot_for >= 4.8)
+                or (inside_for is not None and inside_for >= 8.0)
+                or (xg_for is not None and xg_for >= 1.55)
+                or scored_2plus_rate >= 0.45
+                or win_2plus_rate >= 0.33
             )
         )
     )
@@ -247,8 +252,8 @@ def _interpret_team_evidence(side: str, team_ko: str, raw_prof: Dict[str, Any]) 
     )
     toothless_attack = bool(
         failed_score_rate >= 0.45
-        or eff_attack_gf <= 0.82
-        or (sot_for is not None and sot_for <= 2.9 and eff_attack_gf <= 1.02)
+        or eff_attack_gf <= 0.85
+        or (sot_for is not None and sot_for <= 2.9 and eff_attack_gf <= 1.05)
         or (ace_missing and eff_attack_gf <= 1.05)
     )
     leaking_defense = bool(
@@ -257,9 +262,9 @@ def _interpret_team_evidence(side: str, team_ko: str, raw_prof: Dict[str, Any]) 
         or venue_conceded_2plus_rate >= 0.50
         or conceded_3plus_rate >= 0.25
         or loss_2plus_rate >= 0.33
-        or eff_def_ga >= 1.68
-        or v_ga_eff >= 1.75
-        or (sot_against is not None and sot_against >= 5.2 and eff_def_ga >= 1.45)
+        or eff_def_ga >= 1.65
+        or v_ga_eff >= 1.72
+        or (sot_against is not None and sot_against >= 5.2 and eff_def_ga >= 1.42)
         or (xg_against is not None and xg_against >= 1.65)
     )
     solid_defense = bool(
@@ -420,22 +425,40 @@ def _is_high_event_shootout(
     hp: Dict[str, Any],
     ap: Dict[str, Any],
     h2h: Dict[str, Any],
-    comp_cat: str,
     ov: Dict[str, Any],
+    board: Dict[str, Any],
 ) -> bool:
-    """Detect high-goal-volume shootout matchups (`3:2`, `4:2`, `2:2` potential)."""
+    """Detect genuine bilateral defense-leaking shootouts (`3:2`, `2:3`, `2:2` potential).
+
+    Never labels elite defensive clubs (`solid_defense` / `eff_def_ga <= 1.30`) as 5-goal `3:2` shootouts
+    merely because both teams score 2.0+ goals against weaker domestic clubs.
+    """
+    if hp["solid_defense"] or ap["solid_defense"] or hp["style_low_block"] or ap["style_low_block"]:
+        return False
+    if hp["toothless_attack"] or ap["toothless_attack"]:
+        return False
+    if board.get("tot_lean") == "under" or ov["tot_steam"] == "under":
+        return False
+
     combined_attack = hp["eff_attack_gf"] + ap["eff_attack_gf"]
-    combined_tot5 = 0.5 * (hp["avg_tot_5"] + ap["avg_tot_5"])
-    both_rotated_def = bool((hp["heavy_rotation"] or hp["moderate_rotation"]) and (ap["heavy_rotation"] or ap["moderate_rotation"]))
+    combined_def_leak = hp["eff_def_ga"] + ap["eff_def_ga"]
+    both_rotated_def = bool(
+        (hp["heavy_rotation"] or hp["moderate_rotation"])
+        and (ap["heavy_rotation"] or ap["moderate_rotation"])
+    )
+    if both_rotated_def and combined_attack >= 2.95 and combined_def_leak >= 2.65:
+        return True
+
+    both_concede_regularly = bool(hp["eff_def_ga"] >= 1.38 and ap["eff_def_ga"] >= 1.38)
+    if not both_concede_regularly:
+        return False
+
     h2h_goals = _fn(h2h.get("avg_goals"), 0.0)
     return bool(
         (hp["style_open_shootout"] and ap["style_open_shootout"])
-        or (combined_attack >= 3.35 and (hp["eff_def_ga"] >= 1.30 or ap["eff_def_ga"] >= 1.30))
-        or (combined_tot5 >= 3.35 and hp["scoring_resistance"] and ap["scoring_resistance"])
-        or (comp_cat == "CONTINENTAL" and combined_attack >= 3.05 and (hp["leaking_defense"] or ap["leaking_defense"]))
-        or (both_rotated_def and combined_attack >= 2.75)
-        or (h2h_goals >= 3.30 and _fn(h2h.get("btts_rate"), 0.0) >= 0.65)
-        or (ov["tot_steam"] == "over" and combined_attack >= 2.90)
+        or (combined_attack >= 3.25 and (hp["leaking_defense"] or ap["leaking_defense"]) and combined_def_leak >= 2.95)
+        or (combined_attack >= 3.30 and ov["tot_steam"] == "over")
+        or (h2h_goals >= 3.50 and _fn(h2h.get("btts_rate"), 0.0) >= 0.70 and combined_attack >= 3.10)
     )
 
 
@@ -443,7 +466,7 @@ def _inspect_board_minus1_polarity(
     options: Sequence[Dict[str, Any]],
     dom_side: str,
 ) -> Tuple[Optional[float], Optional[float]]:
-    """Return `(minus1_odd_for_dom, plus1_shield_odd_for_opp)` on Betman's primary ±1 handicap line."""
+    """Return `(minus1_odd_for_dom, plus1_shield_odd_for_opp)` on Betman's primary `±1` handicap line."""
     if dom_side not in ("home", "away"):
         return None, None
     opp_side = _opp_side(dom_side)
@@ -497,7 +520,7 @@ def _synthesize_5step_match(
     bm_steam_sides = [sd for sd, d in drift_1x2.items() if _fn(d, 0.0) <= -0.04]
     bm_rev_sides = [sd for sd, d in drift_1x2.items() if _fn(d, 0.0) >= 0.05]
 
-    shootout_env = _is_high_event_shootout(hp, ap, h2h, comp_cat, ov)
+    shootout_env = _is_high_event_shootout(hp, ap, h2h, ov, board)
 
     # Determine nominal market favorite (if any)
     if bm_oh > 1.0 and bm_oa > 1.0 and abs(bm_oh - bm_oa) >= 0.28:
@@ -693,7 +716,7 @@ def _synthesize_5step_match(
                 expected_score = "0:0" if ((hp["eff_attack_gf"] + ap["eff_attack_gf"]) <= 1.85 or env.get("bad_weather")) else "1:1"
             else:
                 score_grain = "BALANCED_CONTEST"
-                expected_score = "2:2" if (shootout_env or both_genuinely_rotated or (hp["leaking_defense"] and ap["leaking_defense"])) else "1:1"
+                expected_score = "2:2" if (shootout_env or both_genuinely_rotated) else "1:1"
 
     # Case B: Nominal Favorite Caught in Confirmed Genuine Rotation / Tactical / Reverse-Odds Trap
     elif fav_side in ("home", "away") and trap_signals:
@@ -736,41 +759,60 @@ def _synthesize_5step_match(
         opp_p = ap if dom_side == "home" else hp
         dom_tier_lead = tier_gap if dom_side == "home" else -tier_gap
 
-        # Stage-4 Handicap Board Polarity & Global Asian Handicap Line Verification:
-        # Never force a 2+ goal minus-handicap grain if global bookmakers set the main Asian line below 1 full goal (`-0.25/-0.5/-0.75`)
-        # or if Betman's own ±1 board heavily favors the opponent's `+1` shield (`minus1 - plus1 >= 1.05`)!
-        minus1_odd, plus1_odd = _inspect_board_minus1_polarity(options, dom_side)
-        dom_ah_depth: Optional[float] = None
-        if ov["ah_line"] is not None:
-            dom_ah_depth = -ov["ah_line"] if dom_side == "home" else ov["ah_line"]
+        bm_dom_odd = bm_oh if dom_side == "home" else bm_oa
+        ov_dom_odd = ov["oh"] if dom_side == "home" else ov["oa"]
 
-        board_rejects_2goal_margin = bool(
-            (dom_ah_depth is not None and dom_ah_depth < 0.95)
-            or (
-                minus1_odd is not None
-                and plus1_odd is not None
-                and (minus1_odd - plus1_odd) >= 1.05
-                and (dom_ah_depth is None or dom_ah_depth < 1.0)
-            )
+        # Stage-4 Betman `±1` Handicap Board Polarity Verification:
+        # Compare Betman's `-1` minus-handicap odd (`minus1_odd`) directly against the opponent's `+1` shield (`plus1_odd`).
+        minus1_odd, plus1_odd = _inspect_board_minus1_polarity(options, dom_side)
+        hcap_gap: Optional[float] = (
+            round(minus1_odd - plus1_odd, 3)
+            if (minus1_odd is not None and plus1_odd is not None)
+            else None
         )
-        minus_favored_on_hcap_board = bool(
-            (minus1_odd is not None and plus1_odd is not None and minus1_odd <= plus1_odd + 0.35)
-            or (dom_ah_depth is not None and dom_ah_depth >= 1.25)
-        )
-        true_deep_rout_board = bool(
-            (dom_side == "home" and regime == "DEEP_HOME_MINUS_OPEN")
-            or (dom_side == "away" and regime == "DEEP_AWAY_MINUS_OPEN")
-            or (minus1_odd is not None and plus1_odd is not None and minus1_odd <= plus1_odd - 0.35)
-            or (dom_ah_depth is not None and dom_ah_depth >= 1.50)
-        )
+
+        if hcap_gap is not None:
+            # True 3+ goal rout board ONLY when Betman prices `-1` clearly shorter than `+1` (`minus1_odd <= plus1_odd - 0.35`)
+            true_deep_rout_board = bool(hcap_gap <= -0.35)
+            minus_favored_on_hcap_board = bool(hcap_gap <= 0.30)
+
+            if dom_side == "home":
+                severe_away_collapse = bool(
+                    opp_p["leaking_defense"]
+                    and (
+                        opp_p["conceded_streak"] >= 4
+                        or (opp_p["conceded_2plus_rate"] >= 0.50 and opp_p["loss_2plus_rate"] >= 0.35)
+                    )
+                    and dom_p["dominant_firepower"]
+                )
+                board_supports_2goal_margin = bool(
+                    hcap_gap <= 0.45
+                    or (hcap_gap <= 0.85 and severe_away_collapse)
+                )
+            else:
+                # Away favorites face home-crowd resistance: Betman's `±1` board MUST NOT favor the Home `+1` shield!
+                board_supports_2goal_margin = bool(hcap_gap <= 0.25)
+        else:
+            # Fallback when `±1` handicap table is not attached (e.g. Toto 14-only or pre-handicap items)
+            if bm_dom_odd > 1.0:
+                true_deep_rout_board = bool(bm_dom_odd <= 1.30)
+                minus_favored_on_hcap_board = bool(bm_dom_odd <= (1.48 if dom_side == "home" else 1.38))
+                board_supports_2goal_margin = bool(bm_dom_odd <= (1.56 if dom_side == "home" else 1.44))
+            elif ov_dom_odd > 1.0:
+                true_deep_rout_board = bool(ov_dom_odd <= 1.38)
+                minus_favored_on_hcap_board = bool(ov_dom_odd <= (1.58 if dom_side == "home" else 1.48))
+                board_supports_2goal_margin = bool(ov_dom_odd <= (1.70 if dom_side == "home" else 1.56))
+            else:
+                true_deep_rout_board = bool(dom_tier_lead >= 0.24)
+                minus_favored_on_hcap_board = bool(dom_tier_lead >= 0.18)
+                board_supports_2goal_margin = bool(dom_tier_lead >= 0.18)
 
         eh_line_for_dom = -1.0 if dom_side == "home" else 1.0
         eh_dom_drop = _fn((ov["eh_drop"].get(eh_line_for_dom) or {}).get(dom_side), 0.0)
         sharp_margin_support = bool(
             dom_side in ov["ah_steam_sides"]
-            or (dom_ah_depth is not None and dom_ah_depth >= 1.25)
             or eh_dom_drop >= 0.035
-            or (dom_side in ov["steam_sides"] and dom_side in bm_steam_sides)
+            or (dom_side in ov["steam_sides"] and (dom_side in bm_steam_sides or minus_favored_on_hcap_board))
         )
 
         sot_gap = (dom_p["sot_for"] - opp_p["sot_for"]) if (dom_p["sot_for"] is not None and opp_p["sot_for"] is not None) else None
@@ -779,73 +821,60 @@ def _synthesize_5step_match(
 
         bilateral_overwhelm = bool(
             dom_tier_lead >= 0.15
-            or (sot_gap is not None and sot_gap >= 1.8)
-            or (box_gap is not None and box_gap >= 3.0)
-            or gd_gap >= 1.15
-            or (dom_p["win_2plus_rate"] >= 0.40 and opp_p["loss_2plus_rate"] >= 0.28)
+            or (sot_gap is not None and sot_gap >= 1.6)
+            or (box_gap is not None and box_gap >= 2.8)
+            or gd_gap >= 1.05
+            or (dom_p["win_2plus_rate"] >= 0.38 and opp_p["loss_2plus_rate"] >= 0.25)
         )
         opp_margin_vulnerable = bool(
             opp_p["leaking_defense"]
+            or opp_p["toothless_attack"]
             or opp_p["lineup_compromised"]
             or dom_tier_lead >= 0.15
-            or (opp_p["eff_def_ga"] >= 1.45 and (opp_p["conceded_2plus_rate"] >= 0.35 or opp_p["loss_2plus_rate"] >= 0.25))
-            or (opp_p["conceded_streak"] >= 3 and opp_p["eff_def_ga"] >= 1.35)
+            or (opp_p["eff_def_ga"] >= 1.40 and (opp_p["conceded_2plus_rate"] >= 0.35 or opp_p["loss_2plus_rate"] >= 0.25))
+            or (opp_p["conceded_streak"] >= 3 and opp_p["eff_def_ga"] >= 1.30)
         )
 
-        # Peer-tier resilient / elite heavyweight clash check (blocks rash minus-handicaps on Al-Hilal vs Al-Ain, Barca vs Man City, Man Utd vs Leipzig, Villa vs PSG!)
+        # Peer-tier resilient club check (e.g. Al-Hilal 1:0 Al-Ain: tight defense + real counter-scoring bite + non-rout board)
         opp_peer_resilient = bool(
-            dom_tier_lead < 0.14
-            and not opp_p["lineup_compromised"]
+            dom_tier_lead <= 0.10
             and not true_deep_rout_board
-            and (
-                (not opp_p["leaking_defense"] and opp_p["loss_2plus_rate"] <= 0.22 and opp_p["eff_def_ga"] <= 1.25)
-                or (
-                    opp_p["tier"] >= 0.76
-                    and (opp_p["dominant_firepower"] or (opp_p["steady_attack"] and opp_p["scoring_resistance"]))
-                    and (dom_ah_depth is None or dom_ah_depth < 1.25)
-                )
-            )
+            and not opp_p["lineup_compromised"]
+            and not opp_p["toothless_attack"]
+            and not opp_p["leaking_defense"]
+            and opp_p["scoring_resistance"]
+            and opp_p["loss_2plus_rate"] <= 0.20
+            and opp_p["eff_def_ga"] <= 1.15
+            and not sharp_margin_support
         )
 
-        # Away Minus-Handicap Discipline: away teams only pull away by 2+ goals when class gap or board+collapse gulf is unmistakable
-        away_margin_verified = True
-        if dom_side == "away":
-            away_margin_verified = bool(
-                dom_tier_lead >= 0.15
-                or (
-                    minus_favored_on_hcap_board
-                    and (opp_p["leaking_defense"] or opp_p["toothless_attack"] or opp_p["lineup_compromised"])
-                    and not dom_p["leaking_defense"]
-                )
-            )
-
-        dog_shield_board = regime in ("SINGLE_HOME_MINUS1_DOG_SHIELD", "BALANCED_MULTI_HCAP_DOG_SHIELD")
+        # Fragile favorite shootout check (e.g. Al-Qadsiah 3:2 Al-Shamal: favorite leaks >= 1.50 GA without explosive firepower against a non-leaking scorer)
         dom_fragile_shootout_risk = bool(
-            (dom_p["leaking_defense"] or dom_p["eff_def_ga"] >= 1.45)
+            (dom_p["leaking_defense"] or dom_p["eff_def_ga"] >= 1.50)
+            and not dom_p["explosive_firepower"]
             and opp_p["scoring_resistance"]
-            and opp_p["eff_attack_gf"] >= 1.20
-            and dom_tier_lead < 0.15
+            and opp_p["eff_attack_gf"] >= 1.25
+            and not opp_p["leaking_defense"]
+            and dom_tier_lead < 0.14
             and not true_deep_rout_board
-            and (dog_shield_board or not opp_p["leaking_defense"] or not sharp_margin_support)
         )
 
         can_project_2plus_margin = bool(
             not dom_p["lineup_compromised"]
             and dom_side not in ov["reverse_sides"]
-            and not board_rejects_2goal_margin
+            and board_supports_2goal_margin
             and not opp_peer_resilient
             and not dom_fragile_shootout_risk
-            and away_margin_verified
         )
 
         if (
             can_project_2plus_margin
             and true_deep_rout_board
             and (dom_p["explosive_firepower"] or dom_p["dominant_firepower"] or dom_tier_lead >= 0.18)
-            and (opp_margin_vulnerable or opp_p["toothless_attack"])
+            and (opp_margin_vulnerable or bilateral_overwhelm)
         ):
             score_grain = "BLOWOUT_ROUT"
-            extreme_rout = bool(dom_tier_lead >= 0.22 or (dom_ah_depth is not None and dom_ah_depth >= 1.75))
+            extreme_rout = bool(hcap_gap is not None and hcap_gap <= -1.10) or dom_tier_lead >= 0.24
             if opp_p["scoring_resistance"] and not opp_p["toothless_attack"] and dom_p["eff_def_ga"] >= 0.95:
                 expected_score = ("4:1" if dom_side == "home" else "1:4") if extreme_rout else ("3:1" if dom_side == "home" else "1:3")
             elif extreme_rout and dom_p["explosive_firepower"] and opp_p["conceded_3plus_rate"] >= 0.25:
@@ -857,12 +886,11 @@ def _synthesize_5step_match(
             and (
                 dom_p["explosive_firepower"]
                 or dom_p["dominant_firepower"]
-                or (dom_p["steady_attack"] and (sharp_margin_support or minus_favored_on_hcap_board))
-                or (dom_tier_lead >= 0.16 and not dom_p["toothless_attack"])
+                or (dom_p["steady_attack"] and (minus_favored_on_hcap_board or sharp_margin_support))
+                or (dom_tier_lead >= 0.15 and not dom_p["toothless_attack"])
             )
             and (
                 opp_margin_vulnerable
-                or opp_p["toothless_attack"]
                 or (bilateral_overwhelm and (minus_favored_on_hcap_board or sharp_margin_support))
             )
         ):
@@ -871,13 +899,13 @@ def _synthesize_5step_match(
                 expected_score = "2:0" if dom_side == "home" else "0:2"
             else:
                 score_grain = "FIREPOWER_2GOAL_WIN"
-                if shootout_env and dom_p["explosive_firepower"] and dom_p["eff_def_ga"] >= 1.30 and minus_favored_on_hcap_board:
+                if shootout_env and dom_p["explosive_firepower"] and minus_favored_on_hcap_board:
                     expected_score = "4:2" if dom_side == "home" else "2:4"
                 else:
                     expected_score = "3:1" if dom_side == "home" else "1:3"
         else:
             if opp_p["scoring_resistance"] and not opp_p["toothless_attack"]:
-                if shootout_env or dom_fragile_shootout_risk or (dom_p["eff_attack_gf"] >= 1.85 and opp_p["eff_attack_gf"] >= 1.45):
+                if shootout_env or (dom_fragile_shootout_risk and dom_p["eff_attack_gf"] >= 1.75):
                     score_grain = "HIGH_SCORING_1GOAL_WIN"
                     expected_score = "3:2" if dom_side == "home" else "2:3"
                 else:
@@ -1180,7 +1208,7 @@ def _compose_causal_reason_ko(
             clauses.append(f"{board.get('tot_intent_ko') or '기준점 흐름'}과 맞물린 {aligned_score} 결로 [{lbl} ({odd_txt})] 직결")
         elif grain == "BLOWOUT_ROUT":
             if is_manager and mk == "handicap":
-                clauses.append(f"프로토 단통 승을 넘어 다중 핸디캡 기준점과 화력 격차가 일치하는 {aligned_score} 대승 결로 [{lbl} ({odd_txt})] 승부처 직격")
+                clauses.append(f"프로토 일반 단통을 넘어 핸디캡 기준점과 화력 격차가 일치하는 {aligned_score} 대승 결로 [{lbl} ({odd_txt})] 승부처 직격")
             else:
                 clauses.append(f"확실한 {aligned_score} 대승 결에서 가장 순리대로 적중하는 [{lbl} ({odd_txt})] 정석 직결")
         elif grain in ("CLEAN_2GOAL_WIN", "FIREPOWER_2GOAL_WIN"):
@@ -1351,15 +1379,17 @@ def _evaluate_single_proto(
     ov = synth["ov"]
     regime = str(board.get("regime") or "")
     dom_tier_lead = synth["tier_gap"] if dom_side == "home" else -synth["tier_gap"]
+    minus1_odd, plus1_odd = _inspect_board_minus1_polarity(options, dom_side)
 
     if grain == "BLOWOUT_ROUT" and dom_side in ("home", "away"):
         deep_shutout_rout = bool(
             regime in ("DEEP_HOME_MINUS_OPEN", "DEEP_AWAY_MINUS_OPEN")
+            and minus1_odd is not None
+            and plus1_odd is not None
+            and (minus1_odd - plus1_odd) <= -1.25
             and dom_p["explosive_firepower"]
             and opp_p["toothless_attack"]
             and (opp_p["conceded_2plus_rate"] >= 0.50 or opp_p["conceded_streak"] >= 4 or dom_tier_lead >= 0.28)
-            and ov["ah_line"] is not None
-            and ((dom_side == "home" and ov["ah_line"] <= -2.0) or (dom_side == "away" and ov["ah_line"] >= 2.0))
         )
         if deep_shutout_rout:
             mgr_opt = _opt_minus_handicap(options, dom_side, prefer_deep=True) or _opt_minus_handicap(options, dom_side, prefer_deep=False)
@@ -1374,7 +1404,6 @@ def _evaluate_single_proto(
             mgr_role_ko = "화력 압도 2골차 완승 마핸" if grain == "FIREPOWER_2GOAL_WIN" else "무실점 제어 2골차 완승 마핸"
 
     elif grain == "FAV_BUBBLE_DIRECT_UPSET" and dom_side in ("home", "away"):
-        # Only escalate when Proto LIVE actually took the `+1 플핸` shield AND underdog winning punch is verified!
         if (
             proto_opt.get("market_key") == "handicap"
             and (dom_p["style_clinical_counter"] or dom_p["steady_attack"] or dom_p["dominant_firepower"])
@@ -1418,10 +1447,13 @@ def _evaluate_single_proto(
                 or (grain == "FAV_BUBBLE_DIRECT_UPSET" and synth["fav_side"] in ov["reverse_sides"])
             )
 
-            minus1_odd, plus1_odd = _inspect_board_minus1_polarity(options, dom_side)
-            hcap_board_favors_minus = bool(minus1_odd is not None and plus1_odd is not None and minus1_odd <= plus1_odd + 0.35)
+            hcap_board_favors_minus = bool(minus1_odd is not None and plus1_odd is not None and minus1_odd <= plus1_odd + 0.15)
+            polarity_strength = (
+                max(-1.0, min(2.0, plus1_odd - minus1_odd))
+                if (minus1_odd is not None and plus1_odd is not None)
+                else 0.0
+            )
 
-            # Rank VIP #1 & #2 strictly by Structural Margin Certainty (clear firepower mismatches first!)
             if grain == "BLOWOUT_ROUT" and mgr_opt["market_key"] == "handicap":
                 tactical_tier = 1
             elif grain in ("CLEAN_2GOAL_WIN", "FIREPOWER_2GOAL_WIN") and hcap_board_favors_minus:
@@ -1437,7 +1469,10 @@ def _evaluate_single_proto(
                 else 0.0
             )
             gd_gap_val = max(0.0, min(3.0, dom_p["opp_adj_gd"] - opp_p["opp_adj_gd"]))
-            dominance_strength = round(dom_tier_lead * 3.0 + sot_gap_val * 0.35 + gd_gap_val * 0.45, 3)
+            dominance_strength = round(
+                polarity_strength * 0.9 + dom_tier_lead * 2.5 + sot_gap_val * 0.35 + gd_gap_val * 0.40,
+                3,
+            )
 
             mgr_sort_key = (
                 tactical_tier,
@@ -1452,7 +1487,7 @@ def _evaluate_single_proto(
                 + (12.0 if both_shots_ok else 0.0)
                 + (8.0 if market_aligned else 0.0)
                 + (5.0 if xi_verified else (2.5 if xi_partial else 0.0))
-                + min(12.0, max(0.0, dominance_strength * 4.0)),
+                + min(14.0, max(0.0, dominance_strength * 3.5)),
                 2,
             )
 
@@ -1531,12 +1566,7 @@ def _resolve_toto14_pure_1x2_tiebreaker(
     away: str,
     synth: Dict[str, Any],
 ) -> Tuple[str, str, str, str]:
-    """Dedicated pure-1X2 resolver for `BALANCED_CONTEST` in `승무패 14` (where no `+1 플핸` shield exists).
-
-    Dissects venue 득실, 유효슈팅/xG, 해외배당 흐름, 동기부여, 선발/부상, 맞대결 to pick `승` or `패` when a real
-    pitch edge exists, reserving `무` strictly for genuine deadlocks!
-    Returns `(primary_mark, second_mark, adjusted_score, reason_ko)`.
-    """
+    """Dedicated pure-1X2 resolver for `BALANCED_CONTEST` in `승무패 14` (where no `+1 플핸` shield exists)."""
     hp = synth["hp"]
     ap = synth["ap"]
     ov = synth["ov"]
@@ -1553,7 +1583,6 @@ def _resolve_toto14_pure_1x2_tiebreaker(
     h_signals = 0
     a_signals = 0
 
-    # 1) Overseas & Betman 1X2 / AH lean
     if ("home" in ov["steam_sides"] or "home" in ov["ah_steam_sides"]) and "away" not in ov["steam_sides"]:
         h_signals += 2
         home_reasons.append(f"해외 배당 {home} 지지")
@@ -1575,7 +1604,6 @@ def _resolve_toto14_pure_1x2_tiebreaker(
             a_signals += 1
             away_reasons.append(f"원정 배당({bm_oa:.2f}) 우위")
 
-    # 2) Bilateral Shooting / xG creation
     if hp["sot_for"] is not None and ap["sot_for"] is not None and abs(hp["sot_for"] - ap["sot_for"]) >= 0.55:
         if hp["sot_for"] > ap["sot_for"]:
             h_signals += 1
@@ -1591,7 +1619,6 @@ def _resolve_toto14_pure_1x2_tiebreaker(
             a_signals += 1
             away_reasons.append("기대득점(xG) 창출 우위")
 
-    # 3) Venue Net Goal Diff & Opponent-Adjusted Form
     h_v_net = hp["v_gf"] - hp["v_ga"]
     a_v_net = ap["v_gf"] - ap["v_ga"]
     if (h_v_net - a_v_net) >= 0.30 or (hp["opp_adj_gd"] - ap["opp_adj_gd"]) >= 0.25:
@@ -1601,7 +1628,6 @@ def _resolve_toto14_pure_1x2_tiebreaker(
         a_signals += 1
         away_reasons.append(f"{away} 원정 공수득실 우위")
 
-    # 4) Lineup Integrity, Motivation & H2H
     if ap["lineup_compromised"] and not hp["lineup_compromised"]:
         h_signals += 2
         home_reasons.append(f"{away} 전력 이탈 공백")
@@ -1640,7 +1666,6 @@ def _resolve_toto14_pure_1x2_tiebreaker(
         det = " · ".join(away_reasons[:2]) or f"{away} 원정 결정력 우세"
         return "패", sec, sc, f"{det}({sc} 결) — 접전 우세 주력 [패]"
 
-    # Genuine Deadlock Draw (`무`)
     sc = "2:2" if shootout else "1:1"
     lean_sec = "승" if (h_signals > a_signals or synth["balance_lean_side"] == "home") else "패"
     return "무", lean_sec, sc, f"{home}·{away} 공수 지표 및 배당 균형 팽팽한 교착({sc} 결) — 주력 단통 [무]"
