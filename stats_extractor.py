@@ -118,6 +118,243 @@ def _table_exists(conn: Optional[sqlite3.Connection], table_name: str) -> bool:
         return False
 
 
+_CONTINENTAL_CLUB_LEAGUE_IDS = {
+    2, 3, 848, 17, 18, 13, 11, 16, 12, 15, 531, 541, 1083, 1139,
+}
+
+
+def classify_competition_type(league_id: Optional[int], league_name: str) -> str:
+    """Classify competition into `FRIENDLY`, `CONTINENTAL`, `NATIONAL_TEAM`, `DOMESTIC_CUP`, or `DOMESTIC_LEAGUE`."""
+    lid = _si(league_id, 0) or 0
+    raw = str(league_name or "").strip()
+    low = raw.casefold()
+    compact = re.sub(r"\s+", "", low)
+
+    if any(tok in low for tok in ("friendly", "friendlies", "친선", "연습경기")):
+        return "FRIENDLY"
+
+    if lid in _CONTINENTAL_CLUB_LEAGUE_IDS:
+        return "CONTINENTAL"
+    if any(
+        tok in low
+        for tok in (
+            "champions league",
+            "afc champions",
+            "europa league",
+            "conference league",
+            "libertadores",
+            "sudamericana",
+            "concacaf champions",
+            "caf champions",
+            "club world cup",
+            "uefa super cup",
+            "afc cup",
+            "챔피언스리그",
+            "챔피언스 리그",
+            "챔스",
+            "유로파",
+            "컨퍼런스리그",
+            "컨퍼런스 리그",
+            "리베르타도레스",
+            "수다메리카나",
+            "클럽월드컵",
+            "클럽 월드컵",
+        )
+    ) or re.search(r"(?:^|[^a-z])(acle|acl2|acl|ucl|uel|uecl)(?:$|[^a-z])", low):
+        return "CONTINENTAL"
+
+    if any(
+        tok in low
+        for tok in (
+            "world cup",
+            "월드컵",
+            "nations league",
+            "네이션스",
+            "asian cup",
+            "아시안컵",
+            "copa america",
+            "코파아메리카",
+            "코파 아메리카",
+            "uefa euro",
+            "euro qualification",
+            "유로예선",
+            "유로2",
+            "afcon",
+            "africa cup",
+            "아프리카네이션스",
+            "gold cup",
+            "골드컵",
+            "동아시안컵",
+            "국가대표",
+            "a매치",
+            "olympics",
+            "올림픽",
+        )
+    ):
+        return "NATIONAL_TEAM"
+
+    if "챔피언십" not in compact and "championship" not in low:
+        if any(
+            tok in low
+            for tok in (
+                "fa cup",
+                "fa컵",
+                "코리아컵",
+                "일왕배",
+                "천황배",
+                "emperor",
+                "국왕컵",
+                "코파 델 레이",
+                "코파델레이",
+                "copa del rey",
+                "coppa italia",
+                "코파이탈리아",
+                "코파 이탈리아",
+                "pokal",
+                "포칼",
+                "coupe",
+                "쿠프",
+                "carabao",
+                "카라바오",
+                "efl cup",
+                "efl컵",
+                "league cup",
+                "리그컵",
+                "연맹컵",
+                "르방컵",
+                "levain",
+                "super cup",
+                "슈퍼컵",
+                "supercopa",
+                "수페르코파",
+                "supercoppa",
+                "community shield",
+                "커뮤니티실드",
+                "trophy",
+                "트로피",
+                "taça",
+                "beker",
+                "kupa",
+                "puchar",
+                " cup",
+                "컵",
+            )
+        ):
+            return "DOMESTIC_CUP"
+
+    if is_cup_or_international(lid if lid > 0 else None, raw):
+        return "DOMESTIC_CUP"
+    return "DOMESTIC_LEAGUE"
+
+
+def _diagnose_genuine_rotation_reason(
+    *,
+    today_comp_cat: str,
+    next_comp_cat: str,
+    days_until_next: Optional[float],
+    rest_days: Optional[float],
+    inj_count: int,
+    key_injuries_count: int,
+    motivation: str,
+    is_new_manager: bool,
+    formation_changed: bool,
+    ppg3: Optional[float],
+) -> Tuple[str, str, str]:
+    """Return `(rotation_context, rotation_reason_ko, rotation_reason_short)` for genuine XI rotations (`>=3`)."""
+    if today_comp_cat == "FRIENDLY":
+        return (
+            "FRIENDLY_EXPERIMENT",
+            "친선경기 전력 점검 및 백업·신예 실험 로테이션",
+            "친선실험",
+        )
+
+    if today_comp_cat == "DOMESTIC_CUP":
+        if days_until_next is not None and days_until_next <= 5.0 and next_comp_cat in ("DOMESTIC_LEAGUE", "CONTINENTAL"):
+            nxt_lbl = "대륙컵" if next_comp_cat == "CONTINENTAL" else "정규리그"
+            return (
+                "DOMESTIC_CUP_ROTATION",
+                f"차기 {nxt_lbl}({days_until_next:.0f}일 뒤) 대비 컵대회 백업·서브 가동",
+                "컵대회안배",
+            )
+        return (
+            "DOMESTIC_CUP_ROTATION",
+            "컵대회 백업·서브 전력 가동 로테이션",
+            "컵대회로테",
+        )
+
+    if (
+        today_comp_cat == "DOMESTIC_LEAGUE"
+        and next_comp_cat in ("CONTINENTAL", "DOMESTIC_CUP")
+        and days_until_next is not None
+        and days_until_next <= 5.0
+    ):
+        if next_comp_cat == "CONTINENTAL":
+            return (
+                "LOOKAHEAD_CONTINENTAL",
+                f"차기 대륙컵({days_until_next:.0f}일 뒤) 대비 주전 체력 안배 로테이션",
+                "차기챔스안배",
+            )
+        return (
+            "LOOKAHEAD_CUP",
+            f"차기 컵대회({days_until_next:.0f}일 뒤) 병행 대비 체력 안배 로테이션",
+            "차기컵안배",
+        )
+
+    if today_comp_cat == "CONTINENTAL":
+        if days_until_next is not None and days_until_next <= 4.5:
+            return (
+                "CONTINENTAL_ROTATION",
+                f"주말 자국리그({days_until_next:.0f}일 뒤) 병행 대비 대륙컵 체력 안배",
+                "주말리그안배",
+            )
+        return (
+            "CONTINENTAL_ROTATION",
+            "대륙컵 일정 관리 및 스쿼드 이원화 로테이션",
+            "대륙컵안배",
+        )
+
+    if inj_count >= 3 or key_injuries_count >= 2:
+        return (
+            "INJURY_FORCED_ROTATION",
+            f"주축 부상·결장({max(inj_count, key_injuries_count)}명) 여파에 따른 선발 재편",
+            "부상결장여파",
+        )
+
+    if rest_days is not None and rest_days <= 3.8:
+        return (
+            "SHORT_REST_FATIGUE",
+            f"단기 과밀일정(휴식 {rest_days:.1f}일)에 따른 주전 체력 안배",
+            "과밀일정안배",
+        )
+
+    if days_until_next is not None and days_until_next <= 3.8:
+        return (
+            "CONGESTED_LOOKAHEAD",
+            f"주중·주말 연전({days_until_next:.1f}일 뒤 차기 일정) 대비 체력 분배",
+            "연전체력분배",
+        )
+
+    if motivation == "MIDTABLE":
+        return (
+            "LOW_STAKES_EXPERIMENT",
+            "순위 동기부여 약화 구간 백업·전술 점검 로테이션",
+            "동기약화실험",
+        )
+
+    if is_new_manager or formation_changed or (ppg3 is not None and ppg3 <= 0.75):
+        return (
+            "TACTICAL_SHAKEUP",
+            "최근 흐름 반전 및 전술 변화를 위한 선발 개편",
+            "전술쇄신개편",
+        )
+
+    return (
+        "SQUAD_ROTATION",
+        "주전 체력 관리 및 스쿼드 운용 로테이션",
+        "스쿼드로테",
+    )
+
+
 class RuntimeCacheStore:
     """Clean v22 indexed cache reader/writer over `dj_v22_cache.db` (zero legacy DB/table reuse)."""
 
@@ -849,6 +1086,7 @@ def _normalize_recent_fixture_list(raw_list: Any, before_ts: Optional[float] = N
             "away_goals": goals[1],
             "league_id": _si(lg_blk.get("id")),
             "league_name": str(lg_blk.get("name") or ""),
+            "comp_category": classify_competition_type(_si(lg_blk.get("id")), str(lg_blk.get("name") or "")),
             "season": _si(lg_blk.get("season")),
         })
 
@@ -965,8 +1203,10 @@ def build_team_deep_profile(
     store: RuntimeCacheStore,
     client: Optional[ApiSportsClient] = None,
 ) -> Dict[str, Any]:
-    """Build complete, zero-fake-default team profile directly from fresh v22 match/stat/lineup data."""
+    """Build complete, zero-fake-default team profile with competition-aware lineup & rotation diagnosis."""
     tid = _si(team_id, 0) or 0
+    today_comp_cat = classify_competition_type(league_id, league_name)
+
     fx_raw: Any = None
     if tid > 0:
         fx_raw = store.get_general(f"recent_fixtures_v22_{tid}", max_age_hours=24.0)
@@ -991,6 +1231,7 @@ def build_team_deep_profile(
     last10 = matches[:10]
     last5 = matches[:5]
     last3 = matches[:3]
+    last_match_comp_cat = str(last10[0].get("comp_category") or "") if last10 else ""
     form_chars: List[str] = []
     gf_list: List[int] = []
     ga_list: List[int] = []
@@ -1008,6 +1249,8 @@ def build_team_deep_profile(
     loss_2plus = 0
     scored_2plus = 0
     conceded_2plus = 0
+    scored_3plus = 0
+    conceded_3plus = 0
     btts_games = 0
     one_goal_games = 0
     clean_sheets = 0
@@ -1051,6 +1294,10 @@ def build_team_deep_profile(
             scored_2plus += 1
         if ga >= 2:
             conceded_2plus += 1
+        if gf >= 3:
+            scored_3plus += 1
+        if ga >= 3:
+            conceded_3plus += 1
         if gf > 0 and ga > 0:
             btts_games += 1
         if gf - ga >= 2:
@@ -1071,6 +1318,7 @@ def build_team_deep_profile(
     gf5 = round(sum(gf_list[:5]) / n5, 2) if n5 > 0 else None
     ga5 = round(sum(ga_list[:5]) / n5, 2) if n5 > 0 else None
     ppg5 = round(sum(pts_list[:5]) / n5, 2) if n5 > 0 else None
+    avg_total_goals_5 = round((sum(gf_list[:5]) + sum(ga_list[:5])) / n5, 2) if n5 > 0 else None
     gf10 = round(sum(gf_list) / n10, 2) if n10 > 0 else gf5
     ga10 = round(sum(ga_list) / n10, 2) if n10 > 0 else ga5
     ppg10 = round(sum(pts_list) / n10, 2) if n10 > 0 else ppg5
@@ -1090,13 +1338,11 @@ def build_team_deep_profile(
     venue_win_rate = round(sum(1 for p in v_slice_pts if p == 3) / nv, 2) if nv > 0 else None
     venue_unbeaten_rate = round(sum(1 for p in v_slice_pts if p >= 1) / nv, 2) if nv > 0 else None
 
-    # 2) Detailed Match Shooting, Defensive Allowance, Formations & Past Starters per Recent Match
+    # 2) Detailed Match Shooting & Defensive Allowance per Recent Match (`last10[:7]`)
     per_match_stats: List[Dict[str, Any]] = []
-    formations_seq: List[Tuple[str, int, int, Optional[float]]] = []
-    starter_appearances: Dict[str, Dict[str, Any]] = {}
-    past_lineup_samples = 0
+    own_sot_by_fid: Dict[int, Optional[float]] = {}
 
-    for m_idx, m in enumerate(last10[:7]):
+    for m in last10[:7]:
         fid = m["fixture_id"]
         if fid <= 0:
             continue
@@ -1130,32 +1376,121 @@ def build_team_deep_profile(
 
         if own_st:
             per_match_stats.append({"fid": fid, "gf": gf, "ga": ga, "own": own_st, "opp": opp_st})
+            own_sot_by_fid[fid] = own_st.get("sot")
 
-        lu_past = store.get_general(f"lineups_v22_detailed_{fid}")
-        if lu_past is None:
-            lu_past = store.get_request_cached("/fixtures/lineups", {"fixture": fid})
-            if isinstance(lu_past, list):
-                store.set_general(f"lineups_v22_detailed_{fid}", lu_past)
-        if lu_past is None and m_idx < 5 and past_lineup_samples < 4 and client is not None and client.allow_network and tid > 0:
-            fetched_lu_past = client.request("/fixtures/lineups", {"fixture": fid}, purpose="analysis", ttl_override=86400 * 7)
+    # 2-B) Competition-Aware Past Lineup Sampling across `last10` (max 4 network calls, prioritizing same competition!)
+    lineup_by_idx: Dict[int, Tuple[str, List[Dict[str, str]]]] = {}
+    if tid > 0 and last10:
+        uncached_candidates: List[Tuple[int, int]] = []
+        for idx_m, m in enumerate(last10):
+            fid = m["fixture_id"]
+            if fid <= 0:
+                continue
+            lu_cached = store.get_general(f"lineups_v22_detailed_{fid}")
+            if lu_cached is None:
+                lu_cached = store.get_request_cached("/fixtures/lineups", {"fixture": fid})
+                if isinstance(lu_cached, list):
+                    store.set_general(f"lineups_v22_detailed_{fid}", lu_cached)
+            if lu_cached is not None:
+                fmt_c, sxi_c = _extract_past_lineup_team_detail(lu_cached, tid)
+                if fmt_c or sxi_c:
+                    lineup_by_idx[idx_m] = (fmt_c, sxi_c)
+                continue
+
+            m_cat = str(m.get("comp_category") or "DOMESTIC_LEAGUE")
+            same_lid = bool(league_id and m.get("league_id") == league_id)
+            same_cat = m_cat == today_comp_cat
+            if m_cat == "FRIENDLY" and today_comp_cat != "FRIENDLY":
+                prio = 4
+            elif same_lid or (same_cat and today_comp_cat in ("CONTINENTAL", "DOMESTIC_LEAGUE", "NATIONAL_TEAM")):
+                prio = 0
+            elif idx_m == 0 and m_cat != "FRIENDLY":
+                prio = 1
+            elif m_cat in ("DOMESTIC_LEAGUE", "CONTINENTAL", "NATIONAL_TEAM"):
+                prio = 2
+            else:
+                prio = 3
+            uncached_candidates.append((prio, idx_m))
+
+        uncached_candidates.sort(key=lambda pair: (pair[0], pair[1]))
+        net_lineup_fetches = 0
+        for prio, idx_m in uncached_candidates:
+            if prio >= 4:
+                continue
+            if len(lineup_by_idx) >= 6 or net_lineup_fetches >= 4:
+                break
+            if client is None or not client.allow_network:
+                break
+            fid = last10[idx_m]["fixture_id"]
+            fetched_lu_past = client.request(
+                "/fixtures/lineups",
+                {"fixture": fid},
+                purpose="analysis",
+                ttl_override=86400 * 7,
+            )
+            net_lineup_fetches += 1
             if isinstance(fetched_lu_past, list):
-                lu_past = fetched_lu_past
                 store.set_general(f"lineups_v22_detailed_{fid}", fetched_lu_past)
+                fmt_f, sxi_f = _extract_past_lineup_team_detail(fetched_lu_past, tid)
+                if fmt_f or sxi_f:
+                    lineup_by_idx[idx_m] = (fmt_f, sxi_f)
 
-        fmt_m, sxi_m = _extract_past_lineup_team_detail(lu_past, tid)
-        if fmt_m:
-            formations_seq.append((fmt_m, gf, ga, own_st.get("sot")))
+    formations_seq: List[Tuple[str, int, int, Optional[float]]] = []
+    starter_appearances: Dict[str, Dict[str, Any]] = {}
+    past_lineup_samples = 0
+    same_comp_samples = 0
+    last_match_xi_norms: set[str] = set()
+
+    for idx_m in sorted(lineup_by_idx.keys()):
+        m = last10[idx_m]
+        m_cat = str(m.get("comp_category") or "DOMESTIC_LEAGUE")
+        is_h = tid > 0 and m["home_id"] == tid
+        gf = m["home_goals"] if is_h else m["away_goals"]
+        ga = m["away_goals"] if is_h else m["home_goals"]
+        fmt_m, sxi_m = lineup_by_idx[idx_m]
+
+        if fmt_m and (m_cat != "FRIENDLY" or today_comp_cat == "FRIENDLY"):
+            formations_seq.append((fmt_m, gf, ga, own_sot_by_fid.get(m["fixture_id"])))
+
         if len(sxi_m) >= 11:
+            if idx_m == 0:
+                last_match_xi_norms = {_norm_player_name(p["name"]) for p in sxi_m if _norm_player_name(p["name"])}
+            if m_cat == "FRIENDLY" and today_comp_cat != "FRIENDLY":
+                continue
+
+            is_same_comp = bool((league_id and m.get("league_id") == league_id) or (m_cat == today_comp_cat))
+            if today_comp_cat == "FRIENDLY":
+                w_start = 1.0
+            elif is_same_comp and today_comp_cat in ("CONTINENTAL", "DOMESTIC_LEAGUE", "NATIONAL_TEAM"):
+                w_start = 1.35
+            elif m_cat in ("DOMESTIC_LEAGUE", "CONTINENTAL", "NATIONAL_TEAM"):
+                w_start = 1.0
+            else:
+                w_start = 0.55
+
             past_lineup_samples += 1
+            if is_same_comp:
+                same_comp_samples += 1
+
             for pl_it in sxi_m:
                 p_norm = _norm_player_name(pl_it["name"])
                 if not p_norm:
                     continue
                 slot_p = starter_appearances.setdefault(
                     p_norm,
-                    {"name": pl_it["name"], "pos": pl_it.get("pos") or "", "starts": 0, "fwd_starts": 0},
+                    {
+                        "name": pl_it["name"],
+                        "pos": pl_it.get("pos") or "",
+                        "starts": 0,
+                        "weighted_starts": 0.0,
+                        "same_comp_starts": 0,
+                        "fwd_starts": 0,
+                    },
                 )
                 slot_p["starts"] += 1
+                slot_p["weighted_starts"] = round(slot_p["weighted_starts"] + w_start, 3)
+                if is_same_comp:
+                    slot_p["same_comp_starts"] += 1
                 if pl_it.get("pos") == "F":
                     slot_p["fwd_starts"] += 1
                 if not slot_p["pos"] and pl_it.get("pos"):
@@ -1258,7 +1593,7 @@ def build_team_deep_profile(
     else:
         tactical_style = "일반운영형"
 
-    # 4) Rest Days, Next Match Lookahead (including Cup/Continental lookahead!) & Standings Motivation
+    # 4) Rest Days, Next Match Lookahead (including exact next competition category!) & Standings Motivation
     rest_days: Optional[float] = None
     if kickoff_ts and matches and matches[0]["timestamp"] > 0:
         diff_d = (kickoff_ts - matches[0]["timestamp"]) / 86400.0
@@ -1267,6 +1602,8 @@ def build_team_deep_profile(
 
     days_until_next: Optional[float] = None
     next_is_cup_or_intl = False
+    next_league_name = ""
+    next_comp_cat = ""
     if tid > 0 and kickoff_ts and kickoff_ts > time.time() - 7200:
         nf_rows = store.get_general(f"next_fixtures_v22_{tid}", max_age_hours=18.0)
         if nf_rows is None:
@@ -1294,7 +1631,10 @@ def build_team_deep_profile(
                 if 0.5 < diff_nxt < 30.0:
                     days_until_next = round(diff_nxt, 1)
                     n_lg = nxt_obj.get("league") or {}
-                    next_is_cup_or_intl = is_cup_or_international(_si(n_lg.get("id")), str(n_lg.get("name") or ""))
+                    n_lid = _si(n_lg.get("id"))
+                    next_league_name = str(n_lg.get("name") or "").strip()
+                    next_comp_cat = classify_competition_type(n_lid, next_league_name)
+                    next_is_cup_or_intl = is_cup_or_international(n_lid, next_league_name)
 
     st_rank = _si((standings_side or {}).get("rank"))
     st_total = _si((standings_side or {}).get("total_teams")) or 20
@@ -1310,23 +1650,48 @@ def build_team_deep_profile(
         elif st_total >= 16 and 8 <= st_rank <= st_total - 5 and not st_desc:
             motivation = "MIDTABLE"
 
-    # 5) Core Best-11 Synthesis, Injuries (Confirmed Missing vs Minor Questionable) & Confirmed XI Rotation
+    # 5) Competition-Aware Core Best-11 Synthesis, Injuries & Confirmed XI Rotation Reason Diagnosis
     pxi: Dict[str, Any] = {}
+    pxi_key = f"predicted_core_xi_v22_{tid}_{today_comp_cat}"
     if tid > 0:
-        pxi = store.get_general(f"predicted_core_xi_v22_{tid}", max_age_hours=48.0) or {}
+        pxi = (
+            store.get_general(pxi_key, max_age_hours=48.0)
+            or store.get_general(f"predicted_core_xi_v22_{tid}", max_age_hours=48.0)
+            or {}
+        )
 
     if past_lineup_samples >= 2 and len(starter_appearances) >= 11:
         ranked_starters = sorted(
             starter_appearances.values(),
-            key=lambda it: (it["starts"], it["fwd_starts"]),
+            key=lambda it: (it["weighted_starts"], it["same_comp_starts"], it["starts"], it["fwd_starts"]),
             reverse=True,
         )
-        synth_core_11 = [{"name": it["name"], "pos": it["pos"], "starts": it["starts"]} for it in ranked_starters[:11]]
-        fwd_cands = [it for it in ranked_starters[:11] if it["fwd_starts"] >= max(1, past_lineup_samples // 2)]
+        synth_core_11 = [
+            {
+                "name": it["name"],
+                "pos": it["pos"],
+                "starts": it["starts"],
+                "same_comp_starts": it["same_comp_starts"],
+            }
+            for it in ranked_starters[:11]
+        ]
+        min_sc = max(1, (same_comp_samples + 1) // 2) if same_comp_samples >= 1 else 99
+        same_comp_regulars = [
+            it["name"]
+            for it in ranked_starters
+            if it["same_comp_starts"] >= min_sc
+        ][:16]
+        fwd_cands = [it for it in ranked_starters[:13] if it["fwd_starts"] >= max(1, past_lineup_samples // 2)]
         synth_ace = {"name": fwd_cands[0]["name"]} if fwd_cands else {}
-        pxi = {"core_11": synth_core_11, "ace_striker": synth_ace, "sample_matches": past_lineup_samples}
+        pxi = {
+            "core_11": synth_core_11,
+            "same_comp_regulars": same_comp_regulars,
+            "same_comp_samples": same_comp_samples,
+            "ace_striker": synth_ace,
+            "sample_matches": past_lineup_samples,
+        }
         if tid > 0:
-            store.set_general(f"predicted_core_xi_v22_{tid}", pxi)
+            store.set_general(pxi_key, pxi)
 
     core_11_raw = pxi.get("core_11") or []
     core_norms = {
@@ -1334,6 +1699,12 @@ def build_team_deep_profile(
         for p in core_11_raw
         if _norm_player_name(p.get("name") if isinstance(p, dict) else p)
     }
+    same_comp_norms = {
+        _norm_player_name(nm)
+        for nm in (pxi.get("same_comp_regulars") or [])
+        if _norm_player_name(nm)
+    }
+    pxi_same_samples = _si(pxi.get("same_comp_samples"), same_comp_samples) or 0
     ace_info = pxi.get("ace_striker") if isinstance(pxi.get("ace_striker"), dict) else {}
     ace_name = str(ace_info.get("name") or "").strip()
     ace_norm = _norm_player_name(ace_name)
@@ -1381,19 +1752,79 @@ def build_team_deep_profile(
             confirmed_xi = True
 
     rotation_count: Optional[int] = None
+    raw_lineup_diff: Optional[int] = None
     heavy_rotation = False
     moderate_rotation = False
     ace_starting: Optional[bool] = None
+    rotation_context = "PREDICTED_XI"
+    rotation_reason_ko = ""
+    rotation_reason_short = ""
+
     if confirmed_xi:
         starter_norms = {_norm_player_name(nm) for nm in starters_list if _norm_player_name(nm)}
-        if len(core_norms) >= 8:
-            overlap = len(starter_norms & core_norms)
-            rotation_count = max(0, 11 - overlap)
-            heavy_rotation = rotation_count >= 5
-            moderate_rotation = 3 <= rotation_count <= 4
         if ace_norm:
             ace_starting = ace_norm in starter_norms
             ace_missing = not ace_starting
+
+        if len(last_match_xi_norms) >= 11:
+            raw_lineup_diff = max(0, 11 - len(starter_norms & last_match_xi_norms))
+
+        if len(core_norms) >= 8:
+            raw_core_diff = max(0, 11 - len(starter_norms & core_norms))
+            if raw_lineup_diff is None:
+                raw_lineup_diff = raw_core_diff
+
+            # For Continental / National Team matches, dual-squad regulars who start in that competition
+            # are legitimate first-choice starters, NOT weakened backups!
+            if today_comp_cat in ("CONTINENTAL", "NATIONAL_TEAM") and same_comp_norms:
+                valid_first_choice_norms = core_norms | same_comp_norms
+                eff_rot = max(0, 11 - len(starter_norms & valid_first_choice_norms))
+            elif (
+                today_comp_cat == "CONTINENTAL"
+                and pxi_same_samples == 0
+                and last_match_comp_cat in ("DOMESTIC_LEAGUE", "DOMESTIC_CUP")
+                and not ace_missing
+                and (last_match_comp_cat == "DOMESTIC_CUP" or (rest_days is not None and rest_days >= 9.0))
+            ):
+                eff_rot = min(raw_core_diff, 2)
+            else:
+                eff_rot = raw_core_diff
+
+            rotation_count = eff_rot
+            if today_comp_cat == "CONTINENTAL" and max(raw_core_diff, raw_lineup_diff or 0) >= 3 and eff_rot <= 2:
+                rotation_context = "CONTINENTAL_SQUAD_SPLIT"
+                rotation_reason_ko = "대륙컵·자국리그 선발 이원화(외국인 쿼터·챔스 주력 가동)"
+                rotation_reason_short = "챔스주력가동"
+                heavy_rotation = False
+                moderate_rotation = False
+            elif (raw_lineup_diff or 0) >= 4 and eff_rot <= 2:
+                rotation_context = "MAIN_XI_RETURN"
+                rotation_reason_ko = "직전 컵대회·로테이션 이후 주전 베스트11 복귀"
+                rotation_reason_short = "주전복귀"
+                heavy_rotation = False
+                moderate_rotation = False
+            elif eff_rot >= 3:
+                heavy_rotation = eff_rot >= 5
+                moderate_rotation = 3 <= eff_rot <= 4
+                rotation_context, rotation_reason_ko, rotation_reason_short = _diagnose_genuine_rotation_reason(
+                    today_comp_cat=today_comp_cat,
+                    next_comp_cat=next_comp_cat,
+                    days_until_next=days_until_next,
+                    rest_days=rest_days,
+                    inj_count=inj_count,
+                    key_injuries_count=key_injuries_count,
+                    motivation=motivation,
+                    is_new_manager=is_new_manager,
+                    formation_changed=formation_changed,
+                    ppg3=ppg3,
+                )
+            else:
+                rotation_context = "MAIN_XI_ACTIVE"
+                rotation_reason_ko = "주전 베스트11 정상 가동"
+                rotation_reason_short = "주전정상"
+        else:
+            rotation_context = "CONFIRMED_NO_BASELINE"
+
         if confirmed_formation and recent_formation and confirmed_formation != recent_formation:
             formation_changed = True
             tactical_shift_note = f"당일선발 전술변화({recent_formation}→{confirmed_formation})"
@@ -1403,6 +1834,8 @@ def build_team_deep_profile(
     return {
         "team_id": tid or None,
         "name": local_name,
+        "comp_category": today_comp_cat,
+        "last_match_comp_category": last_match_comp_cat,
         "tier": round(own_tier, 3),
         "matches_collected": n10,
         "stat_matches_collected": stat_sample_count,
@@ -1413,6 +1846,7 @@ def build_team_deep_profile(
         "gf5": gf5,
         "ga5": ga5,
         "ppg5": ppg5,
+        "avg_total_goals_5": avg_total_goals_5,
         "gf10": gf10,
         "ga10": ga10,
         "ppg10": ppg10,
@@ -1435,6 +1869,8 @@ def build_team_deep_profile(
         "failed_to_score_rate": round(failed_to_score / n10, 2) if n10 > 0 else None,
         "scored_2plus_rate": round(scored_2plus / n10, 2) if n10 > 0 else None,
         "conceded_2plus_rate": round(conceded_2plus / n10, 2) if n10 > 0 else None,
+        "scored_3plus_rate": round(scored_3plus / n10, 2) if n10 > 0 else None,
+        "conceded_3plus_rate": round(conceded_3plus / n10, 2) if n10 > 0 else None,
         "btts_rate": round(btts_games / n10, 2) if n10 > 0 else None,
         "win_2plus_rate": round(win_2plus / n10, 2) if n10 > 0 else None,
         "loss_2plus_rate": round(loss_2plus / n10, 2) if n10 > 0 else None,
@@ -1470,6 +1906,8 @@ def build_team_deep_profile(
         "days_until_next": days_until_next,
         "tight_next_schedule": bool(days_until_next is not None and days_until_next <= 4.0),
         "next_is_cup_or_intl": next_is_cup_or_intl,
+        "next_league_name": next_league_name,
+        "next_comp_category": next_comp_cat,
         "rank": st_rank,
         "total_teams": st_total if st_rank else None,
         "points": st_pts,
@@ -1485,8 +1923,12 @@ def build_team_deep_profile(
         "core_11_ready": len(core_norms) >= 8,
         "confirmed_xi": confirmed_xi,
         "rotation_count": rotation_count,
+        "raw_lineup_diff": raw_lineup_diff,
         "moderate_rotation": moderate_rotation,
         "heavy_rotation": heavy_rotation,
+        "rotation_context": rotation_context,
+        "rotation_reason_ko": rotation_reason_ko,
+        "rotation_reason_short": rotation_reason_short,
         "ace_starting": ace_starting,
     }
 
@@ -1975,7 +2417,8 @@ def extract_match_dossier(
         home_ko = str(match.get("home") or "").strip()
         away_ko = str(match.get("away") or "").strip()
         league_ko = str(match.get("league") or "축구").strip()
-        is_cup_intl = is_cup_or_international(lid, league_ko)
+        comp_category = classify_competition_type(lid, league_ko)
+        is_cup_intl = comp_category != "DOMESTIC_LEAGUE" or is_cup_or_international(lid, league_ko)
 
         home_st, away_st = _resolve_standings_pair(
             lid, season, hid, aid, is_cup_intl, st, client=eff_client
@@ -2182,16 +2625,24 @@ def extract_match_dossier(
         if lineup_confirmed or partial_lineup:
             lu_badge = "✅ 확정 선발 반영" if lineup_confirmed else "✅ 선발 명단 반영"
             rot_sides = []
-            if home_prof["heavy_rotation"]:
-                rot_sides.append(f"{home_ko} 대거로테이션({home_prof['rotation_count']}명)")
-            elif home_prof["moderate_rotation"]:
-                rot_sides.append(f"{home_ko} 부분로테이션({home_prof['rotation_count']}명)")
-            if away_prof["heavy_rotation"]:
-                rot_sides.append(f"{away_ko} 대거로테이션({away_prof['rotation_count']}명)")
-            elif away_prof["moderate_rotation"]:
-                rot_sides.append(f"{away_ko} 부분로테이션({away_prof['rotation_count']}명)")
+            for tm_nm, prof_s in ((home_ko, home_prof), (away_ko, away_prof)):
+                r_tag = f"·{prof_s['rotation_reason_short']}" if prof_s.get("rotation_reason_short") else ""
+                if prof_s["heavy_rotation"]:
+                    rot_sides.append(f"{tm_nm} 대거로테이션({prof_s['rotation_count']}명{r_tag})")
+                elif prof_s["moderate_rotation"]:
+                    rot_sides.append(f"{tm_nm} 부분로테이션({prof_s['rotation_count']}명{r_tag})")
             if rot_sides:
                 lu_badge = f"⚠️ 확정 선발 · {'/'.join(rot_sides)}"
+            elif (
+                home_prof.get("rotation_context") == "CONTINENTAL_SQUAD_SPLIT"
+                or away_prof.get("rotation_context") == "CONTINENTAL_SQUAD_SPLIT"
+            ):
+                lu_badge = "✅ 확정 선발 · 대륙컵 이원화 주력 가동"
+            elif (
+                home_prof.get("rotation_context") == "MAIN_XI_RETURN"
+                or away_prof.get("rotation_context") == "MAIN_XI_RETURN"
+            ):
+                lu_badge = "✅ 확정 선발 · 주전 베스트11 복귀"
         elif data_state == "DATA_PENDING":
             lu_badge = "🔍 분석자료 수집 중"
         else:
@@ -2204,6 +2655,7 @@ def extract_match_dossier(
             "away_ko": away_ko,
             "league_ko": league_ko,
             "league_id": lid,
+            "comp_category": comp_category,
             "season": season,
             "is_cup_or_intl": is_cup_intl,
             "kickoff_ts": kts,
