@@ -596,13 +596,14 @@ class ApiSportsClient:
         *,
         purpose: str = "analysis",
         ttl_override: Optional[int] = None,
+        empty_ttl_override: Optional[int] = None,
     ) -> Optional[List[Any]]:
         norm_path = "/" + str(path).lstrip("/")
         clean_params = {k: v for k, v in (params or {}).items() if v is not None and v != ""}
         req_key = json.dumps([norm_path, clean_params], sort_keys=True, ensure_ascii=True)
         now_ts = time.time()
 
-        # 1) Check unexpired `request_cache` (preserving empty `[]` responses without re-fetching!)
+        # 1) Check unexpired `request_cache` (preserving empty `[]` responses within cooldown; self-heals old 7d empty locks on <48h matches)
         if self.runtime_db.is_file():
             try:
                 with connect_sqlite(self.runtime_db, readonly=True) as rconn:
@@ -611,11 +612,25 @@ class ApiSportsClient:
                             "SELECT body, expires FROM request_cache WHERE key = ? LIMIT 1",
                             (req_key,),
                         ).fetchone()
-                        if row and row["body"] and float(row["expires"] or 0.0) > now_ts:
+                        exp_ts = float(row["expires"] or 0.0) if row else 0.0
+                        if row and row["body"] and exp_ts > now_ts:
                             body = _json_loads(row["body"])
                             if isinstance(body, dict) and not body.get("errors"):
                                 resp_rows = body.get("response")
-                                return resp_rows if isinstance(resp_rows, list) else []
+                                clean_resp = resp_rows if isinstance(resp_rows, list) else []
+                                if (
+                                    not clean_resp
+                                    and self.allow_network
+                                    and empty_ttl_override is not None
+                                    and ttl_override is not None
+                                    and ttl_override > empty_ttl_override
+                                    and (exp_ts - now_ts) > empty_ttl_override
+                                    and (ttl_override - (exp_ts - now_ts)) >= empty_ttl_override
+                                ):
+                                    # Old 7-day empty entry has aged past `empty_ttl_override` (6h): allow one fresh re-probe
+                                    pass
+                                else:
+                                    return clean_resp
             except Exception:
                 pass
 
@@ -667,7 +682,11 @@ class ApiSportsClient:
             rows = payload.get("response")
             if not isinstance(rows, list):
                 rows = []
-            ttl = ttl_override if ttl_override is not None else self._default_ttl_sec(norm_path, clean_params, rows)
+            is_empty_rows = isinstance(rows, list) and not rows
+            if is_empty_rows and empty_ttl_override is not None:
+                ttl = empty_ttl_override
+            else:
+                ttl = ttl_override if ttl_override is not None else self._default_ttl_sec(norm_path, clean_params, rows)
 
             try:
                 with connect_sqlite(self.runtime_db, readonly=False) as wconn:
@@ -1097,8 +1116,11 @@ def _normalize_recent_fixture_list(raw_list: Any, before_ts: Optional[float] = N
 def _parse_stat_array(stat_items: Sequence[Dict[str, Any]]) -> Dict[str, float]:
     key_map = {
         "shots on goal": "sot",
+        "shots on target": "sot",
         "shots insidebox": "insidebox",
+        "shots inside box": "insidebox",
         "shots outsidebox": "outsidebox",
+        "shots outside box": "outsidebox",
         "total shots": "total_shots",
         "blocked shots": "blocked_shots",
         "expected_goals": "xg",
@@ -1124,6 +1146,16 @@ def _parse_stat_array(stat_items: Sequence[Dict[str, Any]]) -> Dict[str, float]:
         fv = _sf(s.get("value"))
         if fv is not None and fv >= 0.0:
             parsed[mk] = fv
+
+    tot_sh = parsed.get("total_shots", 0.0)
+    sot_sh = parsed.get("sot", 0.0)
+    # Strip untracked `0.00` xG placeholders when real shots were taken (every real shot has xG > 0)
+    if parsed.get("xg") == 0.0 and (tot_sh > 0.0 or sot_sh > 0.0):
+        parsed.pop("xg", None)
+    # Strip untracked `0` shot-zone placeholders when `total_shots > 0` yet `insidebox + outsidebox == 0`
+    if tot_sh > 0.0 and parsed.get("insidebox", 0.0) == 0.0 and parsed.get("outsidebox", 0.0) == 0.0:
+        parsed.pop("insidebox", None)
+        parsed.pop("outsidebox", None)
     return parsed
 
 
@@ -1189,6 +1221,91 @@ def _check_recent_coach_change(
     return False
 
 
+def _fetch_completed_fixture_stats_rows(
+    fid: int,
+    match_ts: float,
+    store: RuntimeCacheStore,
+    client: Optional[ApiSportsClient],
+    *,
+    allow_fetch: bool,
+) -> Optional[List[Any]]:
+    """Load completed fixture stats with 6h delayed-upload retry for recent (<48h) empty `[]` responses & permanent cache otherwise."""
+    if fid <= 0:
+        return None
+    now_ts = time.time()
+    is_recent_48h = bool(match_ts > 0.0 and (now_ts - match_ts) <= 48.0 * 3600.0)
+    gkey = f"completed_fixture_stats_v22_{fid}"
+
+    cached_val, age_sec = store.get_general_with_age(gkey)
+    if isinstance(cached_val, list):
+        if cached_val:
+            return cached_val
+        # Empty `[]` cached: permanent if match is >48h old, 6-hour retry cooldown if <=48h old
+        if not is_recent_48h or (age_sec is not None and age_sec < 21600.0) or not allow_fetch:
+            return cached_val
+
+    if not is_recent_48h:
+        req_cached = store.get_request_cached("/fixtures/statistics", {"fixture": fid})
+        if isinstance(req_cached, list):
+            store.set_general(gkey, req_cached)
+            return req_cached
+
+    if allow_fetch and client is not None and client.allow_network:
+        emp_ttl = 21600 if is_recent_48h else 86400 * 7
+        fetched_st = client.request(
+            "/fixtures/statistics",
+            {"fixture": fid},
+            purpose="analysis",
+            ttl_override=86400 * 7,
+            empty_ttl_override=emp_ttl,
+        )
+        if isinstance(fetched_st, list):
+            store.set_general(gkey, fetched_st)
+            return fetched_st
+
+    req_fallback = store.get_request_cached("/fixtures/statistics", {"fixture": fid})
+    if isinstance(req_fallback, list):
+        store.set_general(gkey, req_fallback)
+        return req_fallback
+    return cached_val if isinstance(cached_val, list) else None
+
+
+def _extract_bilateral_stats_for_team(
+    raw_rows: Any,
+    tid: int,
+    gf: int,
+    ga: int,
+) -> Optional[Tuple[Dict[str, float], Dict[str, float]]]:
+    """Extract `(own_st, opp_st)` while rejecting physically impossible 0-vs-0 unrecorded-shot referee stubs."""
+    if not isinstance(raw_rows, list) or not raw_rows or tid <= 0:
+        return None
+    own_st: Dict[str, float] = {}
+    opp_st: Dict[str, float] = {}
+    for tr in raw_rows:
+        if not isinstance(tr, dict):
+            continue
+        tr_tid = _si((tr.get("team") or {}).get("id"), 0) or 0
+        p_st = _parse_stat_array(tr.get("statistics") or [])
+        if tr_tid == tid:
+            own_st = p_st
+        elif tr_tid > 0:
+            opp_st = p_st
+    if not own_st:
+        return None
+    if own_st.get("xg") == 0.0 and gf > 0:
+        own_st.pop("xg", None)
+    if opp_st.get("xg") == 0.0 and ga > 0:
+        opp_st.pop("xg", None)
+
+    has_real_shot_tracking = bool(
+        (own_st.get("total_shots", 0.0) + opp_st.get("total_shots", 0.0)) > 0.0
+        or (own_st.get("sot", 0.0) + opp_st.get("sot", 0.0)) > 0.0
+    )
+    if not has_real_shot_tracking:
+        return None
+    return own_st, opp_st
+
+
 def build_team_deep_profile(
     *,
     side: str,
@@ -1202,6 +1319,7 @@ def build_team_deep_profile(
     official_lineups: Dict[str, Any],
     store: RuntimeCacheStore,
     client: Optional[ApiSportsClient] = None,
+    season: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Build complete, zero-fake-default team profile with competition-aware lineup & rotation diagnosis."""
     tid = _si(team_id, 0) or 0
@@ -1338,75 +1456,191 @@ def build_team_deep_profile(
     venue_win_rate = round(sum(1 for p in v_slice_pts if p == 3) / nv, 2) if nv > 0 else None
     venue_unbeaten_rate = round(sum(1 for p in v_slice_pts if p >= 1) / nv, 2) if nv > 0 else None
 
-    # 2) Detailed Match Shooting & Defensive Allowance per Recent Match (`last10[:7]`)
-    per_match_stats: List[Dict[str, Any]] = []
+    # 2) Full 10-Match + Same-Competition Supplement Shooting, Inside-Box, Saves & xG Recovery
+    stat_by_fid: Dict[int, Dict[str, Any]] = {}
     own_sot_by_fid: Dict[int, Optional[float]] = {}
+    checked_stat_fids: set[int] = set()
+    uncached_stat_cands: List[Tuple[int, int]] = []
 
-    for m in last10[:7]:
+    for idx_m, m in enumerate(last10):
         fid = m["fixture_id"]
         if fid <= 0:
+            continue
+        m_cat = str(m.get("comp_category") or "DOMESTIC_LEAGUE")
+        if m_cat == "FRIENDLY" and today_comp_cat != "FRIENDLY":
             continue
         is_h = tid > 0 and m["home_id"] == tid
         gf = m["home_goals"] if is_h else m["away_goals"]
         ga = m["away_goals"] if is_h else m["home_goals"]
 
-        raw_rows = store.get_general(f"completed_fixture_stats_v22_{fid}")
-        if raw_rows is None:
-            raw_rows = store.get_request_cached("/fixtures/statistics", {"fixture": fid})
-            if isinstance(raw_rows, list):
-                store.set_general(f"completed_fixture_stats_v22_{fid}", raw_rows)
-        if raw_rows is None and len(per_match_stats) < 6 and client is not None and client.allow_network and tid > 0:
-            fetched_st = client.request("/fixtures/statistics", {"fixture": fid}, purpose="analysis", ttl_override=86400 * 7)
-            if isinstance(fetched_st, list):
-                raw_rows = fetched_st
-                store.set_general(f"completed_fixture_stats_v22_{fid}", fetched_st)
+        cached_rows = _fetch_completed_fixture_stats_rows(
+            fid, float(m.get("timestamp") or 0.0), store, client, allow_fetch=False
+        )
+        if cached_rows is not None:
+            checked_stat_fids.add(fid)
+            pair_st = _extract_bilateral_stats_for_team(cached_rows, tid, gf, ga)
+            if pair_st is not None:
+                stat_by_fid[fid] = {
+                    "fid": fid,
+                    "ts": float(m.get("timestamp") or 0.0),
+                    "gf": gf,
+                    "ga": ga,
+                    "own": pair_st[0],
+                    "opp": pair_st[1],
+                }
+                own_sot_by_fid[fid] = pair_st[0].get("sot")
+        else:
+            same_lid = bool(league_id and m.get("league_id") == league_id)
+            same_cat = m_cat == today_comp_cat
+            s_prio = 0 if (same_lid or (same_cat and m_cat in ("CONTINENTAL", "DOMESTIC_CUP", "NATIONAL_TEAM"))) else 1
+            uncached_stat_cands.append((s_prio, idx_m))
 
-        own_st: Dict[str, float] = {}
-        opp_st: Dict[str, float] = {}
-        if isinstance(raw_rows, list) and raw_rows:
-            for tr in raw_rows:
-                if not isinstance(tr, dict):
-                    continue
-                tr_tid = _si((tr.get("team") or {}).get("id"), 0) or 0
-                p_st = _parse_stat_array(tr.get("statistics") or [])
-                if tid > 0 and tr_tid == tid:
-                    own_st = p_st
-                elif tr_tid > 0:
-                    opp_st = p_st
+    if tid > 0 and client is not None and client.allow_network and uncached_stat_cands:
+        uncached_stat_cands.sort(key=lambda pair: (pair[0], pair[1]))
+        net_stat_fetches = 0
+        for s_prio, idx_m in uncached_stat_cands:
+            has_any_xg = any("xg" in v["own"] for v in stat_by_fid.values())
+            if len(stat_by_fid) >= 6 and not (s_prio == 0 and not has_any_xg and len(stat_by_fid) < 8):
+                break
+            if net_stat_fetches >= 8:
+                break
+            m = last10[idx_m]
+            fid = m["fixture_id"]
+            checked_stat_fids.add(fid)
+            is_h = m["home_id"] == tid
+            gf = m["home_goals"] if is_h else m["away_goals"]
+            ga = m["away_goals"] if is_h else m["home_goals"]
+            fetched_rows = _fetch_completed_fixture_stats_rows(
+                fid, float(m.get("timestamp") or 0.0), store, client, allow_fetch=True
+            )
+            net_stat_fetches += 1
+            pair_st = _extract_bilateral_stats_for_team(fetched_rows, tid, gf, ga)
+            if pair_st is not None:
+                stat_by_fid[fid] = {
+                    "fid": fid,
+                    "ts": float(m.get("timestamp") or 0.0),
+                    "gf": gf,
+                    "ga": ga,
+                    "own": pair_st[0],
+                    "opp": pair_st[1],
+                }
+                own_sot_by_fid[fid] = pair_st[0].get("sot")
 
-        if own_st:
-            per_match_stats.append({"fid": fid, "gf": gf, "ga": ga, "own": own_st, "opp": opp_st})
-            own_sot_by_fid[fid] = own_st.get("sot")
+    # Same-Competition Season Supplement: when domestic 2nd-tier / secondary leagues lack API stats in `last10`,
+    # recover real official tournament stats & formations from earlier rounds of today's competition (`league_id`)!
+    comp_extra_matches: List[Dict[str, Any]] = []
+    eff_season = _si(season) or (
+        next((m.get("season") for m in last10 if m.get("season")), None)
+        or (datetime.fromtimestamp(kickoff_ts, tz=KST).year if kickoff_ts else datetime.now(KST).year)
+    )
+    need_comp_supplement = bool(
+        len(stat_by_fid) < 2
+        and tid > 0
+        and league_id
+        and (
+            today_comp_cat in ("CONTINENTAL", "DOMESTIC_CUP", "NATIONAL_TEAM")
+            or any(m.get("league_id") and m.get("league_id") != league_id for m in last10[:3])
+        )
+    )
+    if need_comp_supplement:
+        comp_ckey = f"comp_recent_fx_v22_{tid}_{league_id}_{eff_season}"
+        comp_fx_raw = store.get_general(comp_ckey, max_age_hours=24.0)
+        if comp_fx_raw is None:
+            comp_fx_raw = store.get_request_cached(
+                "/fixtures", {"team": tid, "league": int(league_id), "season": int(eff_season), "last": 6}
+            )
+            if isinstance(comp_fx_raw, list):
+                store.set_general(comp_ckey, comp_fx_raw)
+        if comp_fx_raw is None and client is not None and client.allow_network:
+            comp_fx_raw = client.request(
+                "/fixtures",
+                {"team": tid, "league": int(league_id), "season": int(eff_season), "last": 6},
+                purpose="analysis",
+                ttl_override=43200,
+                empty_ttl_override=21600,
+            )
+            if isinstance(comp_fx_raw, list):
+                store.set_general(comp_ckey, comp_fx_raw)
 
-    # 2-B) Competition-Aware Past Lineup Sampling across `last10` (max 4 network calls, prioritizing same competition!)
+        comp_norm = _normalize_recent_fixture_list(comp_fx_raw, before_ts=kickoff_ts)
+        comp_stat_fetches = 0
+        for cm in comp_norm:
+            cfid = cm["fixture_id"]
+            if cfid <= 0:
+                continue
+            comp_extra_matches.append(cm)
+            if cfid in checked_stat_fids or len(stat_by_fid) >= 5:
+                continue
+            checked_stat_fids.add(cfid)
+            is_h = cm["home_id"] == tid
+            gf = cm["home_goals"] if is_h else cm["away_goals"]
+            ga = cm["away_goals"] if is_h else cm["home_goals"]
+            can_net = bool(comp_stat_fetches < 4 and client is not None and client.allow_network)
+            c_rows = _fetch_completed_fixture_stats_rows(
+                cfid, float(cm.get("timestamp") or 0.0), store, client, allow_fetch=can_net
+            )
+            if can_net:
+                comp_stat_fetches += 1
+            pair_st = _extract_bilateral_stats_for_team(c_rows, tid, gf, ga)
+            if pair_st is not None:
+                stat_by_fid[cfid] = {
+                    "fid": cfid,
+                    "ts": float(cm.get("timestamp") or 0.0),
+                    "gf": gf,
+                    "ga": ga,
+                    "own": pair_st[0],
+                    "opp": pair_st[1],
+                }
+                own_sot_by_fid[cfid] = pair_st[0].get("sot")
+
+    per_match_stats: List[Dict[str, Any]] = sorted(
+        stat_by_fid.values(), key=lambda x: float(x.get("ts") or 0.0), reverse=True
+    )
+
+    # 2-B) Competition-Aware & Stat-Guided Past Lineup Sampling across `last10` + same-comp supplement
+    combined_lu_pool: List[Dict[str, Any]] = list(last10)
+    seen_lu_fids = {m["fixture_id"] for m in last10 if m["fixture_id"] > 0}
+    for cm in comp_extra_matches:
+        if cm["fixture_id"] > 0 and cm["fixture_id"] not in seen_lu_fids:
+            combined_lu_pool.append(cm)
+            seen_lu_fids.add(cm["fixture_id"])
+
     lineup_by_idx: Dict[int, Tuple[str, List[Dict[str, str]]]] = {}
-    if tid > 0 and last10:
+    if tid > 0 and combined_lu_pool:
+        now_lu_ts = time.time()
         uncached_candidates: List[Tuple[int, int]] = []
-        for idx_m, m in enumerate(last10):
+        for idx_m, m in enumerate(combined_lu_pool):
             fid = m["fixture_id"]
             if fid <= 0:
                 continue
-            lu_cached = store.get_general(f"lineups_v22_detailed_{fid}")
-            if lu_cached is None:
+            m_ts = float(m.get("timestamp") or 0.0)
+            is_recent_48h = bool(m_ts > 0.0 and (now_lu_ts - m_ts) <= 48.0 * 3600.0)
+            lu_gkey = f"lineups_v22_detailed_{fid}"
+            lu_cached, lu_age_s = store.get_general_with_age(lu_gkey)
+            if lu_cached is None and not is_recent_48h:
                 lu_cached = store.get_request_cached("/fixtures/lineups", {"fixture": fid})
                 if isinstance(lu_cached, list):
-                    store.set_general(f"lineups_v22_detailed_{fid}", lu_cached)
+                    store.set_general(lu_gkey, lu_cached)
             if lu_cached is not None:
                 fmt_c, sxi_c = _extract_past_lineup_team_detail(lu_cached, tid)
                 if fmt_c or sxi_c:
                     lineup_by_idx[idx_m] = (fmt_c, sxi_c)
-                continue
+                    continue
+                # If empty `[]` on a recent (<48h) match and >=6h old, allow re-probe
+                if not is_recent_48h or (lu_age_s is not None and lu_age_s < 21600.0):
+                    continue
 
             m_cat = str(m.get("comp_category") or "DOMESTIC_LEAGUE")
             same_lid = bool(league_id and m.get("league_id") == league_id)
             same_cat = m_cat == today_comp_cat
+            has_stats_hit = fid in stat_by_fid
             if m_cat == "FRIENDLY" and today_comp_cat != "FRIENDLY":
-                prio = 4
-            elif same_lid or (same_cat and today_comp_cat in ("CONTINENTAL", "DOMESTIC_LEAGUE", "NATIONAL_TEAM")):
+                prio = 9
+            elif (same_lid or same_cat) and has_stats_hit:
                 prio = 0
-            elif idx_m == 0 and m_cat != "FRIENDLY":
+            elif same_lid or same_cat or has_stats_hit:
                 prio = 1
-            elif m_cat in ("DOMESTIC_LEAGUE", "CONTINENTAL", "NATIONAL_TEAM"):
+            elif idx_m == 0 and m_cat != "FRIENDLY":
                 prio = 2
             else:
                 prio = 3
@@ -1415,18 +1649,23 @@ def build_team_deep_profile(
         uncached_candidates.sort(key=lambda pair: (pair[0], pair[1]))
         net_lineup_fetches = 0
         for prio, idx_m in uncached_candidates:
-            if prio >= 4:
+            if prio >= 9:
                 continue
-            if len(lineup_by_idx) >= 6 or net_lineup_fetches >= 4:
+            max_lu_calls = 5 if not lineup_by_idx else 4
+            if len(lineup_by_idx) >= 6 or net_lineup_fetches >= max_lu_calls:
                 break
             if client is None or not client.allow_network:
                 break
-            fid = last10[idx_m]["fixture_id"]
+            m_target = combined_lu_pool[idx_m]
+            fid = m_target["fixture_id"]
+            m_ts = float(m_target.get("timestamp") or 0.0)
+            is_recent_48h = bool(m_ts > 0.0 and (now_lu_ts - m_ts) <= 48.0 * 3600.0)
             fetched_lu_past = client.request(
                 "/fixtures/lineups",
                 {"fixture": fid},
                 purpose="analysis",
                 ttl_override=86400 * 7,
+                empty_ttl_override=(21600 if is_recent_48h else 86400 * 7),
             )
             net_lineup_fetches += 1
             if isinstance(fetched_lu_past, list):
@@ -1441,8 +1680,13 @@ def build_team_deep_profile(
     same_comp_samples = 0
     last_match_xi_norms: set[str] = set()
 
-    for idx_m in sorted(lineup_by_idx.keys()):
-        m = last10[idx_m]
+    ordered_lu_indices = sorted(
+        lineup_by_idx.keys(),
+        key=lambda ix: float(combined_lu_pool[ix].get("timestamp") or 0.0),
+        reverse=True,
+    )
+    for idx_m in ordered_lu_indices:
+        m = combined_lu_pool[idx_m]
         m_cat = str(m.get("comp_category") or "DOMESTIC_LEAGUE")
         is_h = tid > 0 and m["home_id"] == tid
         gf = m["home_goals"] if is_h else m["away_goals"]
@@ -1453,7 +1697,7 @@ def build_team_deep_profile(
             formations_seq.append((fmt_m, gf, ga, own_sot_by_fid.get(m["fixture_id"])))
 
         if len(sxi_m) >= 11:
-            if idx_m == 0:
+            if idx_m == 0 and last10 and m["fixture_id"] == last10[0]["fixture_id"]:
                 last_match_xi_norms = {_norm_player_name(p["name"]) for p in sxi_m if _norm_player_name(p["name"])}
             if m_cat == "FRIENDLY" and today_comp_cat != "FRIENDLY":
                 continue
@@ -1461,7 +1705,7 @@ def build_team_deep_profile(
             is_same_comp = bool((league_id and m.get("league_id") == league_id) or (m_cat == today_comp_cat))
             if today_comp_cat == "FRIENDLY":
                 w_start = 1.0
-            elif is_same_comp and today_comp_cat in ("CONTINENTAL", "DOMESTIC_LEAGUE", "NATIONAL_TEAM"):
+            elif is_same_comp and today_comp_cat in ("CONTINENTAL", "DOMESTIC_LEAGUE", "NATIONAL_TEAM", "DOMESTIC_CUP"):
                 w_start = 1.35
             elif m_cat in ("DOMESTIC_LEAGUE", "CONTINENTAL", "NATIONAL_TEAM"):
                 w_start = 1.0
@@ -1497,7 +1741,7 @@ def build_team_deep_profile(
                     slot_p["pos"] = pl_it["pos"]
 
     def _avg_metric(bucket: str, key: str, limit: int = 7) -> Optional[float]:
-        vals = [x[bucket][key] for x in per_match_stats[:limit] if key in x[bucket]]
+        vals = [x[bucket][key] for x in per_match_stats if key in x[bucket]][:limit]
         return round(sum(vals) / len(vals), 2) if vals else None
 
     sot_for = _avg_metric("own", "sot")
@@ -1552,6 +1796,7 @@ def build_team_deep_profile(
     formation_changed = False
     tactical_shift_note = ""
     shift_gf_delta = 0.0
+    shift_ga_delta = 0.0
 
     if formations_seq:
         recent_formation = formations_seq[0][0]
@@ -1563,14 +1808,33 @@ def build_team_deep_profile(
             latest_fm = formations_seq[0][0]
             older_fms = [x[0] for x in formations_seq[2:]]
             if older_fms and all(of != latest_fm for of in older_fms):
-                formation_changed = True
                 new_rows = [x for x in formations_seq[:2] if x[0] == latest_fm]
                 old_rows = formations_seq[2:]
                 new_gf = sum(x[1] for x in new_rows) / len(new_rows)
                 old_gf = sum(x[1] for x in old_rows) / len(old_rows)
-                shift_gf_delta = round(new_gf - old_gf, 2)
+                new_ga = sum(x[2] for x in new_rows) / len(new_rows)
+                old_ga = sum(x[2] for x in old_rows) / len(old_rows)
+                raw_gf_delta = round(new_gf - old_gf, 2)
+                raw_ga_delta = round(new_ga - old_ga, 2)
                 prev_main = older_fms[0]
-                tactical_shift_note = f"전술변화({prev_main}→{latest_fm}, 득점 {old_gf:.1f}→{new_gf:.1f})"
+                gf_meaningful = bool(
+                    abs(round(new_gf, 1) - round(old_gf, 1)) >= 0.3
+                    and not (round(old_gf, 1) == 0.0 and round(new_gf, 1) == 0.0)
+                )
+                ga_meaningful = bool(
+                    abs(round(new_ga, 1) - round(old_ga, 1)) >= 0.4
+                    and not (round(old_ga, 1) == 0.0 and round(new_ga, 1) == 0.0)
+                )
+                if gf_meaningful:
+                    formation_changed = True
+                    shift_gf_delta = raw_gf_delta
+                    shift_ga_delta = raw_ga_delta
+                    tactical_shift_note = f"전술변화({prev_main}→{latest_fm}, 득점 {old_gf:.1f}→{new_gf:.1f})"
+                elif ga_meaningful:
+                    formation_changed = True
+                    shift_gf_delta = raw_gf_delta
+                    shift_ga_delta = raw_ga_delta
+                    tactical_shift_note = f"전술변화({prev_main}→{latest_fm}, 실점 {old_ga:.1f}→{new_ga:.1f})"
 
     backline_type = "3백" if recent_formation.startswith(("3-", "5-")) else ("4백" if recent_formation.startswith("4-") else "")
     if poss_avg is not None and sot_for is not None:
@@ -1636,19 +1900,41 @@ def build_team_deep_profile(
                     next_comp_cat = classify_competition_type(n_lid, next_league_name)
                     next_is_cup_or_intl = is_cup_or_international(n_lid, next_league_name)
 
-    st_rank = _si((standings_side or {}).get("rank"))
-    st_total = _si((standings_side or {}).get("total_teams")) or 20
-    st_pts = _si((standings_side or {}).get("points"))
-    st_gd = _si((standings_side or {}).get("goals_diff"))
-    st_desc = str((standings_side or {}).get("description") or "").lower()
+    eff_standings = dict(standings_side or {})
+    if (
+        not eff_standings.get("rank")
+        and tid > 0
+        and today_comp_cat in ("DOMESTIC_LEAGUE", "DOMESTIC_CUP")
+    ):
+        dom_m = next(
+            (m for m in last10 if m.get("comp_category") == "DOMESTIC_LEAGUE" and m.get("league_id")),
+            None,
+        )
+        if dom_m is not None:
+            dom_lid = int(dom_m["league_id"])
+            dom_season = _si(dom_m.get("season")) or eff_season
+            st_pair_h, _ = _resolve_standings_pair(
+                dom_lid, int(dom_season), tid, None, False, store, client=client
+            )
+            if st_pair_h.get("rank"):
+                eff_standings = st_pair_h
+
+    st_rank = _si(eff_standings.get("rank"))
+    st_total = _si(eff_standings.get("total_teams")) or 20
+    st_pts = _si(eff_standings.get("points"))
+    st_gd = _si(eff_standings.get("goals_diff"))
+    st_desc = str(eff_standings.get("description") or "").lower()
+    is_prom_rel_po = bool("승강" in league_name or ("po" in league_name.lower() and today_comp_cat != "CONTINENTAL"))
     motivation = "NORMAL"
     if st_rank:
         if "relegat" in st_desc or (st_total >= 12 and st_rank >= st_total - 3):
             motivation = "SURVIVAL"
-        elif st_rank <= 3 or "champions" in st_desc or "promotion" in st_desc or "play-off" in st_desc:
+        elif st_rank <= 3 or "champions" in st_desc or "promotion" in st_desc or "play-off" in st_desc or is_prom_rel_po:
             motivation = "TITLE_PROMOTION"
         elif st_total >= 16 and 8 <= st_rank <= st_total - 5 and not st_desc:
             motivation = "MIDTABLE"
+    elif is_prom_rel_po:
+        motivation = "TITLE_PROMOTION"
 
     # 5) Competition-Aware Core Best-11 Synthesis, Injuries & Confirmed XI Rotation Reason Diagnosis
     pxi: Dict[str, Any] = {}
@@ -1900,6 +2186,7 @@ def build_team_deep_profile(
         "formation_changed": formation_changed,
         "tactical_shift_note": tactical_shift_note,
         "shift_gf_delta": shift_gf_delta,
+        "shift_ga_delta": shift_ga_delta,
         "is_new_manager": is_new_manager,
         "rest_days": rest_days,
         "short_rest_fatigue": bool(rest_days is not None and rest_days <= 3.5),
@@ -2476,6 +2763,7 @@ def extract_match_dossier(
             official_lineups=lu_ev,
             store=st,
             client=eff_client,
+            season=season,
         )
         away_prof = build_team_deep_profile(
             side="away",
@@ -2489,6 +2777,7 @@ def extract_match_dossier(
             official_lineups=lu_ev,
             store=st,
             client=eff_client,
+            season=season,
         )
 
         h2h_sum = _extract_h2h_summary(hid, aid, kts, st, client=eff_client)
