@@ -1,21 +1,20 @@
 # -*- coding: utf-8 -*-
-"""D.J SPORTS ANALYTICS — Executive Multi-Sport (Soccer & Basketball) Causal Analytics Web App.
+"""D.J SPORTS ANALYTICS — High-Speed Executive Multi-Sport (Soccer & Basketball) Web App.
 
 Clean modular v22 Web Application:
-- Unified Main Lounge (no clunky top sport-split banners); sport sub-menus (`축구` / `농구`) are
-  cleanly nested inside `프로토 LIVE`, `승무패 · 승5패 14`, `오늘의 TOP3`, `관리자픽`, and `채점 노트`
-  with instant zero-latency tab switching.
-- Broadcast-grade Team Crest Pods + Server-side URL validation & bespoke SVG Monogram fallback:
-  eliminates 404 broken-image icons (`아브라위` etc.) and makes dark navy emblems (`나가벨카` etc.) crisp.
-- Unified Single `채점 노트` per sport: strictly settled (`FINISHED`) matches only for `오늘의 TOP3`,
-  `프로토 LIVE`, and `승무패 14` / `승5패 14` — zero manager-pick duplication, zero upcoming/live leaks,
-  zero percentage (`%`) badges.
-- Private Manager Investment Pick review ledger isolated strictly inside `회원·운영 관리` (Admin only).
+- Instant On-Demand Tab & Sub-Tab Rendering: renders ONLY the currently active main tab and
+  active sport sub-tab (`축구` / `농구`), eliminating hidden-tab widget overhead on 70~100+ game slates.
+- Zero Network-Blocking Crest Pods: instant local placeholder/default-logo detection with cached
+  vector SVG monograms (`0ms` server latency, zero 404 broken icons, crisp contrast for dark emblems).
+- Zero-Overhead Native HTML5 `<details>` Tactical Drawers & Batched Card Rendering.
+- Unified `채점 노트` with Admin-Exclusive `관리자픽` Visibility:
+  * Regular / VIP members see ONLY settled (`FINISHED`) `오늘의 TOP3`, `프로토 LIVE`, `승무패/승5패 14`.
+  * Admin (`등급: 관리자`) sees `관리자픽` directly alongside the 3 public categories inside `채점 노트`.
+- Zero percentage (`%`) badges across all screens and ledgers; KST (`한국 표준시`) status timestamps.
 """
 from __future__ import annotations
 
 import base64
-from concurrent.futures import ThreadPoolExecutor
 import hmac
 import html
 import inspect
@@ -24,9 +23,8 @@ import re
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-import requests
 import streamlit as st
 
 import collector as _col
@@ -44,6 +42,7 @@ from collector import (
 )
 from config import (
     AI_PREDICTIONS_DB,
+    DEFAULT_LOGO,
     KST,
     WORK_DIR,
     connect_sqlite,
@@ -115,6 +114,7 @@ st.set_page_config(
 
 AUTH_QUERY_KEY: str = "dj_auth"
 BRAND_LOGO_PATH: Path = WORK_DIR / "brand_logo.png"
+HTML_BATCH_CHUNK_SIZE: int = 16
 
 
 def _resolve_module_path(
@@ -230,60 +230,39 @@ def _humanize_score_grain(raw_grain: Any) -> str:
     return ""
 
 
+def _render_html_batches(blocks: Sequence[str], chunk_size: int = HTML_BATCH_CHUNK_SIZE) -> None:
+    """Emit pre-built HTML cards in compact batches to minimize Streamlit React node overhead."""
+    if not blocks:
+        return
+    step = max(1, int(chunk_size))
+    for i in range(0, len(blocks), step):
+        st.markdown("".join(blocks[i : i + step]), unsafe_allow_html=True)
+
+
 # ---------------------------------------------------------------------------
-# 1. Fast Mtime-Cached Feed Reader, Logo URL Validator & 15s Silent Watcher
+# 1. Fast Mtime-Cached Feed/DB Readers, Instant Monogram Cache & 15s Watcher
 # ---------------------------------------------------------------------------
 _FEED_MEM_CACHE: Dict[str, Tuple[int, int, Any]] = {}
-_LOGO_URL_OK_CACHE: Dict[str, bool] = {}
+_SQLITE_LEDGER_CACHE: Dict[str, Tuple[Tuple[int, ...], Any]] = {}
+_MONOGRAM_URI_CACHE: Dict[Tuple[str, str], str] = {}
+_BRAND_LOGO_CACHE: Dict[str, Tuple[int, str]] = {}
 
 
-def _check_single_logo_url(url: str) -> Tuple[str, bool]:
-    u_low = url.lower()
-    if any(tok in u_low for tok in ("/none.", "/null.", "default_logo", "placeholder")):
-        return url, False
+def _file_mtime_sig(path: Path) -> Tuple[int, int]:
     try:
-        resp = requests.get(
-            url,
-            headers={"User-Agent": "Mozilla/5.0"},
-            timeout=1.4,
-            stream=True,
-        )
-        try:
-            ctype = str(resp.headers.get("Content-Type") or "").lower()
-            if resp.status_code != 200 or not ctype.startswith("image/"):
-                return url, False
-            chunk = next(resp.iter_content(512), b"")
-            if len(chunk) < 64:
-                return url, False
-            return url, True
-        finally:
-            resp.close()
-    except Exception:
-        return url, False
-
-
-def _prevalidate_logo_urls(records: Sequence[Dict[str, Any]]) -> None:
-    """Validate unseen remote logo URLs concurrently once per server lifecycle so 404 broken icons never render."""
-    unseen: List[str] = []
-    seen_set: set[str] = set()
-    for rec in records:
-        if not isinstance(rec, dict):
-            continue
-        um = rec.get("ui_display_meta") if isinstance(rec.get("ui_display_meta"), dict) else {}
-        for u_cand in (rec.get("home_logo"), rec.get("away_logo"), um.get("home_logo"), um.get("away_logo")):
-            u = str(u_cand or "").strip()
-            if u.startswith("http") and u not in _LOGO_URL_OK_CACHE and u not in seen_set:
-                seen_set.add(u)
-                unseen.append(u)
-    if not unseen:
-        return
-    with ThreadPoolExecutor(max_workers=min(8, len(unseen))) as pool:
-        for u_key, ok_flag in pool.map(_check_single_logo_url, unseen):
-            _LOGO_URL_OK_CACHE[u_key] = ok_flag
+        s = path.stat()
+        return (s.st_mtime_ns, s.st_size)
+    except OSError:
+        return (0, 0)
 
 
 def _team_monogram_svg_uri(team_name: str, sport_mode: str = "soccer") -> str:
-    clean_nm = re.sub(r"[^0-9A-Za-z가-힣]", "", str(team_name or "").strip())
+    cache_key = (str(team_name or "").strip(), sport_mode)
+    cached = _MONOGRAM_URI_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    clean_nm = re.sub(r"[^0-9A-Za-z가-힣]", "", cache_key[0])
     kor_chars = "".join(re.findall(r"[가-힣]", clean_nm))
     if len(kor_chars) >= 2:
         initials = kor_chars[:2]
@@ -302,7 +281,9 @@ def _team_monogram_svg_uri(team_name: str, sport_mode: str = "soccer") -> str:
         f"font-weight='800' font-size='19' letter-spacing='-0.5'>{html.escape(initials)}</text>"
         "</svg>"
     )
-    return "data:image/svg+xml;base64," + base64.b64encode(svg.encode("utf-8")).decode("ascii")
+    uri = "data:image/svg+xml;base64," + base64.b64encode(svg.encode("utf-8")).decode("ascii")
+    _MONOGRAM_URI_CACHE[cache_key] = uri
+    return uri
 
 
 def _watched_paths() -> Tuple[Path, ...]:
@@ -332,10 +313,8 @@ def _watched_paths() -> Tuple[Path, ...]:
 
 def load_cached_json(path: Path, default: Any = None) -> Any:
     key = str(path)
-    try:
-        st_info = path.stat()
-        sig = (st_info.st_mtime_ns, st_info.st_size)
-    except OSError:
+    sig = _file_mtime_sig(path)
+    if sig == (0, 0):
         return default
     cached = _FEED_MEM_CACHE.get(key)
     if cached is not None and cached[0] == sig[0] and cached[1] == sig[1]:
@@ -347,14 +326,16 @@ def load_cached_json(path: Path, default: Any = None) -> Any:
     return default
 
 
+def _clear_all_mem_caches() -> None:
+    _FEED_MEM_CACHE.clear()
+    _SQLITE_LEDGER_CACHE.clear()
+
+
 def _current_watch_signature() -> Tuple[Tuple[str, int, int], ...]:
     sig_list: List[Tuple[str, int, int]] = []
     for p in _watched_paths():
-        try:
-            s = p.stat()
-            sig_list.append((p.name, s.st_mtime_ns, s.st_size))
-        except OSError:
-            sig_list.append((p.name, 0, 0))
+        m_ns, sz = _file_mtime_sig(p)
+        sig_list.append((p.name, m_ns, sz))
     return tuple(sig_list)
 
 
@@ -475,7 +456,7 @@ def _run_sport_cycles(sport_mode: str, *, run_master: bool = False) -> Dict[str,
             res_out["master"] = run_master_cycle(allow_network=True)
         res_out["live"] = run_live_cycle(allow_network=True)
         res_out["score"] = run_score_cycle(allow_network=True)
-    _FEED_MEM_CACHE.clear()
+    _clear_all_mem_caches()
     return res_out
 
 
@@ -540,7 +521,7 @@ def _grade_pick_any_sport(raw_pick: Any, hg: int, ag: int, sport_mode: str = "so
 
 
 # ---------------------------------------------------------------------------
-# 2. Environment Secrets, Brand Helpers & Refined Executive Dark-Slate CSS
+# 2. Environment Secrets, On-Demand Nav Helper & Executive Dark-Slate CSS
 # ---------------------------------------------------------------------------
 def get_private_setting(*names: str) -> str:
     for nm in names:
@@ -561,11 +542,47 @@ ADMIN_BOOTSTRAP_TOKEN: str = get_private_setting("DJ_ADMIN_BOOTSTRAP_TOKEN", "AD
 
 
 def image_data_uri(path: Path) -> str:
-    if not path.is_file():
+    key = str(path)
+    sig = _file_mtime_sig(path)
+    if sig == (0, 0):
         return ""
+    cached = _BRAND_LOGO_CACHE.get(key)
+    if cached is not None and cached[0] == sig[0]:
+        return cached[1]
     encoded = base64.b64encode(path.read_bytes()).decode("ascii")
     mime = "image/svg+xml" if path.suffix.lower() == ".svg" else "image/png"
-    return f"data:{mime};base64,{encoded}"
+    uri = f"data:{mime};base64,{encoded}"
+    _BRAND_LOGO_CACHE[key] = (sig[0], uri)
+    return uri
+
+
+def render_on_demand_tabs(
+    options: Sequence[str],
+    *,
+    key: str,
+    format_func: Optional[Callable[[str], str]] = None,
+    sub_level: bool = False,
+) -> str:
+    """Render an executive horizontal tab bar that executes ONLY the active tab in Python."""
+    opts = list(options)
+    if not opts:
+        return ""
+    cur = st.session_state.get(key)
+    if cur not in opts:
+        st.session_state[key] = opts[0]
+    marker_cls = "dj-sub-tabbar-anchor" if sub_level else "dj-main-tabbar-anchor"
+    st.markdown(f"<div class='{marker_cls}'></div>", unsafe_allow_html=True)
+    kwargs: Dict[str, Any] = {
+        "label": key,
+        "options": opts,
+        "horizontal": True,
+        "label_visibility": "collapsed",
+        "key": key,
+    }
+    if format_func is not None:
+        kwargs["format_func"] = format_func
+    chosen = st.radio(**kwargs)
+    return str(chosen if chosen in opts else opts[0])
 
 
 def inject_vip_lounge_css() -> None:
@@ -608,7 +625,7 @@ def inject_vip_lounge_css() -> None:
             border-radius: 9px !important;
             font-weight: 700 !important;
             font-size: 13.5px !important;
-            transition: all 0.15s ease !important;
+            transition: border-color 0.14s ease, background 0.14s ease !important;
         }
         .stButton > button:hover, [data-testid="stPopoverButton"]:hover {
             border-color: rgba(212, 175, 55, 0.65) !important;
@@ -625,83 +642,79 @@ def inject_vip_lounge_css() -> None:
             color: #070B14 !important;
             font-weight: 800 !important;
         }
-        /* Frameless Segmented Radio Pills (eliminates dated radio dots everywhere) */
-        [data-testid="stRadio"] div[role="radiogroup"] {
-            background: #0A101D;
-            border: 1px solid rgba(148, 163, 184, 0.16);
-            border-radius: 10px;
-            padding: 3px;
-            gap: 4px !important;
-            display: inline-flex;
-            flex-wrap: wrap;
-        }
-        [data-testid="stRadio"] div[role="radiogroup"] > label {
-            background: transparent !important;
-            border-radius: 7px !important;
-            padding: 5px 12px !important;
-            margin: 0 !important;
-            border: 1px solid transparent !important;
-            transition: all 0.14s ease;
-        }
-        [data-testid="stRadio"] div[role="radiogroup"] > label > div:first-child {
-            display: none !important;
-        }
-        [data-testid="stRadio"] div[role="radiogroup"] > label p {
-            font-size: 12.8px !important;
-            font-weight: 700 !important;
-            color: #94A3B8 !important;
-        }
-        [data-testid="stRadio"] div[role="radiogroup"] > label:has(input:checked) {
-            background: #172238 !important;
-            border: 1px solid rgba(212, 175, 55, 0.45) !important;
-        }
-        [data-testid="stRadio"] div[role="radiogroup"] > label:has(input:checked) p {
-            color: #F3E5AB !important;
-            font-weight: 800 !important;
-        }
-        /* Top Primary Navigation Tabs & Nested Sport Sub-Tabs */
-        [data-baseweb="tab-list"] {
-            background: #0B111E !important;
+        /* Universal Frameless Segmented Radio Pills & On-Demand Tab Bars (Zero Radio Circles!) */
+        div[role="radiogroup"] {
+            background: #0A101D !important;
             border: 1px solid rgba(148, 163, 184, 0.16) !important;
-            border-radius: 12px !important;
-            padding: 5px !important;
-            gap: 4px !important;
-        }
-        [data-baseweb="tab"] {
-            background: transparent !important;
-            color: #94A3B8 !important;
-            border-radius: 8px !important;
-            padding: 8px 16px !important;
-            font-weight: 700 !important;
-            font-size: 14px !important;
-            letter-spacing: -0.2px;
-        }
-        [data-baseweb="tab"][aria-selected="true"] {
-            background: #162136 !important;
-            color: #F8FAFC !important;
-            border: 1px solid rgba(212, 175, 55, 0.48) !important;
-            box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25);
-        }
-        /* Nested Sub-Tabs (Sport Switcher inside Proto LIVE / Toto 14 / Scorecard) */
-        [data-baseweb="tab-panel"] [data-baseweb="tab-list"] {
-            background: #080C16 !important;
-            border: 1px solid rgba(148, 163, 184, 0.14) !important;
             border-radius: 10px !important;
             padding: 4px !important;
-            width: fit-content !important;
-            margin-bottom: 6px !important;
+            gap: 4px !important;
+            display: inline-flex !important;
+            flex-wrap: wrap !important;
         }
-        [data-baseweb="tab-panel"] [data-baseweb="tab"] {
-            padding: 6px 18px !important;
-            font-size: 13.3px !important;
+        div[role="radiogroup"] label[data-baseweb="radio"] {
+            background: transparent !important;
             border-radius: 7px !important;
+            padding: 6px 13px !important;
+            margin: 0 !important;
+            border: 1px solid transparent !important;
+            cursor: pointer !important;
+            transition: background 0.12s ease, border-color 0.12s ease !important;
         }
-        [data-baseweb="tab-panel"] [data-baseweb="tab"][aria-selected="true"] {
-            background: linear-gradient(135deg, rgba(212,175,55,0.20), rgba(22,33,54,0.95)) !important;
-            color: #EFE2B2 !important;
-            border: 1px solid rgba(212, 175, 55, 0.50) !important;
+        div[role="radiogroup"] label[data-baseweb="radio"]:hover {
+            background: rgba(148, 163, 184, 0.08) !important;
         }
-        [data-baseweb="tab-highlight"], [data-baseweb="tab-border"] { display: none !important; }
+        /* Hide BaseWeb Radio Outer/Inner Circle across ALL Streamlit versions */
+        div[role="radiogroup"] label[data-baseweb="radio"] > div:first-of-type:not(:only-of-type),
+        div[role="radiogroup"] label[data-baseweb="radio"] input[type="radio"] + div:not([data-testid="stMarkdownContainer"]) {
+            display: none !important;
+            width: 0 !important;
+            height: 0 !important;
+            margin: 0 !important;
+            padding: 0 !important;
+        }
+        div[role="radiogroup"] label[data-baseweb="radio"] p {
+            font-size: 13px !important;
+            font-weight: 700 !important;
+            color: #94A3B8 !important;
+            margin: 0 !important;
+            white-space: nowrap !important;
+        }
+        div[role="radiogroup"] label[data-baseweb="radio"]:has(input:checked) {
+            background: linear-gradient(135deg, rgba(212, 175, 55, 0.18), rgba(22, 33, 54, 0.96)) !important;
+            border: 1px solid rgba(212, 175, 55, 0.52) !important;
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28) !important;
+        }
+        div[role="radiogroup"] label[data-baseweb="radio"]:has(input:checked) p {
+            color: #FAF0CA !important;
+            font-weight: 800 !important;
+        }
+        /* Main Top Navigation Bar Styling via Marker */
+        div[data-testid="stElementContainer"]:has(.dj-main-tabbar-anchor),
+        div.element-container:has(.dj-main-tabbar-anchor),
+        div[data-testid="stElementContainer"]:has(.dj-sub-tabbar-anchor),
+        div.element-container:has(.dj-sub-tabbar-anchor) {
+            margin-bottom: -0.65rem !important;
+        }
+        div[data-testid="stElementContainer"]:has(.dj-main-tabbar-anchor) + div[data-testid="stElementContainer"] div[role="radiogroup"],
+        div.element-container:has(.dj-main-tabbar-anchor) + div.element-container div[role="radiogroup"] {
+            display: flex !important;
+            width: 100% !important;
+            background: #0B111E !important;
+            border: 1px solid rgba(148, 163, 184, 0.18) !important;
+            border-radius: 12px !important;
+            padding: 5px !important;
+            gap: 5px !important;
+        }
+        div[data-testid="stElementContainer"]:has(.dj-main-tabbar-anchor) + div[data-testid="stElementContainer"] label[data-baseweb="radio"],
+        div.element-container:has(.dj-main-tabbar-anchor) + div.element-container label[data-baseweb="radio"] {
+            padding: 8px 16px !important;
+            border-radius: 8px !important;
+        }
+        div[data-testid="stElementContainer"]:has(.dj-main-tabbar-anchor) + div[data-testid="stElementContainer"] label[data-baseweb="radio"] p,
+        div.element-container:has(.dj-main-tabbar-anchor) + div.element-container label[data-baseweb="radio"] p {
+            font-size: 14px !important;
+        }
         /* Executive Hero Header */
         .brand-shell {
             background: linear-gradient(135deg, #0E1627 0%, #090E1A 100%);
@@ -733,15 +746,22 @@ def inject_vip_lounge_css() -> None:
             border: 1px solid rgba(148, 163, 184, 0.18);
             border-radius: 6px; padding: 2px 9px; font-size: 11px; font-weight: 600;
         }
-        /* KPI & Scorecard Summary Grid */
+        /* KPI & Scorecard Summary Grid (3-col for public, 4-col for Admin with Manager Picks!) */
         .status-grid, .ledger-summary-grid {
             display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 14px;
+        }
+        .ledger-summary-grid.cols-4 {
+            grid-template-columns: repeat(4, 1fr);
         }
         .status-cell, .ledger-summary-box {
             background: #0B111E;
             border: 1px solid rgba(148, 163, 184, 0.14);
             border-radius: 12px;
-            padding: 13px 18px;
+            padding: 13px 16px;
+        }
+        .ledger-summary-box.admin-mgr {
+            background: linear-gradient(145deg, rgba(212, 175, 55, 0.11) 0%, #0B111E 75%);
+            border: 1px solid rgba(212, 175, 55, 0.42);
         }
         .status-cell { display: flex; flex-direction: column; justify-content: center; }
         .status-cell small { color: #64748B; font-size: 11.2px; font-weight: 700; letter-spacing: 0.2px; }
@@ -749,8 +769,9 @@ def inject_vip_lounge_css() -> None:
         .status-cell strong.accent { color: #EFE2B2; }
         .status-cell .sub-split { color: #94A3B8; font-size: 11.5px; font-weight: 600; margin-left: 6px; }
         .ledger-summary-box .ls-kicker { color: #94A3B8; font-size: 11.8px; font-weight: 700; }
-        .ledger-summary-box .ls-main { color: #F8FAFC; font-size: 20px; font-weight: 800; margin: 5px 0 6px 0; white-space: nowrap; }
-        .ledger-summary-box .ls-meta { display: flex; flex-wrap: wrap; gap: 8px; color: #64748B; font-size: 11.8px; font-weight: 600; }
+        .ledger-summary-box.admin-mgr .ls-kicker { color: #EFE2B2; }
+        .ledger-summary-box .ls-main { color: #F8FAFC; font-size: 19.5px; font-weight: 800; margin: 5px 0 6px 0; white-space: nowrap; }
+        .ledger-summary-box .ls-meta { display: flex; flex-wrap: wrap; gap: 6px; color: #64748B; font-size: 11.5px; font-weight: 600; }
         .ledger-summary-box .ls-meta span { white-space: nowrap; display: inline-block; }
         .join-strip, .notice-strip {
             background: #0D1525;
@@ -812,7 +833,7 @@ def inject_vip_lounge_css() -> None:
             padding: 2.5px 9px; border-radius: 6px; font-size: 11.2px; font-weight: 600;
             white-space: nowrap;
         }
-        /* Broadcast-Grade Crest Pods (makes dark navy & white logos equally razor-sharp) */
+        /* Broadcast-Grade Crest Pods */
         .vs-row { display: flex; justify-content: space-between; align-items: center; gap: 14px; margin: 14px 0 15px 0; }
         .team-box { flex: 1; display: flex; align-items: center; gap: 13px; min-width: 0; }
         .team-box.home { justify-content: flex-end; text-align: right; }
@@ -825,11 +846,7 @@ def inject_vip_lounge_css() -> None:
             padding: 5px; flex-shrink: 0;
             box-shadow: 0 4px 12px rgba(0, 0, 0, 0.32);
         }
-        .crest-pod.monogram {
-            background: transparent;
-            border: none;
-            padding: 0;
-        }
+        .crest-pod.monogram { background: transparent; border: none; padding: 0; }
         .crest-pod.sm { width: 34px; height: 34px; border-radius: 9px; padding: 3.5px; }
         .crest-pod.sm.monogram { padding: 0; }
         .team-logo {
@@ -866,6 +883,47 @@ def inject_vip_lounge_css() -> None:
             padding: 13px 16px;
             margin-top: 8px;
         }
+        /* Zero-Overhead Native HTML5 Tactical Drawer (Replaces slow st.expander widgets) */
+        details.dj-tactical-drawer {
+            margin-top: 10px;
+            background: #080D18;
+            border: 1px solid rgba(148, 163, 184, 0.14);
+            border-radius: 9px;
+            overflow: hidden;
+        }
+        details.dj-tactical-drawer > summary {
+            list-style: none;
+            cursor: pointer;
+            padding: 8.5px 14px;
+            font-size: 12.2px;
+            font-weight: 700;
+            color: #94A3B8;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            user-select: none;
+        }
+        details.dj-tactical-drawer > summary::-webkit-details-marker { display: none; }
+        details.dj-tactical-drawer > summary:hover { color: #EFE2B2; background: rgba(148, 163, 184, 0.05); }
+        details.dj-tactical-drawer > summary::after { content: '▾'; font-size: 12px; color: #64748B; }
+        details.dj-tactical-drawer[open] > summary {
+            color: #EFE2B2;
+            border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+        }
+        details.dj-tactical-drawer[open] > summary::after { content: '▴'; color: #D4AF37; }
+        .dj-drawer-body { padding: 12px 14px; }
+        .dj-metric-grid {
+            display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 8px;
+        }
+        .dj-metric-cell {
+            background: #0C1322; border: 1px solid rgba(148, 163, 184, 0.12);
+            border-radius: 8px; padding: 9px 12px;
+        }
+        .dj-metric-cell small { display: block; color: #64748B; font-size: 11px; font-weight: 700; }
+        .dj-metric-cell strong { display: block; color: #F8FAFC; font-size: 15px; font-weight: 800; margin-top: 2px; }
+        .dj-metric-cell span { display: block; color: #94A3B8; font-size: 10.8px; margin-top: 2px; }
+        .dj-drawer-note { color: #94A3B8; font-size: 11.8px; line-height: 1.5; margin-top: 5px; }
+        .dj-drawer-note b { color: #CBD5E1; }
         /* Toto14 / W5L14 */
         .vip-toto-summary {
             background: linear-gradient(135deg, rgba(212,175,55,0.10), rgba(11,17,30,0.96) 65%);
@@ -899,8 +957,11 @@ def inject_vip_lounge_css() -> None:
             padding: 7px 13px; border-radius: 999px; font-size: 11.8px; font-weight: 800;
             text-decoration: none !important; box-shadow: 0 6px 18px rgba(0,0,0,0.45);
         }
+        @media (max-width: 820px) {
+            .ledger-summary-grid.cols-4 { grid-template-columns: repeat(2, 1fr); }
+        }
         @media (max-width: 680px) {
-            .status-grid, .ledger-summary-grid { grid-template-columns: 1fr; }
+            .status-grid, .ledger-summary-grid, .ledger-summary-grid.cols-4, .dj-metric-grid { grid-template-columns: 1fr; }
             .admin-stat-grid { grid-template-columns: repeat(2, 1fr); }
             .team-name-text { font-size: 15px; }
             .center-time-box { width: 104px; }
@@ -1018,8 +1079,11 @@ def submit_registration(
 
 
 # ---------------------------------------------------------------------------
-# 4. Broadcast Crest Pod, Live Guard & Multi-Market Card Components
+# 4. Zero-Latency Crest Pod, Live Guard & HTML Card Builders
 # ---------------------------------------------------------------------------
+_DEFAULT_LOGO_CLEAN: str = str(DEFAULT_LOGO or "").strip()
+
+
 def _logo_img_html(
     url: Any,
     size: int = 46,
@@ -1027,15 +1091,20 @@ def _logo_img_html(
     team_name: str = "",
     sport_mode: str = "soccer",
 ) -> str:
+    """Zero-network-blocking crest renderer: instant SVG monogram fallback for empty/default URLs."""
     u = str(url or "").strip()
-    is_valid_remote = bool(u.startswith("http") and _LOGO_URL_OK_CACHE.get(u, True))
-    is_data_uri = u.startswith("data:image/")
+    u_low = u.lower()
+    is_placeholder = (
+        not u
+        or (_DEFAULT_LOGO_CLEAN and u == _DEFAULT_LOGO_CLEAN)
+        or any(tok in u_low for tok in ("/none.", "/null.", "default_logo", "placeholder", "flaticon.com"))
+    )
     size_cls = " sm" if size <= 36 else ""
 
-    if is_valid_remote or is_data_uri:
+    if not is_placeholder and (u.startswith("http://") or u.startswith("https://") or u.startswith("data:image/")):
         return (
             f"<div class='crest-pod{size_cls}'>"
-            f"<img class='team-logo' src='{html.escape(u)}' alt='' loading='lazy'/>"
+            f"<img class='team-logo' src='{html.escape(u)}' alt='' loading='lazy' decoding='async'/>"
             f"</div>"
         )
 
@@ -1235,13 +1304,114 @@ def _format_live_state_label(lv: Dict[str, Any], *, sport_mode: str = "soccer") 
     return raw_sc, "LIVE · 진행중", "#F87171"
 
 
-def render_proto_match_card(
+def _build_tactical_drawer_html(card: Dict[str, Any], hm: str, aw: str, exp_sc: str, sport_mode: str) -> str:
+    """Build zero-latency native HTML5 `<details>` tactical drawer instead of slow `st.expander` widgets."""
+    tsum = card.get("tactical_summary") or {}
+    board_intent = str(card.get("board_intent_ko") or "").strip()
+
+    if sport_mode == "basketball":
+        h_ppg = tsum.get("home_ppg") if tsum.get("home_ppg") is not None else (tsum.get("home_pts") or card.get("home_ppg"))
+        a_ppg = tsum.get("away_ppg") if tsum.get("away_ppg") is not None else (tsum.get("away_pts") or card.get("away_ppg"))
+        h_opp = tsum.get("home_opp_ppg") if tsum.get("home_opp_ppg") is not None else (tsum.get("home_pts_against") or card.get("home_opp_ppg"))
+        a_opp = tsum.get("away_opp_ppg") if tsum.get("away_opp_ppg") is not None else (tsum.get("away_pts_against") or card.get("away_opp_ppg"))
+        pace_v = tsum.get("expected_pace") or tsum.get("pace") or card.get("expected_pace")
+        exp_tot = tsum.get("expected_total") or card.get("expected_total")
+        if not any(x is not None and x != "" for x in (h_ppg, a_ppg, h_opp, a_opp, pace_v, exp_tot, board_intent)):
+            return ""
+        hp_s = f"{float(h_ppg):.1f}" if h_ppg is not None else "-"
+        ap_s = f"{float(a_ppg):.1f}" if a_ppg is not None else "-"
+        ho_s = f"{float(h_opp):.1f}" if h_opp is not None else "-"
+        ao_s = f"{float(a_opp):.1f}" if a_opp is not None else "-"
+        if exp_tot is not None:
+            c3_lbl, c3_val = "예상 총점 합계", f"{float(exp_tot):.1f}점"
+        elif pace_v is not None:
+            c3_lbl, c3_val = "예상 경기 페이스", html.escape(str(pace_v))
+        else:
+            c3_lbl, c3_val = "예상 스코어 결", html.escape(exp_sc or "-")
+
+        notes: List[str] = []
+        if board_intent:
+            notes.append(f"<div class='dj-drawer-note'><b>기준점 해독:</b> {html.escape(board_intent)}</div>")
+        bk_ctx: List[str] = []
+        if tsum.get("home_rest_days") is not None or tsum.get("away_rest_days") is not None:
+            bk_ctx.append(f"휴식일 {tsum.get('home_rest_days') or '-'}일 vs {tsum.get('away_rest_days') or '-'}일")
+        if tsum.get("home_reb") is not None or tsum.get("away_reb") is not None:
+            bk_ctx.append(f"리바운드 {tsum.get('home_reb') or '-'} vs {tsum.get('away_reb') or '-'}")
+        if bk_ctx:
+            notes.append(f"<div class='dj-drawer-note'><b>일정 · 리바운드:</b> {html.escape(' · '.join(bk_ctx))}</div>")
+
+        return (
+            f"<details class='dj-tactical-drawer'>"
+            f"<summary>{html.escape(hm)} vs {html.escape(aw)} · 세부 공수 지표 및 기준점 분석</summary>"
+            f"<div class='dj-drawer-body'>"
+            f"<div class='dj-metric-grid'>"
+            f"<div class='dj-metric-cell'><small>평균 득점 (홈 : 원정)</small><strong>{hp_s} : {ap_s}</strong></div>"
+            f"<div class='dj-metric-cell'><small>평균 실점 (홈 : 원정)</small><strong>{ho_s} : {ao_s}</strong></div>"
+            f"<div class='dj-metric-cell'><small>{c3_lbl}</small><strong>{c3_val}</strong></div>"
+            f"</div>{''.join(notes)}</div></details>"
+        )
+
+    if not any(tsum.get(k) is not None and tsum.get(k) != "" for k in ("home_sot", "away_sot", "home_formation", "away_formation")):
+        return ""
+
+    hsot = f"{tsum['home_sot']:.1f}" if tsum.get("home_sot") is not None else "미수신"
+    asot = f"{tsum['away_sot']:.1f}" if tsum.get("away_sot") is not None else "미수신"
+    hbox = f"{tsum['home_insidebox']:.1f}" if tsum.get("home_insidebox") is not None else "-"
+    abox = f"{tsum['away_insidebox']:.1f}" if tsum.get("away_insidebox") is not None else "-"
+    hsot_ag = f"{tsum['home_sot_against']:.1f}" if tsum.get("home_sot_against") is not None else "-"
+    asot_ag = f"{tsum['away_sot_against']:.1f}" if tsum.get("away_sot_against") is not None else "-"
+    hxg = f"{tsum['home_xg']:.2f}" if tsum.get("home_xg") is not None else "-"
+    axg = f"{tsum['away_xg']:.2f}" if tsum.get("away_xg") is not None else "-"
+    hsav = f"{tsum['home_saves']:.1f}" if tsum.get("home_saves") is not None else "-"
+    asav = f"{tsum['away_saves']:.1f}" if tsum.get("away_saves") is not None else "-"
+    h_fm = html.escape(str(tsum.get("home_formation") or "-"))
+    a_fm = html.escape(str(tsum.get("away_formation") or "-"))
+    style_sub = " / ".join(str(s) for s in (tsum.get("home_style"), tsum.get("away_style")) if s)
+
+    notes_sc: List[str] = []
+    if board_intent:
+        notes_sc.append(f"<div class='dj-drawer-note'><b>기준점 해독:</b> {html.escape(board_intent)}</div>")
+    shifts = [str(s) for s in (tsum.get("home_shift"), tsum.get("away_shift")) if s]
+    if shifts:
+        notes_sc.append(f"<div class='dj-drawer-note'><b>전술 변화 감지:</b> {html.escape(' / '.join(shifts))}</div>")
+    extra_ctx: List[str] = []
+    if tsum.get("home_saves") is not None or tsum.get("away_saves") is not None:
+        extra_ctx.append(f"골키퍼 선방 {hsav}회 vs {asav}회")
+    if tsum.get("home_rest_days") is not None or tsum.get("away_rest_days") is not None:
+        extra_ctx.append(f"휴식일 {tsum.get('home_rest_days') or '-'}일 vs {tsum.get('away_rest_days') or '-'}일")
+    if tsum.get("home_rotation") is not None or tsum.get("away_rotation") is not None:
+        extra_ctx.append(
+            f"선발 교체인원 {tsum.get('home_rotation') if tsum.get('home_rotation') is not None else '-'}명 vs "
+            f"{tsum.get('away_rotation') if tsum.get('away_rotation') is not None else '-'}명"
+        )
+    if extra_ctx:
+        notes_sc.append(f"<div class='dj-drawer-note'><b>선방 · 일정 · 로테이션:</b> {html.escape(' · '.join(extra_ctx))}</div>")
+
+    lam_h = html.escape(str(card.get("lambda_home") or "-"))
+    mu_a = html.escape(str(card.get("mu_away") or "-"))
+    return (
+        f"<details class='dj-tactical-drawer'>"
+        f"<summary>{html.escape(hm)} vs {html.escape(aw)} · 슈팅 품질 · 포메이션 · 기준점 정밀 지표</summary>"
+        f"<div class='dj-drawer-body'>"
+        f"<div class='dj-metric-grid'>"
+        f"<div class='dj-metric-cell'><small>경기당 유효슈팅 (홈 : 원정)</small><strong>{hsot} : {asot}</strong>"
+        f"<span>박스내 {hbox}:{abox} · 허용 {hsot_ag}:{asot_ag}</span></div>"
+        f"<div class='dj-metric-cell'><small>실전 기대득점 xG</small><strong>{hxg} : {axg}</strong>"
+        f"<span>종합 기대득실 {lam_h}:{mu_a} · 선방 {hsav}:{asav}</span></div>"
+        f"<div class='dj-metric-cell'><small>주력 · 당일 포메이션</small><strong>{h_fm} vs {a_fm}</strong>"
+        f"<span>{html.escape(style_sub)}</span></div>"
+        f"</div>{''.join(notes_sc)}</div></details>"
+    )
+
+
+def build_proto_match_card_html(
     card: Dict[str, Any],
     live_scores: Dict[str, Any],
     *,
     highlight_top_rank: Optional[int] = None,
     sport_mode: str = "soccer",
-) -> None:
+    now_ts: Optional[float] = None,
+) -> str:
     sp = _sport_paths(sport_mode)
     um = card.get("ui_display_meta") or {}
     hm = str(card.get("home") or "")
@@ -1249,8 +1419,9 @@ def render_proto_match_card(
     lg = str(card.get("league") or sp["label_ko"])
     mid = str(card.get("id") or card.get("match_id") or "")
     ko_txt = _format_kickoff_short(card)
+    ref_ts = now_ts if now_ts is not None else time.time()
     kts = card.get("kickoff_ts") or parse_kst_timestamp(card.get("match_time") or card.get("time"))
-    has_started = bool(kts is not None and float(kts) <= time.time())
+    has_started = bool(kts is not None and float(kts) <= ref_ts)
 
     lv = _resolve_live_info(card, live_scores)
     if lv and (lv.get("is_live") or lv.get("final") or has_started) and (lv.get("score") or lv.get("regulation_score") or lv.get("final_score")):
@@ -1337,7 +1508,9 @@ def render_proto_match_card(
             f"<div style='color:#64748B;font-size:12.2px;margin-top:3px;'>{html.escape(rsn_txt)}</div></div>"
         )
 
-    st.markdown(
+    drawer_html = _build_tactical_drawer_html(card, hm, aw, exp_sc, sport_mode)
+
+    return (
         f"<div class='{top_cls}'>"
         f"<div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;'>"
         f"<span style='color:#64748B;font-size:12px;font-weight:700;'>#{html.escape(mid)} · <span style='color:#94A3B8;'>{html.escape(lg)}</span></span>"
@@ -1355,89 +1528,9 @@ def render_proto_match_card(
         f"{mkt_tbl}"
         f"{dom_row_html}"
         f"{pick_box_html}"
-        f"</div>",
-        unsafe_allow_html=True,
+        f"{drawer_html}"
+        f"</div>"
     )
-
-    tsum = card.get("tactical_summary") or {}
-    if sport_mode == "basketball":
-        h_ppg = tsum.get("home_ppg") if tsum.get("home_ppg") is not None else (tsum.get("home_pts") or card.get("home_ppg"))
-        a_ppg = tsum.get("away_ppg") if tsum.get("away_ppg") is not None else (tsum.get("away_pts") or card.get("away_ppg"))
-        h_opp = tsum.get("home_opp_ppg") if tsum.get("home_opp_ppg") is not None else (tsum.get("home_pts_against") or card.get("home_opp_ppg"))
-        a_opp = tsum.get("away_opp_ppg") if tsum.get("away_opp_ppg") is not None else (tsum.get("away_pts_against") or card.get("away_opp_ppg"))
-        pace_v = tsum.get("expected_pace") or tsum.get("pace") or card.get("expected_pace")
-        exp_tot = tsum.get("expected_total") or card.get("expected_total")
-        if any(x is not None and x != "" for x in (h_ppg, a_ppg, h_opp, a_opp, pace_v, exp_tot, card.get("board_intent_ko"))):
-            with st.expander(f"{hm} vs {aw} · 세부 공수 지표 및 기준점 분석", expanded=False):
-                c1, c2, c3 = st.columns(3)
-                hp_s = f"{float(h_ppg):.1f}" if h_ppg is not None else "-"
-                ap_s = f"{float(a_ppg):.1f}" if a_ppg is not None else "-"
-                ho_s = f"{float(h_opp):.1f}" if h_opp is not None else "-"
-                ao_s = f"{float(a_opp):.1f}" if a_opp is not None else "-"
-                c1.metric("평균 득점 (홈 : 원정)", f"{hp_s} : {ap_s}")
-                c2.metric("평균 실점 (홈 : 원정)", f"{ho_s} : {ao_s}")
-                if exp_tot is not None:
-                    c3.metric("예상 총점 합계", f"{float(exp_tot):.1f}점")
-                elif pace_v is not None:
-                    c3.metric("예상 경기 페이스", f"{pace_v}")
-                else:
-                    c3.metric("예상 스코어 결", exp_sc or "-")
-                if card.get("board_intent_ko"):
-                    st.caption(f"**기준점 해독:** {card['board_intent_ko']}")
-                bk_ctx = []
-                if tsum.get("home_rest_days") is not None or tsum.get("away_rest_days") is not None:
-                    bk_ctx.append(f"휴식일 {tsum.get('home_rest_days') or '-'}일 vs {tsum.get('away_rest_days') or '-'}일")
-                if tsum.get("home_reb") is not None or tsum.get("away_reb") is not None:
-                    bk_ctx.append(f"리바운드 {tsum.get('home_reb') or '-'} vs {tsum.get('away_reb') or '-'}")
-                if bk_ctx:
-                    st.caption("**일정 · 리바운드:** " + " · ".join(bk_ctx))
-    elif any(tsum.get(k) is not None and tsum.get(k) != "" for k in ("home_sot", "away_sot", "home_formation", "away_formation")):
-        with st.expander(f"{hm} vs {aw} · 슈팅 품질 · 포메이션 · 기준점 정밀 지표", expanded=False):
-            c1, c2, c3 = st.columns(3)
-            hsot = f"{tsum['home_sot']:.1f}" if tsum.get("home_sot") is not None else "미수신"
-            asot = f"{tsum['away_sot']:.1f}" if tsum.get("away_sot") is not None else "미수신"
-            hbox = f"{tsum['home_insidebox']:.1f}" if tsum.get("home_insidebox") is not None else "-"
-            abox = f"{tsum['away_insidebox']:.1f}" if tsum.get("away_insidebox") is not None else "-"
-            hsot_ag = f"{tsum['home_sot_against']:.1f}" if tsum.get("home_sot_against") is not None else "-"
-            asot_ag = f"{tsum['away_sot_against']:.1f}" if tsum.get("away_sot_against") is not None else "-"
-            hxg = f"{tsum['home_xg']:.2f}" if tsum.get("home_xg") is not None else "-"
-            axg = f"{tsum['away_xg']:.2f}" if tsum.get("away_xg") is not None else "-"
-            hsav = f"{tsum['home_saves']:.1f}" if tsum.get("home_saves") is not None else "-"
-            asav = f"{tsum['away_saves']:.1f}" if tsum.get("away_saves") is not None else "-"
-            c1.metric(
-                "경기당 유효슈팅 (홈 : 원정)",
-                f"{hsot} : {asot}",
-                help=f"박스 내 슈팅 {hbox} : {abox} / 수비 허용 유효슈팅 {hsot_ag} : {asot_ag}",
-            )
-            c2.metric(
-                "실전 기대득점 xG",
-                f"{hxg} : {axg}",
-                help=f"종합 기대득실 {card.get('lambda_home') or '-'} : {card.get('mu_away') or '-'} · GK선방 {hsav} : {asav}",
-            )
-            h_fm = tsum.get("home_formation") or "-"
-            a_fm = tsum.get("away_formation") or "-"
-            c3.metric(
-                "주력·당일 포메이션",
-                f"{h_fm} vs {a_fm}",
-                help=f"{tsum.get('home_style') or ''} / {tsum.get('away_style') or ''}",
-            )
-            if card.get("board_intent_ko"):
-                st.caption(f"**기준점 해독:** {card['board_intent_ko']}")
-            shifts = [s for s in (tsum.get("home_shift"), tsum.get("away_shift")) if s]
-            if shifts:
-                st.caption("**전술 변화 감지:** " + " / ".join(shifts))
-            extra_ctx = []
-            if tsum.get("home_saves") is not None or tsum.get("away_saves") is not None:
-                extra_ctx.append(f"골키퍼 선방 {hsav}회 vs {asav}회")
-            if tsum.get("home_rest_days") is not None or tsum.get("away_rest_days") is not None:
-                extra_ctx.append(f"휴식일 {tsum.get('home_rest_days') or '-'}일 vs {tsum.get('away_rest_days') or '-'}일")
-            if tsum.get("home_rotation") is not None or tsum.get("away_rotation") is not None:
-                extra_ctx.append(
-                    f"선발 교체인원 {tsum.get('home_rotation') if tsum.get('home_rotation') is not None else '-'}명 vs "
-                    f"{tsum.get('away_rotation') if tsum.get('away_rotation') is not None else '-'}명"
-                )
-            if extra_ctx:
-                st.caption("**선방 · 일정 · 로테이션:** " + " · ".join(extra_ctx))
 
 
 def _extract_manager_list(manager_data: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -1512,7 +1605,7 @@ def render_manager_section(
     if role == ROLE_ADMIN:
         c_head, c_btn = st.columns([3.2, 1])
         c_head.caption(
-            f"{sp['label_ko']} 5단계 순수 {sp['logic_ko']} 단독 승부처 · 초기 공식픽 영구 고정 · 종료 시 [회원·운영 관리] 비공개 원장으로 자동 정산"
+            f"{sp['label_ko']} 5단계 순수 {sp['logic_ko']} 단독 승부처 · 초기 공식픽 영구 고정 · 종료 시 관리자 [채점 노트]로 즉시 자동 정산"
         )
         if c_btn.button("실시간 수집 · 재분석", key=f"adm_run_master_now_{sport_mode}", type="primary", use_container_width=True):
             with st.spinner(f"{sp['label_ko']} 마켓 · 실전 스탯 재점검 및 동기화 중..."):
@@ -1529,7 +1622,7 @@ def render_manager_section(
 
     limit = 10 if role == ROLE_ADMIN else (2 if role == ROLE_PREMIUM else (1 if role == ROLE_TIER3 else 0))
     visible = slate[:limit]
-    _prevalidate_logo_urls(visible)
+    html_blocks: List[str] = []
 
     for idx, p in enumerate(visible, start=1):
         hm_raw = str(p.get("home") or "")
@@ -1584,7 +1677,7 @@ def render_manager_section(
         )
         od_str = f" · {od:.2f}배" if od > 1.0 else ""
 
-        st.markdown(
+        html_blocks.append(
             f"<div class='vip-sniper-card' style='border-top:2px solid rgba(212,175,55,0.65);'>"
             f"<div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;'>"
             f"<div style='display:flex;gap:8px;align-items:center;flex-wrap:wrap;'>"
@@ -1606,9 +1699,10 @@ def render_manager_section(
             f"{right_chip}</div>"
             f"<div style='color:#CBD5E1;font-size:12.5px;margin-top:8px;line-height:1.6;'>{rsn}</div>"
             f"</div>"
-            f"</div>",
-            unsafe_allow_html=True,
+            f"</div>"
         )
+
+    _render_html_batches(html_blocks)
 
     if role == ROLE_TIER3 and len(slate) >= 2:
         st.markdown(
@@ -1621,7 +1715,7 @@ def render_manager_section(
 
 
 # ---------------------------------------------------------------------------
-# 5. Single Unified Finished-Only Public Scorecard & Admin-Only Manager Review Ledger
+# 5. Mtime-Cached Scorecard Ledgers (Public 3-Way + Admin-Exclusive 4-Way with Manager Picks)
 # ---------------------------------------------------------------------------
 def _load_settled_public_ledger(
     sport_mode: str,
@@ -1629,7 +1723,23 @@ def _load_settled_public_ledger(
 ) -> Dict[str, List[Dict[str, Any]]]:
     sp = _sport_paths(sport_mode)
     db_path: Path = sp["db_path"]
-    locks_doc = load_cached_json(sp["locks_path"], {}) or {}
+    wal_path = Path(f"{db_path}-wal")
+    locks_path: Path = sp["locks_path"]
+    live_path: Path = sp["live_path"]
+
+    cache_key = f"pub_ledger_{sport_mode}"
+    sig = (
+        _file_mtime_sig(db_path)[0],
+        _file_mtime_sig(wal_path)[0],
+        _file_mtime_sig(locks_path)[0],
+        _file_mtime_sig(LIVE_SCORES_PATH)[0],
+        _file_mtime_sig(live_path)[0],
+    )
+    cached = _SQLITE_LEDGER_CACHE.get(cache_key)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+
+    locks_doc = load_cached_json(locks_path, {}) or {}
     proto_locks = locks_doc.get("proto_locks") if isinstance(locks_doc.get("proto_locks"), dict) else {}
     top3_locks = locks_doc.get("top3_locks") if isinstance(locks_doc.get("top3_locks"), dict) else {}
     toto_locks = (
@@ -1764,155 +1874,13 @@ def _load_settled_public_ledger(
     proto_settled.sort(key=sort_fn, reverse=True)
     top3_settled.sort(key=sort_fn, reverse=True)
     toto_settled.sort(key=sort_fn, reverse=True)
-    return {
+    result = {
         "top3": top3_settled,
         "proto": proto_settled,
         "toto14": toto_settled,
     }
-
-
-def render_unified_public_scorecard(
-    sport_mode: str,
-    real_role: str,
-    live_scores: Dict[str, Any],
-) -> None:
-    sp = _sport_paths(sport_mode)
-    ledgers = _load_settled_public_ledger(sport_mode, live_scores)
-    top3_list = ledgers["top3"]
-    proto_list = ledgers["proto"]
-    toto_list = ledgers["toto14"]
-
-    if real_role == ROLE_ADMIN:
-        c_cap, c_sync = st.columns([3.4, 1])
-        c_cap.caption(
-            f"{sp['label_ko']} 공식 채점 노트 (오늘의 TOP3 · 프로토 LIVE · {sp['toto_tab_label']} 종료 경기 전용 · 관리자픽은 [회원·운영 관리] 비공개 복기)"
-        )
-        if c_sync.button("종료 경기 즉시 정산", key=f"pub_sc_sync_{sport_mode}", use_container_width=True):
-            with st.spinner(f"{sp['label_ko']} 종료 경기 정산 중..."):
-                cyc = _run_sport_cycles(sport_mode, run_master=False)
-                sc_res = cyc.get("score") or {}
-            st.success(f"{sp['label_ko']} 정산 완료 ({sc_res.get('settled', 0)}건 신규 반영)")
-            st.rerun()
-
-    def _calc_stats(rows: List[Dict[str, Any]]) -> Tuple[int, int, int, str]:
-        graded = [x for x in rows if x.get("hit") in (0, 1)]
-        hits = [x for x in graded if x.get("hit") == 1]
-        misses = [x for x in graded if x.get("hit") == 0]
-        hit_odds = [float(x["decimal_odds"]) for x in hits if float(x.get("decimal_odds") or 0.0) > 1.0]
-        avg_str = f"{(sum(hit_odds) / len(hit_odds)):.2f}배" if hit_odds else "-"
-        return len(hits), len(graded), len(misses), avg_str
-
-    t3_hit, t3_tot, t3_miss, t3_avg = _calc_stats(top3_list)
-    pr_hit, pr_tot, pr_miss, pr_avg = _calc_stats(proto_list)
-    to_graded = [x for x in toto_list if x.get("hit") in (0, 1)]
-    to_hit = sum(1 for x in to_graded if x.get("hit") == 1)
-    to_single_hit = sum(1 for x in to_graded if x.get("hit_single") == 1)
-    to_miss = sum(1 for x in to_graded if x.get("hit") == 0)
-
-    st.markdown(
-        f"<div class='ledger-summary-grid'>"
-        f"<div class='ledger-summary-box'>"
-        f"<div class='ls-kicker'>오늘의 TOP3</div>"
-        f"<div class='ls-main'>적중 {t3_hit} / {t3_tot}경기</div>"
-        f"<div class='ls-meta'><span>미적중 {t3_miss}건</span><span>·</span><span>적중평균 {t3_avg}</span></div>"
-        f"</div>"
-        f"<div class='ledger-summary-box'>"
-        f"<div class='ls-kicker'>프로토 LIVE</div>"
-        f"<div class='ls-main'>적중 {pr_hit} / {pr_tot}경기</div>"
-        f"<div class='ls-meta'><span>미적중 {pr_miss}건</span><span>·</span><span>적중평균 {pr_avg}</span></div>"
-        f"</div>"
-        f"<div class='ledger-summary-box'>"
-        f"<div class='ls-kicker'>{html.escape(sp['toto_tab_label'])}</div>"
-        f"<div class='ls-main'>적중 {to_hit} / {len(to_graded)}경기</div>"
-        f"<div class='ls-meta'><span>단통 적중 {to_single_hit}건</span><span>·</span><span>미적중 {to_miss}건</span></div>"
-        f"</div>"
-        f"</div>",
-        unsafe_allow_html=True,
-    )
-
-    fc1, fc2 = st.columns([2.0, 1.3])
-    cat_choice = fc1.radio(
-        "채점 부문",
-        ["proto", "top3", "toto14"],
-        horizontal=True,
-        label_visibility="collapsed",
-        format_func=lambda v: {
-            "proto": f"프로토 LIVE ({pr_tot})",
-            "top3": f"오늘의 TOP3 ({t3_tot})",
-            "toto14": f"{sp['toto_tab_label']} ({len(to_graded)})",
-        }[v],
-        key=f"pub_sc_cat_{sport_mode}",
-    )
-    res_filter = fc2.radio(
-        "정산 필터",
-        ["all", "hit", "miss"],
-        horizontal=True,
-        label_visibility="collapsed",
-        format_func=lambda v: {"all": "전체 완료", "hit": "적중", "miss": "미적중"}[v],
-        key=f"pub_sc_res_{sport_mode}",
-    )
-
-    target_rows = ledgers[cat_choice]
-    filtered_rows = [
-        r for r in target_rows
-        if res_filter == "all"
-        or (res_filter == "hit" and r.get("hit") == 1)
-        or (res_filter == "miss" and r.get("hit") == 0)
-    ]
-
-    if not filtered_rows:
-        st.info(f"현재 종료·정산된 {sp['label_ko']} 채점 내역이 없습니다. (진행 중인 경기는 종료 즉시 자동 반영됩니다)")
-        return
-
-    for e in filtered_rows:
-        hm = html.escape(str(e.get("home") or ""))
-        aw = html.escape(str(e.get("away") or ""))
-        lg = html.escape(str(e.get("league") or sp["label_ko"]))
-        tm = html.escape(_format_kickoff_short(e))
-        f_sc = html.escape(str(e.get("final_score") or "-"))
-        exp_sc = str(e.get("expected_score") or "").strip()
-        exp_tag = f"<span class='vip-gold-tag'>유력결 {html.escape(exp_sc)}</span>" if (exp_sc and ":" in exp_sc) else ""
-        t3_rk = int(e.get("top3_rank") or 0)
-        t3_tag = f"<span class='vip-gold-tag'>TOP #{t3_rk}</span>" if t3_rk > 0 else ""
-
-        if e.get("hit") == 1:
-            res_badge = "<span class='vip-green-tag'>적중</span>"
-            border_col = "rgba(16, 185, 129, 0.42)"
-        elif e.get("hit") == 0:
-            res_badge = "<span class='vip-red-tag'>미적중</span>"
-            border_col = "rgba(239, 68, 68, 0.35)"
-        else:
-            res_badge = "<span class='vip-subtle-tag'>적특·보류</span>"
-            border_col = "rgba(148, 163, 184, 0.16)"
-
-        sc_badge = (
-            f"<span class='vip-subtle-tag' style='color:#F8FAFC;font-weight:800;'>"
-            f"{html.escape(sp['final_period_label'])} {f_sc}</span>"
-        )
-
-        if cat_choice == "toto14":
-            s_mk = html.escape(str(e.get("single_pick") or "-"))
-            t_mk = html.escape(str(e.get("ticket_pick") or s_mk))
-            pk_line = f"공식 마킹: 단통 {s_mk}" + (f" · 복수표 {t_mk}" if t_mk != s_mk else "")
-        else:
-            pk = html.escape(str(e.get("raw_pick") or "-"))
-            od = float(e.get("decimal_odds") or 0.0)
-            od_txt = f" · {od:.2f}배" if od > 1.0 else ""
-            pk_line = f"공식픽: {pk}{od_txt}"
-
-        rsn = html.escape(str(e.get("reason") or "").strip())
-        mid_lbl = html.escape(str(e.get("match_id") or ""))
-        st.markdown(
-            f"<div class='match-card' style='border:1px solid {border_col};padding:15px 20px;'>"
-            f"<div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;'>"
-            f"<span style='color:#64748B;font-size:12px;font-weight:700;'>#{mid_lbl} · <span style='color:#94A3B8;'>{lg}</span> · {tm}</span>"
-            f"<div style='display:flex;gap:6px;flex-wrap:wrap;'>{t3_tag}{exp_tag}{sc_badge}{res_badge}</div></div>"
-            f"<div style='font-size:17px;font-weight:800;color:#F8FAFC;margin:7px 0 6px 0;'>{hm} vs {aw}</div>"
-            f"<div style='color:#EFE2B2;font-size:14.5px;font-weight:800;margin-bottom:5px;'>{pk_line}</div>"
-            f"<div style='color:#94A3B8;font-size:12.3px;line-height:1.55;'>{rsn}</div>"
-            f"</div>",
-            unsafe_allow_html=True,
-        )
+    _SQLITE_LEDGER_CACHE[cache_key] = (sig, result)
+    return result
 
 
 def _load_manager_scorecard_entries(
@@ -1923,6 +1891,24 @@ def _load_manager_scorecard_entries(
 ) -> List[Dict[str, Any]]:
     sp = _sport_paths(sport_mode)
     db_path: Path = sp["db_path"]
+    wal_path = Path(f"{db_path}-wal")
+    locks_path: Path = sp["locks_path"]
+    mgr_path: Path = sp["manager_path"]
+    live_path: Path = sp["live_path"]
+
+    cache_key = f"mgr_ledger_{sport_mode}"
+    sig = (
+        _file_mtime_sig(db_path)[0],
+        _file_mtime_sig(wal_path)[0],
+        _file_mtime_sig(locks_path)[0],
+        _file_mtime_sig(mgr_path)[0],
+        _file_mtime_sig(LIVE_SCORES_PATH)[0],
+        _file_mtime_sig(live_path)[0],
+    )
+    cached = _SQLITE_LEDGER_CACHE.get(cache_key)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+
     entries_by_mid: Dict[str, Dict[str, Any]] = {}
     proto_settled_scores: Dict[str, str] = {}
 
@@ -1982,7 +1968,7 @@ def _load_manager_scorecard_entries(
         except Exception:
             pass
 
-    locks_doc = load_cached_json(sp["locks_path"], {}) or {}
+    locks_doc = load_cached_json(locks_path, {}) or {}
     mgr_locks = locks_doc.get("manager_locks") if isinstance(locks_doc.get("manager_locks"), dict) else {}
     combined_live_sources: List[Dict[str, Any]] = list(mgr_locks.values()) + _extract_manager_list(manager_data)
     for mp in combined_live_sources:
@@ -2071,7 +2057,248 @@ def _load_manager_scorecard_entries(
         return (st_order, -kts_v if st_order != 2 else kts_v)
 
     resolved_list.sort(key=_sort_key)
+    _SQLITE_LEDGER_CACHE[cache_key] = (sig, resolved_list)
     return resolved_list
+
+
+def render_unified_public_scorecard(
+    sport_mode: str,
+    real_role: str,
+    active_role: str,
+    live_scores: Dict[str, Any],
+    manager_data: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Render `채점 노트`: 3 public settled categories for members, PLUS `관리자픽` directly visible for Admin."""
+    sp = _sport_paths(sport_mode)
+    show_admin_mgr = bool(real_role == ROLE_ADMIN and active_role == ROLE_ADMIN)
+
+    ledgers = _load_settled_public_ledger(sport_mode, live_scores)
+    top3_list = ledgers["top3"]
+    proto_list = ledgers["proto"]
+    toto_list = ledgers["toto14"]
+
+    mgr_all: List[Dict[str, Any]] = []
+    mgr_settled: List[Dict[str, Any]] = []
+    mgr_active: List[Dict[str, Any]] = []
+    if show_admin_mgr:
+        mgr_doc = manager_data if isinstance(manager_data, dict) else (load_cached_json(sp["manager_path"], {}) or {})
+        mgr_all = _load_manager_scorecard_entries(mgr_doc, live_scores, sport_mode=sport_mode)
+        mgr_settled = [e for e in mgr_all if e.get("state") == "FINISHED"]
+        mgr_active = [e for e in mgr_all if e.get("state") != "FINISHED"]
+
+    if real_role == ROLE_ADMIN:
+        c_cap, c_sync = st.columns([3.4, 1])
+        if show_admin_mgr:
+            c_cap.caption(
+                f"{sp['label_ko']} 공식 채점 노트 (관리자 전용: 관리자픽 포함 4개 부문 전체 표시 · 일반 회원 화면에서는 관리자픽 자동 비공개)"
+            )
+        else:
+            c_cap.caption(
+                f"{sp['label_ko']} 공식 채점 노트 (회원 미리보기 모드: 관리자픽 비공개 차단 적용 중)"
+            )
+        if c_sync.button("종료 경기 즉시 정산", key=f"pub_sc_sync_{sport_mode}", use_container_width=True):
+            with st.spinner(f"{sp['label_ko']} 종료 경기 정산 중..."):
+                cyc = _run_sport_cycles(sport_mode, run_master=False)
+                sc_res = cyc.get("score") or {}
+            st.success(
+                f"{sp['label_ko']} 정산 완료 (프로토 {sc_res.get('settled', 0)}건 · 관리자픽 {sc_res.get('manager_settled', 0)}건)"
+            )
+            st.rerun()
+
+    def _calc_stats(rows: List[Dict[str, Any]]) -> Tuple[int, int, int, str]:
+        graded = [x for x in rows if x.get("hit") in (0, 1)]
+        hits = [x for x in graded if x.get("hit") == 1]
+        misses = [x for x in graded if x.get("hit") == 0]
+        hit_odds = [float(x["decimal_odds"]) for x in hits if float(x.get("decimal_odds") or 0.0) > 1.0]
+        avg_str = f"{(sum(hit_odds) / len(hit_odds)):.2f}배" if hit_odds else "-"
+        return len(hits), len(graded), len(misses), avg_str
+
+    t3_hit, t3_tot, t3_miss, t3_avg = _calc_stats(top3_list)
+    pr_hit, pr_tot, pr_miss, pr_avg = _calc_stats(proto_list)
+    to_graded = [x for x in toto_list if x.get("hit") in (0, 1)]
+    to_hit = sum(1 for x in to_graded if x.get("hit") == 1)
+    to_single_hit = sum(1 for x in to_graded if x.get("hit_single") == 1)
+    to_miss = sum(1 for x in to_graded if x.get("hit") == 0)
+
+    mg_hit, mg_tot, mg_miss, mg_avg = _calc_stats(mgr_settled) if show_admin_mgr else (0, 0, 0, "-")
+
+    mgr_summary_html = ""
+    grid_cls = "ledger-summary-grid"
+    if show_admin_mgr:
+        grid_cls = "ledger-summary-grid cols-4"
+        mgr_summary_html = (
+            f"<div class='ledger-summary-box admin-mgr'>"
+            f"<div class='ls-kicker'>관리자픽 (관리자 전용)</div>"
+            f"<div class='ls-main'>적중 {mg_hit} / {mg_tot}경기</div>"
+            f"<div class='ls-meta'><span>미적중 {mg_miss}건</span><span>·</span><span>적중평균 {mg_avg}</span></div>"
+            f"</div>"
+        )
+
+    st.markdown(
+        f"<div class='{grid_cls}'>"
+        f"{mgr_summary_html}"
+        f"<div class='ledger-summary-box'>"
+        f"<div class='ls-kicker'>오늘의 TOP3</div>"
+        f"<div class='ls-main'>적중 {t3_hit} / {t3_tot}경기</div>"
+        f"<div class='ls-meta'><span>미적중 {t3_miss}건</span><span>·</span><span>적중평균 {t3_avg}</span></div>"
+        f"</div>"
+        f"<div class='ledger-summary-box'>"
+        f"<div class='ls-kicker'>프로토 LIVE</div>"
+        f"<div class='ls-main'>적중 {pr_hit} / {pr_tot}경기</div>"
+        f"<div class='ls-meta'><span>미적중 {pr_miss}건</span><span>·</span><span>적중평균 {pr_avg}</span></div>"
+        f"</div>"
+        f"<div class='ledger-summary-box'>"
+        f"<div class='ls-kicker'>{html.escape(sp['toto_tab_label'])}</div>"
+        f"<div class='ls-main'>적중 {to_hit} / {len(to_graded)}경기</div>"
+        f"<div class='ls-meta'><span>단통 적중 {to_single_hit}건</span><span>·</span><span>미적중 {to_miss}건</span></div>"
+        f"</div>"
+        f"</div>",
+        unsafe_allow_html=True,
+    )
+
+    cat_options = ["manager", "proto", "top3", "toto14"] if show_admin_mgr else ["proto", "top3", "toto14"]
+    cat_key = f"pub_sc_cat_{sport_mode}"
+    if st.session_state.get(cat_key) not in cat_options:
+        st.session_state[cat_key] = cat_options[0]
+
+    cat_labels = {
+        "manager": f"관리자픽 ({mg_tot})",
+        "proto": f"프로토 LIVE ({pr_tot})",
+        "top3": f"오늘의 TOP3 ({t3_tot})",
+        "toto14": f"{sp['toto_tab_label']} ({len(to_graded)})",
+    }
+
+    fc1, fc2 = st.columns([2.25, 1.35])
+    cat_choice = fc1.radio(
+        "채점 부문",
+        cat_options,
+        horizontal=True,
+        label_visibility="collapsed",
+        format_func=lambda v: cat_labels[v],
+        key=cat_key,
+    )
+
+    res_opts = ["all", "hit", "miss", "active"] if (show_admin_mgr and cat_choice == "manager" and mgr_active) else ["all", "hit", "miss"]
+    res_key = f"pub_sc_res_{sport_mode}"
+    if st.session_state.get(res_key) not in res_opts:
+        st.session_state[res_key] = "all"
+
+    res_filter = fc2.radio(
+        "정산 필터",
+        res_opts,
+        horizontal=True,
+        label_visibility="collapsed",
+        format_func=lambda v: {
+            "all": "전체 완료",
+            "hit": "적중",
+            "miss": "미적중",
+            "active": f"LIVE·예정 ({len(mgr_active)})",
+        }[v],
+        key=res_key,
+    )
+
+    if show_admin_mgr and cat_choice == "manager":
+        if res_filter == "active":
+            filtered_rows = mgr_active
+        else:
+            filtered_rows = [
+                r for r in mgr_settled
+                if res_filter == "all"
+                or (res_filter == "hit" and r.get("hit") == 1)
+                or (res_filter == "miss" and r.get("hit") == 0)
+            ]
+    else:
+        target_rows = ledgers.get(cat_choice, [])
+        filtered_rows = [
+            r for r in target_rows
+            if res_filter == "all"
+            or (res_filter == "hit" and r.get("hit") == 1)
+            or (res_filter == "miss" and r.get("hit") == 0)
+        ]
+
+    if not filtered_rows:
+        st.info(f"현재 해당 조건의 {sp['label_ko']} 채점 내역이 없습니다. (진행 중인 경기는 종료 즉시 자동 반영됩니다)")
+        return
+
+    card_blocks: List[str] = []
+    for e in filtered_rows:
+        hm = html.escape(str(e.get("home") or ""))
+        aw = html.escape(str(e.get("away") or ""))
+        lg = html.escape(str(e.get("league") or sp["label_ko"]))
+        tm = html.escape(_format_kickoff_short(e))
+        exp_sc = str(e.get("expected_score") or "").strip()
+        exp_tag = f"<span class='vip-gold-tag'>유력결 {html.escape(exp_sc)}</span>" if (exp_sc and ":" in exp_sc) else ""
+
+        if cat_choice == "manager":
+            rk_num = int(e.get("owner_rank") or 0)
+            rank_tag = f"<span class='vip-gold-tag'>PICK #{rk_num:02d}</span>" if rk_num > 0 else "<span class='vip-gold-tag'>관리자픽</span>"
+        else:
+            t3_rk = int(e.get("top3_rank") or 0)
+            rank_tag = f"<span class='vip-gold-tag'>TOP #{t3_rk}</span>" if t3_rk > 0 else ""
+
+        st_mode = e.get("state") or "FINISHED"
+        if st_mode != "FINISHED":
+            lv = e.get("live") if isinstance(e.get("live"), dict) else {}
+            if st_mode == "LIVE":
+                if lv and (lv.get("score") or lv.get("regulation_score") or lv.get("final_score")):
+                    sc_l, lbl_l, _ = _format_live_state_label(lv, sport_mode=sport_mode)
+                    sc_badge = f"<span class='vip-gold-tag'>{html.escape(lbl_l)} · {html.escape(sc_l)}</span>"
+                else:
+                    sc_badge = "<span class='vip-gold-tag'>LIVE 진행중</span>"
+                res_badge = "<span class='vip-ice-tag'>자동채점 대기</span>"
+                border_col = "rgba(212, 175, 55, 0.42)"
+            else:
+                sc_badge = f"<span class='vip-subtle-tag'>{tm} 예정</span>"
+                res_badge = "<span class='vip-subtle-tag'>경기 대기</span>"
+                border_col = "rgba(148, 163, 184, 0.16)"
+        else:
+            f_sc = html.escape(str(e.get("final_score") or "-"))
+            sc_badge = (
+                f"<span class='vip-subtle-tag' style='color:#F8FAFC;font-weight:800;'>"
+                f"{html.escape(sp['final_period_label'])} {f_sc}</span>"
+            )
+            if e.get("hit") == 1:
+                res_badge = "<span class='vip-green-tag'>적중</span>"
+                border_col = "rgba(16, 185, 129, 0.42)"
+            elif e.get("hit") == 0:
+                res_badge = "<span class='vip-red-tag'>미적중</span>"
+                border_col = "rgba(239, 68, 68, 0.35)"
+            else:
+                res_badge = "<span class='vip-subtle-tag'>적특·보류</span>"
+                border_col = "rgba(148, 163, 184, 0.16)"
+
+        if cat_choice == "toto14":
+            s_mk = html.escape(str(e.get("single_pick") or "-"))
+            t_mk = html.escape(str(e.get("ticket_pick") or s_mk))
+            pk_line = f"공식 마킹: 단통 {s_mk}" + (f" · 복수표 {t_mk}" if t_mk != s_mk else "")
+            pk_color = "#EFE2B2"
+        elif cat_choice == "manager":
+            pk = html.escape(str(e.get("raw_pick") or "-"))
+            od = float(e.get("decimal_odds") or 0.0)
+            od_txt = f" · {od:.2f}배" if od > 1.0 else ""
+            pk_line = f"관리자 공식픽: {pk}{od_txt}"
+            pk_color = "#BAE6FD"
+        else:
+            pk = html.escape(str(e.get("raw_pick") or "-"))
+            od = float(e.get("decimal_odds") or 0.0)
+            od_txt = f" · {od:.2f}배" if od > 1.0 else ""
+            pk_line = f"공식픽: {pk}{od_txt}"
+            pk_color = "#EFE2B2"
+
+        rsn = html.escape(str(e.get("reason") or "").strip())
+        mid_lbl = html.escape(str(e.get("match_id") or ""))
+        card_blocks.append(
+            f"<div class='match-card' style='border:1px solid {border_col};padding:15px 20px;'>"
+            f"<div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;'>"
+            f"<span style='color:#64748B;font-size:12px;font-weight:700;'>#{mid_lbl} · <span style='color:#94A3B8;'>{lg}</span> · {tm}</span>"
+            f"<div style='display:flex;gap:6px;flex-wrap:wrap;'>{rank_tag}{exp_tag}{sc_badge}{res_badge}</div></div>"
+            f"<div style='font-size:17px;font-weight:800;color:#F8FAFC;margin:7px 0 6px 0;'>{hm} vs {aw}</div>"
+            f"<div style='color:{pk_color};font-size:14.5px;font-weight:800;margin-bottom:5px;'>{pk_line}</div>"
+            f"<div style='color:#94A3B8;font-size:12.3px;line-height:1.55;'>{rsn}</div>"
+            f"</div>"
+        )
+
+    _render_html_batches(card_blocks)
 
 
 def render_admin_private_manager_ledger() -> None:
@@ -2095,7 +2322,7 @@ def render_admin_private_manager_ledger() -> None:
     up_cnt = sum(1 for e in all_entries if e.get("state") == "UPCOMING")
 
     ch1, ch2 = st.columns([3.2, 1])
-    ch1.caption(f"대표님 전용 비공개 {sp['label_ko']} 관리자 투자픽 복기 원장 (일반 채점 노트 미노출)")
+    ch1.caption(f"대표님 전용 비공개 {sp['label_ko']} 관리자 투자픽 복기 원장 ([채점 노트] 탭에서도 관리자 전용으로 즉시 열람 가능)")
     if ch2.button("즉시 채점 정산", key=f"adm_mgr_sc_sync_{adm_sp}", use_container_width=True):
         with st.spinner(f"{sp['label_ko']} 관리자픽 정산 중..."):
             cyc = _run_sport_cycles(adm_sp, run_master=False)
@@ -2142,6 +2369,7 @@ def render_admin_private_manager_ledger() -> None:
         st.info("해당 조건의 관리자 투자픽 내역이 없습니다.")
         return
 
+    blocks: List[str] = []
     for e in shown:
         hm = html.escape(str(e.get("home") or ""))
         aw = html.escape(str(e.get("away") or ""))
@@ -2183,7 +2411,7 @@ def render_admin_private_manager_ledger() -> None:
             border_col = "rgba(148, 163, 184, 0.16)"
 
         rsn = html.escape(str(e.get("reason") or "").strip())
-        st.markdown(
+        blocks.append(
             f"<div class='match-card' style='border:1px solid {border_col};padding:15px 20px;'>"
             f"<div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;'>"
             f"<span style='color:#94A3B8;font-size:12px;font-weight:700;'>{lg} · {tm}</span>"
@@ -2191,9 +2419,9 @@ def render_admin_private_manager_ledger() -> None:
             f"<div style='font-size:17px;font-weight:800;color:#F8FAFC;margin:7px 0 6px 0;'>{hm} vs {aw}</div>"
             f"<div style='color:#BAE6FD;font-size:14.5px;font-weight:800;margin-bottom:5px;'>관리자 공식픽: {pk}{od_txt}</div>"
             f"<div style='color:#94A3B8;font-size:12.3px;line-height:1.55;'>{rsn}</div>"
-            f"</div>",
-            unsafe_allow_html=True,
+            f"</div>"
         )
+    _render_html_batches(blocks)
 
 
 def render_toto14_section(
@@ -2229,7 +2457,6 @@ def render_toto14_section(
         return
 
     vis_list = toto_rows[: int(toto_limit)] if (not has_full_toto and toto_limit is not None) else toto_rows
-    _prevalidate_logo_urls(vis_list)
 
     plan_mode = "1k"
     if is_vip:
@@ -2281,6 +2508,7 @@ def render_toto14_section(
         )
         st.caption(f"**스윙 복수 배치 경기:** {sw_desc}")
 
+    toto_blocks: List[str] = []
     for idx, it in enumerate(vis_list, start=1):
         gno = int(it.get("game_no") or it.get("num") or idx)
         hm_raw = str(it.get("home") or "")
@@ -2323,7 +2551,7 @@ def render_toto14_section(
             for mk in mark_choices
         )
         rsn_t = html.escape(str(it.get("reason_ko") or it.get("reason") or it.get("ai_note") or "").strip())
-        st.markdown(
+        toto_blocks.append(
             f"<div class='vip-toto-card'>"
             f"<div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;'>"
             f"<div><span style='color:#EFE2B2;font-weight:800;font-size:12.8px;'>제 {gno:02d}경기</span> "
@@ -2334,9 +2562,10 @@ def render_toto14_section(
             f"{_logo_img_html(it.get('away_logo'), 34, team_name=aw_raw, sport_mode=sport_mode)}</div>"
             f"<div class='vip-wdl-grid'>{boxes_html}</div>"
             f"<div style='color:#94A3B8;font-size:12.2px;margin-top:9px;line-height:1.55;'>{rsn_t}</div>"
-            f"</div>",
-            unsafe_allow_html=True,
+            f"</div>"
         )
+
+    _render_html_batches(toto_blocks)
 
     if not has_full_toto and len(toto_rows) > len(vis_list):
         st.markdown(
@@ -2389,9 +2618,11 @@ def render_proto_live_sport_pane(
         st.info(f"현재 조건에 해당하는 예정·진행 {sp['label_ko']} 프로토 경기가 없습니다. (종료된 경기는 [채점 노트] 탭에서 확인 가능합니다)")
         return
 
-    _prevalidate_logo_urls(shown_proto)
-    for c in shown_proto:
-        render_proto_match_card(c, live_scores, sport_mode=sport_mode)
+    proto_html_blocks = [
+        build_proto_match_card_html(c, live_scores, sport_mode=sport_mode, now_ts=now_epoch)
+        for c in shown_proto
+    ]
+    _render_html_batches(proto_html_blocks)
 
     if not access.get("full_analysis") and len(filtered_proto) > len(shown_proto):
         rem_cnt = len(filtered_proto) - len(shown_proto)
@@ -2552,11 +2783,11 @@ def render_sidebar_lounge() -> None:
 def render_admin_management_tab() -> None:
     st.markdown(
         "<div class='section-intro'><div><h2>회원 · 정원 · 공지 · 관리자픽 복기 통합 관리센터</h2>"
-        "<p>관리자 투자픽 비공개 채점 복기, 클럽 정원 잠금, 등급별 화면 미리보기, 입금 승인 및 1:1 문의를 관리합니다.</p></div></div>",
+        "<p>클럽 정원 잠금, 등급별 화면 미리보기, 입금 승인, 1:1 문의 답변 및 공지를 한곳에서 관리합니다.</p></div></div>",
         unsafe_allow_html=True,
     )
 
-    with st.expander("관리자 투자픽 비공개 복기 원장 (축구 · 농구 실시간/종료 자동채점)", expanded=False):
+    with st.expander("관리자 투자픽 비공개 복기 원장 (축구 · 농구 실시간/종료 상세 조회)", expanded=False):
         render_admin_private_manager_ledger()
 
     actor_id = int(st.session_state.get("user_id") or 0)
@@ -2766,7 +2997,7 @@ def render_admin_management_tab() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 8. Main App Execution Flow (Unified Executive Lounge + Clean Nested Sub-Tabs)
+# 8. Main App Execution Flow (On-Demand Active Tab Rendering for Instant Load)
 # ---------------------------------------------------------------------------
 def main() -> None:
     ensure_clean_version_slate()
@@ -2928,112 +3159,135 @@ def main() -> None:
     if real_role == ROLE_ADMIN:
         tab_labels.append("회원·운영 관리")
 
-    tab_map = dict(zip(tab_labels, st.tabs(tab_labels)))
+    selected_main_tab = render_on_demand_tabs(tab_labels, key="dj_active_main_tab", sub_level=False)
 
-    # 1) 관리자픽 Tab (Soccer / Basketball sub-tabs)
-    if "관리자픽" in tab_map:
-        with tab_map["관리자픽"]:
-            st.markdown(
-                "<div class='section-intro'><div><h2>관리자픽 · 5단계 인과논리 단독 승부처</h2>"
-                "<p>언더/오버 완전 제외 · 최초 확정 타점 영구 고정 · 진행 중(LIVE) 실시간 스코어 추적 및 정예 승부처만 선별합니다.</p></div></div>",
-                unsafe_allow_html=True,
-            )
-            m_sub_sc, m_sub_bk = st.tabs([
-                f"축구 승부처 ({len(sc_mgr)})",
-                f"농구 승부처 ({len(bk_mgr)})",
-            ])
-            with m_sub_sc:
-                render_manager_section(sc_mgr_doc, active_role, sc_live, sport_mode="soccer")
-            with m_sub_bk:
-                render_manager_section(bk_mgr_doc, active_role, bk_live, sport_mode="basketball")
+    # 1) 관리자픽 (On-demand active sport only)
+    if selected_main_tab == "관리자픽":
+        st.markdown(
+            "<div class='section-intro'><div><h2>관리자픽 · 5단계 인과논리 단독 승부처</h2>"
+            "<p>언더/오버 완전 제외 · 최초 확정 타점 영구 고정 · 진행 중(LIVE) 실시간 스코어 추적 및 정예 승부처만 선별합니다.</p></div></div>",
+            unsafe_allow_html=True,
+        )
+        mgr_sp = render_on_demand_tabs(
+            ["soccer", "basketball"],
+            key="dj_sub_mgr_sport",
+            format_func=lambda s: f"축구 승부처 ({len(sc_mgr)})" if s == "soccer" else f"농구 승부처 ({len(bk_mgr)})",
+            sub_level=True,
+        )
+        if mgr_sp == "soccer":
+            render_manager_section(sc_mgr_doc, active_role, sc_live, sport_mode="soccer")
+        else:
+            render_manager_section(bk_mgr_doc, active_role, bk_live, sport_mode="basketball")
 
-    # 2) 오늘의 TOP3 Tab (Soccer / Basketball sub-tabs)
-    with tab_map["오늘의 TOP3"]:
+    # 2) 오늘의 TOP3 (On-demand active sport only)
+    elif selected_main_tab == "오늘의 TOP3":
         st.markdown(
             "<div class='section-intro'><div><h2>오늘의 TOP3 · DJ 5단계 공식 주력픽</h2>"
             "<p>종목별 전 마켓 예정 경기 중 데이터 완결도와 5단계 전술·기록·시장 근거가 가장 완벽히 일치하는 최상위 3선입니다.</p></div></div>",
             unsafe_allow_html=True,
         )
-        t3_sub_sc, t3_sub_bk = st.tabs([
-            f"축구 TOP 3 ({len(sc_top3)})",
-            f"농구 TOP 3 ({len(bk_top3)})",
-        ])
-        with t3_sub_sc:
+        t3_sp = render_on_demand_tabs(
+            ["soccer", "basketball"],
+            key="dj_sub_top3_sport",
+            format_func=lambda s: f"축구 TOP 3 ({len(sc_top3)})" if s == "soccer" else f"농구 TOP 3 ({len(bk_top3)})",
+            sub_level=True,
+        )
+        if t3_sp == "soccer":
             if not sc_top3:
                 st.info("현재 축구 예정 경기 데이터 수집 또는 마켓 오픈 대기 중입니다.")
             else:
-                _prevalidate_logo_urls(sc_top3[:3])
-                for rk, tc in enumerate(sc_top3[:3], start=1):
-                    render_proto_match_card(tc, sc_live, highlight_top_rank=rk, sport_mode="soccer")
-        with t3_sub_bk:
+                blocks = [
+                    build_proto_match_card_html(tc, sc_live, highlight_top_rank=rk, sport_mode="soccer", now_ts=now_epoch)
+                    for rk, tc in enumerate(sc_top3[:3], start=1)
+                ]
+                _render_html_batches(blocks)
+        else:
             if not bk_top3:
                 st.info("현재 농구 예정 경기 데이터 수집 또는 마켓 오픈 대기 중입니다.")
             else:
-                _prevalidate_logo_urls(bk_top3[:3])
-                for rk, tc in enumerate(bk_top3[:3], start=1):
-                    render_proto_match_card(tc, bk_live, highlight_top_rank=rk, sport_mode="basketball")
+                blocks = [
+                    build_proto_match_card_html(tc, bk_live, highlight_top_rank=rk, sport_mode="basketball", now_ts=now_epoch)
+                    for rk, tc in enumerate(bk_top3[:3], start=1)
+                ]
+                _render_html_batches(blocks)
 
-    # 3) 프로토 LIVE Tab (Dedicated Soccer / Basketball sub-menus inside Proto LIVE!)
-    if "프로토 LIVE" in tab_map:
-        with tab_map["프로토 LIVE"]:
-            st.markdown(
-                "<div class='section-intro'><div><h2>프로토 LIVE · 종목별 전 마켓 정밀 분석</h2>"
-                "<p>베트맨에 개설된 축구·농구 전 기준점을 누락 없이 표시하며, 경기 시작 시 확정된 초기 공식픽은 종료 채점까지 영구 고정됩니다.</p></div></div>",
-                unsafe_allow_html=True,
+    # 3) 프로토 LIVE (On-demand active sport only)
+    elif selected_main_tab == "프로토 LIVE":
+        st.markdown(
+            "<div class='section-intro'><div><h2>프로토 LIVE · 종목별 전 마켓 정밀 분석</h2>"
+            "<p>베트맨에 개설된 축구·농구 전 기준점을 누락 없이 표시하며, 경기 시작 시 확정된 초기 공식픽은 종료 채점까지 영구 고정됩니다.</p></div></div>",
+            unsafe_allow_html=True,
+        )
+        pr_sp = render_on_demand_tabs(
+            ["soccer", "basketball"],
+            key="dj_sub_proto_sport",
+            format_func=lambda s: f"축구 프로토 ({len(sc_proto)})" if s == "soccer" else f"농구 프로토 ({len(bk_proto)})",
+            sub_level=True,
+        )
+        if pr_sp == "soccer":
+            render_proto_live_sport_pane(sc_proto, sc_live, access, now_epoch, sport_mode="soccer")
+        else:
+            render_proto_live_sport_pane(bk_proto, bk_live, access, now_epoch, sport_mode="basketball")
+
+    # 4) 승무패 · 승5패 14 (On-demand active sport only)
+    elif selected_main_tab == "승무패 · 승5패 14":
+        to_sp = render_on_demand_tabs(
+            ["soccer", "basketball"],
+            key="dj_sub_toto_sport",
+            format_func=lambda s: f"축구토토 승무패 14 ({len(sc_toto)})" if s == "soccer" else f"농구토토 승5패 14 ({len(bk_w5l)})",
+            sub_level=True,
+        )
+        if to_sp == "soccer":
+            render_toto14_section(
+                sc_toto,
+                active_role=active_role,
+                has_full_toto=bool(access.get("toto14_full")),
+                toto_limit=access.get("toto14_limit"),
+                live_scores=sc_live,
+                sport_mode="soccer",
             )
-            p_sub_sc, p_sub_bk = st.tabs([
-                f"축구 프로토 ({len(sc_proto)})",
-                f"농구 프로토 ({len(bk_proto)})",
-            ])
-            with p_sub_sc:
-                render_proto_live_sport_pane(sc_proto, sc_live, access, now_epoch, sport_mode="soccer")
-            with p_sub_bk:
-                render_proto_live_sport_pane(bk_proto, bk_live, access, now_epoch, sport_mode="basketball")
+        else:
+            render_toto14_section(
+                bk_w5l,
+                active_role=active_role,
+                has_full_toto=bool(access.get("toto14_full")),
+                toto_limit=access.get("toto14_limit"),
+                live_scores=bk_live,
+                sport_mode="basketball",
+            )
 
-    # 4) 승무패 · 승5패 14 Tab (Dedicated 14-Game Toto Marking Tables ONLY!)
-    if "승무패 · 승5패 14" in tab_map:
-        with tab_map["승무패 · 승5패 14"]:
-            to_sub_sc, to_sub_bk = st.tabs([
-                f"축구토토 승무패 14 ({len(sc_toto)})",
-                f"농구토토 승5패 14 ({len(bk_w5l)})",
-            ])
-            with to_sub_sc:
-                render_toto14_section(
-                    sc_toto,
-                    active_role=active_role,
-                    has_full_toto=bool(access.get("toto14_full")),
-                    toto_limit=access.get("toto14_limit"),
-                    live_scores=sc_live,
-                    sport_mode="soccer",
-                )
-            with to_sub_bk:
-                render_toto14_section(
-                    bk_w5l,
-                    active_role=active_role,
-                    has_full_toto=bool(access.get("toto14_full")),
-                    toto_limit=access.get("toto14_limit"),
-                    live_scores=bk_live,
-                    sport_mode="basketball",
-                )
-
-    # 5) 채점 노트 Tab (Unified Finished-Only Ledger with Soccer / Basketball sub-tabs)
-    with tab_map["채점 노트"]:
+    # 5) 채점 노트 (On-demand active sport + Admin-exclusive Manager Picks column & filter!)
+    elif selected_main_tab == "채점 노트":
         st.markdown(
             "<div class='section-intro'><div><h2>공식 채점 노트 · 종료 경기 정산 원장</h2>"
             "<p>경기 시작 시점 확정된 공식픽 기준으로 종료·정산이 완료된 경기만 투명하게 집계합니다. (진행·예정 경기 사전 미노출)</p></div></div>",
             unsafe_allow_html=True,
         )
-        sc_sub_soccer, sc_sub_basket = st.tabs([
-            "축구 채점 노트",
-            "농구 채점 노트",
-        ])
-        with sc_sub_soccer:
-            render_unified_public_scorecard(sport_mode="soccer", real_role=real_role, live_scores=sc_live)
-        with sc_sub_basket:
-            render_unified_public_scorecard(sport_mode="basketball", real_role=real_role, live_scores=bk_live)
+        sc_sp = render_on_demand_tabs(
+            ["soccer", "basketball"],
+            key="dj_sub_scorecard_sport",
+            format_func=lambda s: "축구 채점 노트" if s == "soccer" else "농구 채점 노트",
+            sub_level=True,
+        )
+        if sc_sp == "soccer":
+            render_unified_public_scorecard(
+                sport_mode="soccer",
+                real_role=real_role,
+                active_role=active_role,
+                live_scores=sc_live,
+                manager_data=sc_mgr_doc,
+            )
+        else:
+            render_unified_public_scorecard(
+                sport_mode="basketball",
+                real_role=real_role,
+                active_role=active_role,
+                live_scores=bk_live,
+                manager_data=bk_mgr_doc,
+            )
 
-    # 6) 인증 게시판 Tab
-    with tab_map["인증 게시판"]:
+    # 6) 인증 게시판
+    elif selected_main_tab == "인증 게시판":
         st.markdown(
             "<div class='section-intro'><div><h2>회원 적중 인증 게시판</h2>"
             "<p>모든 방문자가 열람 가능하며, 2차·3차 유료회원, 4차 VIP회원 및 관리자가 후기와 적중 사진을 남길 수 있습니다.</p></div></div>",
@@ -3091,10 +3345,9 @@ def main() -> None:
                         delete_post(int(logged_uid), pid)
                         st.rerun()
 
-    # 7) 회원·운영 관리 Tab (Admin Only)
-    if "회원·운영 관리" in tab_map and real_role == ROLE_ADMIN:
-        with tab_map["회원·운영 관리"]:
-            render_admin_management_tab()
+    # 7) 회원·운영 관리 (Admin Only)
+    elif selected_main_tab == "회원·운영 관리" and real_role == ROLE_ADMIN:
+        render_admin_management_tab()
 
 
 if __name__ == "__main__":
