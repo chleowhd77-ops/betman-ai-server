@@ -2,10 +2,10 @@
 """D.J SPORTS ANALYTICS — Pure Football Causal Reasoning Engine (`logic_brain.py`).
 
 100% Drop-in Compatible with `collector.py`, `stats_extractor.py`, and `app.py`:
-- Exports `ENGINE_VERSION` (`DJ_PURE_CAUSAL_V32`) and `analyze_full_round(...)` with exact schema parity.
+- Exports `ENGINE_VERSION` (`DJ_PURE_CAUSAL_V34`) and `analyze_full_round(...)` with exact schema parity.
 - ZERO 9x9 Poisson score-grid probability math, ZERO `EV = prob * odds`, ZERO minimum-odds cutoffs,
   ZERO `vote` public-popularity fallbacks, ZERO percent symbols, ZERO duplicate/contradictory commentary.
-- Key V32 Pure Football Causal Calibrations:
+- Key V34 Pure Football Causal Calibrations:
   1. Conceded-Streak `3:1` Bubble Elimination:
      * Strictly separates `single_goal_concede_habit` (teams conceding 1 goal in tight `1:1 / 2:1` games without
        multi-goal collapse) from genuine `leaking_defense` (multi-goal defensive breakdown).
@@ -34,7 +34,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from market_collector import analyze_betman_board, build_offered_options, parse_kst_timestamp
 
-ENGINE_VERSION: str = "DJ_PURE_CAUSAL_V33"
+ENGINE_VERSION: str = "DJ_PURE_CAUSAL_V34"
 
 
 # ---------------------------------------------------------------------------
@@ -298,14 +298,20 @@ def _interpret_team_evidence(side: str, team_ko: str, raw_prof: Dict[str, Any]) 
         (inside_against is not None and inside_against >= 8.8 and eff_def_ga >= 1.45)
         or (sot_against is not None and sot_against >= 5.4 and eff_def_ga >= 1.45)
     )
+    recent_def_tightened = bool(ga_eff <= 1.05 and eff_def_ga < 1.32 and conceded_streak <= 2)
     leaking_defense = bool(
-        conceded_2plus_rate >= 0.45
-        or venue_conceded_2plus_rate >= 0.50
-        or conceded_3plus_rate >= 0.25
-        or loss_2plus_rate >= 0.33
-        or eff_def_ga >= 1.65
+        eff_def_ga >= 1.65
         or v_ga_eff >= 1.72
         or box_collapse_exposed
+        or (
+            not recent_def_tightened
+            and (
+                (conceded_2plus_rate >= 0.45 and eff_def_ga >= 1.28)
+                or (venue_conceded_2plus_rate >= 0.50 and (v_ga_eff >= 1.35 or ga_eff >= 1.20))
+                or (conceded_3plus_rate >= 0.25 and eff_def_ga >= 1.32)
+                or (loss_2plus_rate >= 0.33 and eff_def_ga >= 1.28)
+            )
+        )
         or (conceded_streak >= 4 and (eff_def_ga >= 1.52 or conceded_2plus_rate >= 0.40 or loss_2plus_rate >= 0.28))
         or (xg_against is not None and xg_against >= 1.68 and eff_def_ga >= 1.40)
     )
@@ -871,6 +877,8 @@ def _synthesize_5step_match(
         home_pitch_edge = (
             (not hp["lineup_compromised"] or both_genuinely_rotated)
             and not a_rot_adv
+            and not ("home" in ov["reverse_sides"] and "away" in ov["steam_sides"] and not ap["lineup_compromised"])
+            and not (both_genuinely_rotated and "home" in ov["reverse_sides"])
             and (
                 (not home_lower_div and hp["eff_attack_gf"] - ap["eff_attack_gf"] >= 0.32 and ap["eff_def_ga"] - hp["eff_def_ga"] >= 0.20)
                 or (not home_lower_div and hp["eff_attack_gf"] >= 1.75 and ap["leaking_defense"] and not ap["dominant_firepower"])
@@ -888,6 +896,8 @@ def _synthesize_5step_match(
         away_pitch_edge = (
             (not ap["lineup_compromised"] or both_genuinely_rotated)
             and not h_rot_adv
+            and not ("away" in ov["reverse_sides"] and "home" in ov["steam_sides"] and not hp["lineup_compromised"])
+            and not (both_genuinely_rotated and "away" in ov["reverse_sides"])
             and (
                 (not away_lower_div and ap["eff_attack_gf"] - hp["eff_attack_gf"] >= 0.32 and hp["eff_def_ga"] - ap["eff_def_ga"] >= 0.20)
                 or (not away_lower_div and ap["eff_attack_gf"] >= 1.75 and hp["leaking_defense"] and not hp["dominant_firepower"])
@@ -943,11 +953,20 @@ def _synthesize_5step_match(
 
     # Case B: Nominal Favorite Caught in Confirmed Genuine Rotation / Formation-Counter / Reverse-Odds Trap
     elif fav_side in ("home", "away") and trap_signals:
+        confirmed_multi_market_reverse = bool(
+            fav_side in ov["reverse_sides"]
+            and (
+                dog_side in ov["ah_steam_sides"]
+                or dog_side in bm_steam_sides
+                or fav_side in bm_rev_sides
+                or (dog_side in ov["steam_sides"] and not dog_p["leaking_defense"] and not dog_p["single_goal_concede_habit"])
+            )
+        )
         severe_trap = (
             len(trap_signals) >= 2
             or (fav_p["heavy_rotation"] and not dog_p["heavy_rotation"])
             or (fav_p["lineup_compromised"] and dog_p["scoring_resistance"] and not dog_p["lineup_compromised"])
-            or (fav_side in ov["reverse_sides"] and (dog_side in ov["steam_sides"] or dog_side in bm_steam_sides))
+            or confirmed_multi_market_reverse
             or (fav_p["style_inefficient_pos"] and dog_p["style_clinical_counter"] and not dog_p["leaking_defense"])
             or (
                 dog_counter_ambush
@@ -961,11 +980,22 @@ def _synthesize_5step_match(
                 )
             )
         )
+        dog_def_sound_for_upset = bool(
+            not dog_p["leaking_defense"]
+            and not dog_p["single_goal_concede_habit"]
+        )
         if (
             severe_trap
             and dog_p["scoring_resistance"]
             and not dog_p["lineup_compromised"]
-            and not dog_p["single_goal_concede_habit"]
+            and (
+                dog_def_sound_for_upset
+                or (
+                    dog_side in ov["steam_sides"]
+                    and dog_side in ov["ah_steam_sides"]
+                    and (fav_p["lineup_compromised"] or fav_p["leaking_defense"])
+                )
+            )
             and (
                 fav_p["leaking_defense"]
                 or fav_p["lineup_compromised"]
