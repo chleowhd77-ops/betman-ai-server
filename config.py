@@ -12,7 +12,9 @@ Clean modular replacement (File 1 of 8 — v22 Clean Slate):
 """
 from __future__ import annotations
 
+import base64
 import hashlib
+import html
 import json
 import os
 import re
@@ -832,7 +834,309 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "후쿠오카": "Avispa Fukuoka",
     "휴스다이": "Houston Dynamo",
     "휴스턴 다이너모FC": "Houston Dynamo",
-    "흐로닝언": "Groningen"
+    "흐로닝언": "Groningen",
+    # --- v22 Extended Betman Shorthands (UCL / UEL / UECL / Top-5 & 2nd-Tier / AFC Country-Prefixed) ---
+    "S알나스": "Al-Nassr",
+    "S알힐랄": "Al-Hilal Saudi FC",
+    "S알아흘": "Al-Ahli Jeddah",
+    "S알타아": "Al Taawon",
+    "S알샤밥": "Al Shabab",
+    "알샤밥": "Al Shabab",
+    "S알에티": "Al Ettifaq",
+    "알에티파": "Al Ettifaq",
+    "S알파테": "Al Fateh",
+    "S알파이": "Al Fayha",
+    "S다마크": "Damac",
+    "S알칼리": "Al Khaleej",
+    "S알카디": "Al Qadisiyah",
+    "S알리야": "Al Riyadh",
+    "S알아크": "Al Akhdoud",
+    "S알오루": "Al Orobah",
+    "S알웨흐": "Al Wehda Club",
+    "U알아인": "Al-Ain",
+    "U알와슬": "Al-Wasl FC",
+    "U샤밥알": "Shabab Al-Ahli Dubai",
+    "U샤르자": "Sharjah FC",
+    "샤르자FC": "Sharjah FC",
+    "U알나스": "Al-Nasr",
+    "Q알사드": "Al-Sadd",
+    "Q알두하": "Al-Duhail SC",
+    "Q알가라": "Al-Gharafa",
+    "Q알라이": "Al-Rayyan SC",
+    "Q알와크": "Al-Wakrah",
+    "알와크라": "Al-Wakrah",
+    "Q알샤말": "Al-Shamal",
+    "I에스테": "Esteghlal FC",
+    "I페르세": "Persepolis FC",
+    "I세파한": "Sepahan FC",
+    "I트락토": "Tractor Sazi",
+    "트락토르": "Tractor Sazi",
+    "I골고하": "Gol Gohar",
+    "J알후세": "Al-Hussein",
+    "알후세인": "Al-Hussein",
+    "J알웨흐": "Al-Wehdat",
+    "알웨흐다": "Al-Wehdat",
+    "B무하라": "Muharraq",
+    "B알칼리": "Al Khalidiyah",
+    "알칼리디": "Al Khalidiyah",
+    "알쿠와알": "Al Quwa Al Jawiya",
+    "알쇼르타": "Al Shorta",
+    "지로나": "Girona",
+    "지로나FC": "Girona",
+    "마요르카": "Mallorca",
+    "라스팔마": "Las Palmas",
+    "레가네스": "Leganes",
+    "바야돌리": "Valladolid",
+    "레알바야": "Valladolid",
+    "알메리아": "Almeria",
+    "그라나다": "Granada CF",
+    "카디스": "Cadiz",
+    "에이바르": "Eibar",
+    "레알오비": "Real Oviedo",
+    "스포히혼": "Sporting Gijon",
+    "사라고사": "Zaragoza",
+    "테네리페": "Tenerife",
+    "미란데스": "Mirandes",
+    "엘덴세": "Eldense",
+    "부르고스": "Burgos",
+    "카스테욘": "Castellon",
+    "알바세테": "Albacete",
+    "우에스카": "Huesca",
+    "코르도바": "Cordoba",
+    "레스터C": "Leicester",
+    "레스터": "Leicester",
+    "루턴타운": "Luton",
+    "루턴": "Luton",
+    "셰필드W": "Sheffield Wednesday",
+    "옥스퍼드": "Oxford United",
+    "옥스퍼U": "Oxford United",
+    "플리머스": "Plymouth",
+    "포츠머스FC": "Portsmouth",
+    "위건": "Wigan",
+    "위건A": "Wigan",
+    "허더즈필": "Huddersfield",
+    "레딩": "Reading",
+    "반즐리": "Barnsley",
+    "블랙풀": "Blackpool",
+    "피터버러": "Peterborough",
+    "스톡포트": "Stockport County",
+    "로더럼": "Rotherham",
+    "로더럼U": "Rotherham",
+    "맨시티": "Manchester City",
+    "아스톤빌": "Aston Villa",
+    "크리스탈": "Crystal Palace",
+    "하이덴하": "1. FC Heidenheim",
+    "하이덴하임": "1. FC Heidenheim",
+    "볼프스부": "VfL Wolfsburg",
+    "볼프스부르크": "VfL Wolfsburg",
+    "장크트파": "FC St. Pauli",
+    "상파울리": "FC St. Pauli",
+    "보훔": "VfL Bochum",
+    "VfL보훔": "VfL Bochum",
+    "다름슈타": "SV Darmstadt 98",
+    "하노버96": "Hannover 96",
+    "하노버": "Hannover 96",
+    "카를스루": "Karlsruher SC",
+    "뒤셀도르": "Fortuna Dusseldorf",
+    "카이저슬": "FC Kaiserslautern",
+    "뉘른베르": "1. FC Nurnberg",
+    "그로이터": "Greuther Furth",
+    "마그데부": "1. FC Magdeburg",
+    "헤르타": "Hertha BSC",
+    "헤르타BSC": "Hertha BSC",
+    "브라운슈": "Eintracht Braunschweig",
+    "프로이센": "Preussen Munster",
+    "울름": "SSV Ulm 1846",
+    "SSV울름": "SSV Ulm 1846",
+    "레겐스부": "Jahn Regensburg",
+    "빌레펠트": "Arminia Bielefeld",
+    "엠폴리": "Empoli",
+    "베로나": "Verona",
+    "엘라스베": "Verona",
+    "몬차": "Monza",
+    "살레르니": "Salernitana",
+    "삼프도리": "Sampdoria",
+    "팔레르모": "Palermo",
+    "크레모네": "Cremonese",
+    "스페치아": "Spezia",
+    "피사": "Pisa",
+    "피사SC": "Pisa",
+    "바리": "Bari",
+    "SSC바리": "Bari",
+    "체세나": "Cesena",
+    "모데나": "Modena",
+    "브레시아": "Brescia",
+    "코센차": "Cosenza",
+    "치타델라": "Cittadella",
+    "레지아나": "Reggiana",
+    "만토바": "Mantova",
+    "수트티롤": "Sudtirol",
+    "카라레세": "Carrarese",
+    "유베스타": "Juve Stabia",
+    "생테티엔": "Saint Etienne",
+    "AS생테티": "Saint Etienne",
+    "몽펠리에": "Montpellier",
+    "낭트": "Nantes",
+    "FC낭트": "Nantes",
+    "랭스": "Reims",
+    "스타드랭": "Reims",
+    "메스": "Metz",
+    "FC메스": "Metz",
+    "로데즈": "Rodez",
+    "갱강": "Guingamp",
+    "카앙": "Caen",
+    "SM카앙": "Caen",
+    "바스티아": "Bastia",
+    "아미앵": "Amiens",
+    "그르노블": "Grenoble",
+    "덩케르크": "Dunkerque",
+    "라발": "Laval",
+    "아작시오": "Ajaccio",
+    "레드스타": "Red Star FC 93",
+    "클레르몽": "Clermont Foot",
+    "올랭리옹": "Lyon",
+    "비토리아": "Guimaraes",
+    "비토기마": "Guimaraes",
+    "파말리캉": "Famalicao",
+    "질비센트": "Gil Vicente",
+    "모레이렌": "Moreirense",
+    "산타클라": "Santa Clara",
+    "히우아브": "Rio Ave",
+    "카사피아": "Casa Pia",
+    "아로카": "Arouca",
+    "보아비스": "Boavista",
+    "에스토릴": "Estoril",
+    "에스트렐": "Estrela",
+    "나시오날": "Nacional",
+    "파렌스": "Farense",
+    "SC브라가": "SC Braga",
+    "세르클러": "Cercle Brugge",
+    "세르브뤼": "Cercle Brugge",
+    "헹크": "Genk",
+    "KRC헹크": "Genk",
+    "앤트워프": "Antwerp",
+    "스탕다르": "Standard Liege",
+    "메헬렌": "KV Mechelen",
+    "샤를루아": "Charleroi",
+    "베스테를": "Westerlo",
+    "OH뢰번": "OH Leuven",
+    "뢰번": "OH Leuven",
+    "덴더르": "Dender",
+    "코르트레": "Kortrijk",
+    "알메러C": "Almere City",
+    "브레다": "NAC Breda",
+    "NAC브레다": "NAC Breda",
+    "발베이크": "RKC Waalwijk",
+    "헤라클레": "Heracles",
+    "AZ알크마": "AZ Alkmaar",
+    "FC트벤테": "Twente",
+    "애버딘": "Aberdeen",
+    "하이버니": "Hibernian",
+    "던디U": "Dundee Utd",
+    "던디FC": "Dundee",
+    "마더웰": "Motherwell",
+    "세인트미": "St Mirren",
+    "킬마녹": "Kilmarnock",
+    "로스카운": "Ross County",
+    "세인트존": "St Johnstone",
+    "하츠": "Heart Of Midlothian",
+    "파옥": "PAOK",
+    "PAOK": "PAOK",
+    "카라바흐": "Qarabag",
+    "말뫼": "Malmo FF",
+    "말뫼FF": "Malmo FF",
+    "몰데": "Molde",
+    "몰데FK": "Molde",
+    "엘프스보": "Elfsborg",
+    "유르고르": "Djurgardens IF",
+    "해켄": "BK Hacken",
+    "BK해켄": "BK Hacken",
+    "함마르비": "Hammarby FF",
+    "라피드빈": "Rapid Vienna",
+    "아우스트빈": "Austria Vienna",
+    "볼프스베": "Wolfsberger AC",
+    "잘츠부르크": "Red Bull Salzburg",
+    "바샥셰히": "Istanbul Basaksehir",
+    "삼순스포": "Samsunspor",
+    "괴즈테페": "Goztepe",
+    "에유프스": "Eyupspor",
+    "카슴파샤": "Kasimpasa",
+    "알라니아": "Alanyaspor",
+    "안탈리아": "Antalyaspor",
+    "시바스스": "Sivasspor",
+    "코니아스": "Konyaspor",
+    "리제스포": "Rizespor",
+    "가지안테": "Gaziantep",
+    "루도고레": "Ludogorets",
+    "루도고레츠": "Ludogorets",
+    "마카비텔": "Maccabi Tel Aviv",
+    "마카비하": "Maccabi Haifa",
+    "레기아": "Legia Warszawa",
+    "레기아바": "Legia Warszawa",
+    "라쿠프": "Rakow Czestochowa",
+    "포곤슈체": "Pogon Szczecin",
+    "올림류블": "Olimpija Ljubljana",
+    "마리보르": "Maribor",
+    "디나모키": "Dynamo Kyiv",
+    "D키이우": "Dynamo Kyiv",
+    "디나모자": "Dinamo Zagreb",
+    "샤흐타르": "Shakhtar Donetsk",
+    "빅토플젠": "Viktoria Plzen",
+    "믈라다볼": "Mlada Boleslav",
+    "바니크오": "Banik Ostrava",
+    "장크트갈": "St. Gallen",
+    "취리히": "FC Zurich",
+    "FC취리히": "FC Zurich",
+    "루체른": "Luzern",
+    "바치카토": "TSC Backa Topola",
+    "TSC바치": "TSC Backa Topola",
+    "파르티잔": "Partizan",
+    "아포엘": "APOEL",
+    "APOEL": "APOEL",
+    "아리스리": "Aris Limassol",
+    "아리스테": "Aris Thessalonikis",
+    "삼록로버": "Shamrock Rovers",
+    "샴록로버": "Shamrock Rovers",
+    "샴록": "Shamrock Rovers",
+    "라르네": "Larne",
+    "더뉴세인": "The New Saints",
+    "더뉴세인츠": "The New Saints",
+    "비킹구르": "Vikingur Reykjavik",
+    "브레이다": "Breidablik",
+    "FC노아": "FC Noah",
+    "노아": "FC Noah",
+    "디나모민": "Dinamo Minsk",
+    "디나모민스크": "Dinamo Minsk",
+    "페트로쿠": "Petrocub",
+    "페트로쿠브": "Petrocub",
+    "아스타나": "Astana",
+    "슈테아우": "FCSB",
+    "FCSB": "FCSB",
+    "클루지": "CFR 1907 Cluj",
+    "CFR클루지": "CFR 1907 Cluj",
+    "브뢴비": "Brondby",
+    "실케보르": "Silkeborg",
+    "비보르": "Viborg",
+    "란데르스": "Randers FC",
+    "로센보르": "Rosenborg",
+    "프레드릭": "Fredrikstad",
+    "트롬쇠": "Tromso",
+    "사르프스": "Sarpsborg 08",
+    "스트룀스": "Stromsgodset",
+    "크리스티": "Kristiansund BK",
+    "HJK헬싱": "HJK helsinki",
+    "일베스": "Ilves",
+    "클락스비": "KI Klaksvik",
+    "산타콜로": "UE Santa Coloma",
+    "비르투스": "Virtus",
+    "발카니": "Ballkani",
+    "드리타": "Drita",
+    "즈린스키": "Zrinjski",
+    "리만FC": "Lee Man",
+    "이스턴SC": "Eastern",
+    "페르시브": "Persib Bandung",
+    "무앙통U": "Muangthong United",
+    "웨스턴U": "Western United"
 }
 
 MANUAL_TEAM_MAP: Dict[str, str] = {
@@ -2942,6 +3246,106 @@ DIRECT_TEAM_INFO: Dict[str, Dict[str, Any]] = {
         "id": 202,
         "name": "Groningen",
         "logo": "https://media.api-sports.io/football/teams/202.png"
+    },
+    "S알나스": {
+        "id": 2939,
+        "name": "Al-Nassr",
+        "logo": "https://media.api-sports.io/football/teams/2939.png"
+    },
+    "S알힐랄": {
+        "id": 2932,
+        "name": "Al-Hilal Saudi FC",
+        "logo": "https://media.api-sports.io/football/teams/2932.png"
+    },
+    "S알아흘": {
+        "id": 2934,
+        "name": "Al-Ahli Jeddah",
+        "logo": "https://media.api-sports.io/football/teams/2934.png"
+    },
+    "알아흘리": {
+        "id": 2934,
+        "name": "Al-Ahli Jeddah",
+        "logo": "https://media.api-sports.io/football/teams/2934.png"
+    },
+    "S알타아": {
+        "id": 2936,
+        "name": "Al Taawon",
+        "logo": "https://media.api-sports.io/football/teams/2936.png"
+    },
+    "U알아인": {
+        "id": 2866,
+        "name": "Al-Ain",
+        "logo": "https://media.api-sports.io/football/teams/2866.png"
+    },
+    "U알와슬": {
+        "id": 2874,
+        "name": "Al-Wasl FC",
+        "logo": "https://media.api-sports.io/football/teams/2874.png"
+    },
+    "Q알사드": {
+        "id": 2895,
+        "name": "Al-Sadd",
+        "logo": "https://media.api-sports.io/football/teams/2895.png"
+    },
+    "Q알두하": {
+        "id": 2896,
+        "name": "Al-Duhail SC",
+        "logo": "https://media.api-sports.io/football/teams/2896.png"
+    },
+    "Q알가라": {
+        "id": 2899,
+        "name": "Al-Gharafa",
+        "logo": "https://media.api-sports.io/football/teams/2899.png"
+    },
+    "Q알라이": {
+        "id": 2897,
+        "name": "Al-Rayyan SC",
+        "logo": "https://media.api-sports.io/football/teams/2897.png"
+    },
+    "I에스테": {
+        "id": 2733,
+        "name": "Esteghlal FC",
+        "logo": "https://media.api-sports.io/football/teams/2733.png"
+    },
+    "I페르세": {
+        "id": 2742,
+        "name": "Persepolis FC",
+        "logo": "https://media.api-sports.io/football/teams/2742.png"
+    },
+    "I골고하": {
+        "id": 2714,
+        "name": "Gol Gohar",
+        "logo": "https://media.api-sports.io/football/teams/2714.png"
+    },
+    "B무하라": {
+        "id": 5488,
+        "name": "Muharraq",
+        "logo": "https://media.api-sports.io/football/teams/5488.png"
+    },
+    "샤흐타르": {
+        "id": 550,
+        "name": "Shakhtar Donetsk",
+        "logo": "https://media.api-sports.io/football/teams/550.png"
+    },
+    "빅토플젠": {
+        "id": 567,
+        "name": "Viktoria Plzen",
+        "logo": "https://media.api-sports.io/football/teams/567.png"
+    },
+    "갈라타사": {
+        "id": 645,
+        "name": "Galatasaray",
+        "logo": "https://media.api-sports.io/football/teams/645.png"
+    },
+    "맨유": {
+        "id": 33,
+        "name": "Manchester United",
+        "logo": "https://media.api-sports.io/football/teams/33.png"
+    },
+    "맨시티": {
+        "id": 50,
+        "name": "Manchester City",
+        "logo": "https://media.api-sports.io/football/teams/50.png"
     }
 }
 
@@ -3143,15 +3547,66 @@ _NORMALIZED_TEAM_MAP: Dict[str, str] = {
     normalize_alias_key(k): v for k, v in TEAM_NAME_MAP.items()
 }
 
-# Bidirectional normalized index over DIRECT_TEAM_INFO (both Korean key AND English canonical name)
+# Bidirectional normalized index over DIRECT_TEAM_INFO (Korean key, English name, AND TEAM_NAME_MAP cross-aliases)
 _DIRECT_BY_NORM_KEY: Dict[str, Dict[str, Any]] = {}
 for _dk, _dv in DIRECT_TEAM_INFO.items():
-    _ko_nk = normalize_alias_key(_dk)
-    if _ko_nk:
-        _DIRECT_BY_NORM_KEY[_ko_nk] = _dv
-    _en_nk = normalize_alias_key(_dv.get("name"))
-    if _en_nk and _en_nk not in _DIRECT_BY_NORM_KEY:
-        _DIRECT_BY_NORM_KEY[_en_nk] = _dv
+    for _cand_alias in (
+        _dk,
+        _dv.get("name"),
+        TEAM_NAME_MAP.get(_dk),
+        MANUAL_TEAM_MAP.get(_dk),
+    ):
+        _ank = normalize_alias_key(_cand_alias)
+        if _ank and _ank not in _DIRECT_BY_NORM_KEY:
+            _DIRECT_BY_NORM_KEY[_ank] = _dv
+
+_DIRECT_ENGLISH_SYNONYMS: Dict[str, str] = {
+    "omonia": "오모니아",
+    "oficrete": "OFI크레",
+    "crvenazvezda": "츠르베나",
+    "egnatia": "에그나티",
+    "viktoriaplzen": "플젠",
+    "sinttruiden": "신트트라",
+    "urawareddiamonds": "우라와R",
+    "kashimaantlers": "가시마A",
+    "norwichcity": "노리치C",
+    "cardiffcity": "카디프C",
+    "coventrycity": "코번트리",
+    "iberia1999": "이베리아",
+    "kairat": "카이라트",
+    "ferencvarosi": "페렌츠바",
+    "ferencvaros": "페렌츠바",
+    "mjallby": "미엘뷔",
+    "ventforet": "V고후",
+    "kataller": "K도야마",
+    "tegevajaro": "미야자키",
+    "fujieda": "후지에다",
+    "orlandocity": "올랜시티",
+    "gimhae": "김해FC",
+}
+for _syn_k, _ref_ko in _DIRECT_ENGLISH_SYNONYMS.items():
+    if _ref_ko in DIRECT_TEAM_INFO and _syn_k not in _DIRECT_BY_NORM_KEY:
+        _DIRECT_BY_NORM_KEY[_syn_k] = DIRECT_TEAM_INFO[_ref_ko]
+
+
+def _fuzzy_lookup_normalized_map(nk: str, norm_map: Dict[str, str]) -> Optional[str]:
+    if not nk:
+        return None
+    direct = norm_map.get(nk)
+    if direct:
+        return direct
+    if len(nk) >= 3:
+        cands: List[Tuple[int, str]] = []
+        for k_norm, v_en in norm_map.items():
+            if len(k_norm) >= 3 and (nk in k_norm or k_norm in nk):
+                cands.append((abs(len(k_norm) - len(nk)), v_en))
+        if cands:
+            cands.sort(key=lambda x: x[0])
+            best_d = cands[0][0]
+            best_set = {v for d, v in cands if d == best_d}
+            if len(best_set) == 1:
+                return next(iter(best_set))
+    return None
 
 
 def translate_team_name(team_name: str, league_name: str = "") -> str:
@@ -3174,18 +3629,11 @@ def translate_team_name(team_name: str, league_name: str = "") -> str:
     en = MANUAL_TEAM_MAP.get(raw) or TEAM_NAME_MAP.get(raw)
     if not en:
         nk = normalize_alias_key(base_raw if is_w else raw)
-        en = _NORMALIZED_TEAM_MAP.get(nk)
-        if not en and len(nk) >= 3:
-            cands: List[Tuple[int, str]] = []
-            for k_norm, v_en in _NORMALIZED_TEAM_MAP.items():
-                if nk in k_norm or k_norm in nk:
-                    cands.append((abs(len(k_norm) - len(nk)), v_en))
-            if cands:
-                cands.sort(key=lambda x: x[0])
-                best_d = cands[0][0]
-                best_set = {v for d, v in cands if d == best_d}
-                if len(best_set) == 1:
-                    en = next(iter(best_set))
+        en = _fuzzy_lookup_normalized_map(nk, _NORMALIZED_TEAM_MAP)
+        # Fallback for Betman single-letter country-prefixed shorthands (e.g. `S알나스`, `Q알샤말`, `I트락토`)
+        if not en and re.match(r"^[A-Z][가-힣]{3,}$", base_raw):
+            stripped_nk = normalize_alias_key(base_raw[1:])
+            en = _fuzzy_lookup_normalized_map(stripped_nk, _NORMALIZED_TEAM_MAP)
 
     if not en:
         en = base_raw
@@ -4130,3 +4578,313 @@ def shared_dossier_cache_key(
     ident = f"{str(home or '').strip().casefold()}|{str(away or '').strip().casefold()}|{ko_key}"
     digest = hashlib.sha256(ident.encode("utf-8")).hexdigest()[:24]
     return f"dossier_v22_{digest}"
+
+
+# ---------------------------------------------------------------------------
+# 6. Basketball Team Identity & Broadcast Vector Crest Resolver (NBA · KBL · WKBL · EASL)
+# ---------------------------------------------------------------------------
+def make_club_crest_data_uri(
+    top_label: str,
+    bottom_label: str = "",
+    *,
+    bg_top: str = "#162033",
+    bg_bot: str = "#0B111E",
+    accent: str = "#D4AF37",
+    text_color: str = "#FFFFFF",
+) -> str:
+    """Build a crisp, zero-latency (`0ms`, zero-404) vector club shield emblem in official team colors."""
+    t1 = html.escape(str(top_label or "").strip()[:10])
+    t2 = html.escape(str(bottom_label or "").strip()[:12])
+    fs1 = 13.5 if len(t1) <= 5 else (11.2 if len(t1) <= 7 else 9.4)
+    fs2 = 8.4 if len(t2) <= 8 else 7.2
+    if t2:
+        txt_nodes = (
+            f"<text x='32' y='30' text-anchor='middle' fill='{text_color}' "
+            f"font-family='Inter,Noto Sans KR,sans-serif' font-weight='900' font-size='{fs1}' letter-spacing='-0.3'>{t1}</text>"
+            f"<text x='32' y='43' text-anchor='middle' fill='{accent}' "
+            f"font-family='Inter,Noto Sans KR,sans-serif' font-weight='800' font-size='{fs2}' letter-spacing='0.4'>{t2}</text>"
+        )
+    else:
+        txt_nodes = (
+            f"<text x='32' y='37' text-anchor='middle' fill='{text_color}' "
+            f"font-family='Inter,Noto Sans KR,sans-serif' font-weight='900' font-size='17' letter-spacing='-0.4'>{t1}</text>"
+        )
+    svg = (
+        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'>"
+        "<defs><linearGradient id='cg' x1='0' y1='0' x2='1' y2='1'>"
+        f"<stop offset='0%' stop-color='{bg_top}'/><stop offset='100%' stop-color='{bg_bot}'/>"
+        "</linearGradient></defs>"
+        f"<path d='M32 4 L56 12 V31 C56 46 45.5 56.5 32 60 C18.5 56.5 8 46 8 31 V12 Z' "
+        f"fill='url(#cg)' stroke='{accent}' stroke-width='2.4'/>"
+        f"<path d='M32 8.5 L51.5 15 V30.5 C51.5 43 42.8 52 32 55.2 C21.2 52 12.5 43 12.5 30.5 V15 Z' "
+        f"fill='none' stroke='#FFFFFF' stroke-opacity='0.18' stroke-width='1'/>"
+        f"{txt_nodes}</svg>"
+    )
+    return "data:image/svg+xml;base64," + base64.b64encode(svg.encode("utf-8")).decode("ascii")
+
+
+DEFAULT_BASKETBALL_LOGO: str = make_club_crest_data_uri(
+    "BK", "ANALYTICS", bg_top="#162033", bg_bot="#0B111E", accent="#7DD3FC"
+)
+
+BASKETBALL_TEAM_NAME_MAP: Dict[str, str] = {
+    # NBA (30 Teams)
+    "애틀호크": "Atlanta Hawks",
+    "애틀랜타 호크스": "Atlanta Hawks",
+    "보스셀틱": "Boston Celtics",
+    "보스턴 셀틱스": "Boston Celtics",
+    "브루네츠": "Brooklyn Nets",
+    "브루클린 네츠": "Brooklyn Nets",
+    "샬럿호네": "Charlotte Hornets",
+    "샬럿 호네츠": "Charlotte Hornets",
+    "시카불스": "Chicago Bulls",
+    "시카고 불스": "Chicago Bulls",
+    "클리캐벌": "Cleveland Cavaliers",
+    "클리블랜드 캐벌리어스": "Cleveland Cavaliers",
+    "댈러매버": "Dallas Mavericks",
+    "댈러스 매버릭스": "Dallas Mavericks",
+    "덴버너게": "Denver Nuggets",
+    "덴버 너기츠": "Denver Nuggets",
+    "디트피스": "Detroit Pistons",
+    "디트로이트 피스톤스": "Detroit Pistons",
+    "골든워리": "Golden State Warriors",
+    "골든스테이트 워리어스": "Golden State Warriors",
+    "휴스로케": "Houston Rockets",
+    "휴스턴 로키츠": "Houston Rockets",
+    "인디페이": "Indiana Pacers",
+    "인디애나 페이서스": "Indiana Pacers",
+    "LA클리퍼": "Los Angeles Clippers",
+    "LA 클리퍼스": "Los Angeles Clippers",
+    "LA레이커": "Los Angeles Lakers",
+    "LA 레이커스": "Los Angeles Lakers",
+    "멤피그리": "Memphis Grizzlies",
+    "멤피스 그리즐리스": "Memphis Grizzlies",
+    "마이히트": "Miami Heat",
+    "마이애미 히트": "Miami Heat",
+    "밀워벅스": "Milwaukee Bucks",
+    "밀워키 벅스": "Milwaukee Bucks",
+    "미네울브": "Minnesota Timberwolves",
+    "미네소타 팀버울브스": "Minnesota Timberwolves",
+    "뉴올펠리": "New Orleans Pelicans",
+    "뉴올리언스 펠리컨스": "New Orleans Pelicans",
+    "뉴욕닉스": "New York Knicks",
+    "뉴욕 닉스": "New York Knicks",
+    "오클썬더": "Oklahoma City Thunder",
+    "오클라호마시티 선더": "Oklahoma City Thunder",
+    "올랜매직": "Orlando Magic",
+    "올랜도 매직": "Orlando Magic",
+    "필라76s": "Philadelphia 76ers",
+    "필라76": "Philadelphia 76ers",
+    "필라델피아 세븐티식서스": "Philadelphia 76ers",
+    "피닉선즈": "Phoenix Suns",
+    "피닉스 선스": "Phoenix Suns",
+    "포틀트레": "Portland Trail Blazers",
+    "포틀랜드 트레일블레이저스": "Portland Trail Blazers",
+    "새크킹스": "Sacramento Kings",
+    "새크라멘토 킹스": "Sacramento Kings",
+    "샌안스퍼": "San Antonio Spurs",
+    "샌안토니오 스퍼스": "San Antonio Spurs",
+    "토론랩터": "Toronto Raptors",
+    "토론토 랩터스": "Toronto Raptors",
+    "유타재즈": "Utah Jazz",
+    "유타 재즈": "Utah Jazz",
+    "워싱위저": "Washington Wizards",
+    "워싱턴 위저즈": "Washington Wizards",
+    # KBL (10 Teams)
+    "서울삼성": "Seoul Samsung Thunders",
+    "삼성썬더": "Seoul Samsung Thunders",
+    "서울SK": "Seoul SK Knights",
+    "SK나이츠": "Seoul SK Knights",
+    "창원LG": "Changwon LG Sakers",
+    "LG세이커": "Changwon LG Sakers",
+    "고양소노": "Goyang Sono Skygunners",
+    "소노스카": "Goyang Sono Skygunners",
+    "부산KCC": "Busan KCC Egis",
+    "전주KCC": "Busan KCC Egis",
+    "KCC이지": "Busan KCC Egis",
+    "수원KT": "Suwon KT Sonicboom",
+    "KT소닉붐": "Suwon KT Sonicboom",
+    "원주DB": "Wonju DB Promy",
+    "DB프로미": "Wonju DB Promy",
+    "안양정관": "Anyang Jung Kwan Jang Red Boosters",
+    "안양정관장": "Anyang Jung Kwan Jang Red Boosters",
+    "안양KGC": "Anyang Jung Kwan Jang Red Boosters",
+    "울산모비": "Ulsan Hyundai Mobis Phoebus",
+    "현대모비": "Ulsan Hyundai Mobis Phoebus",
+    "울산현대모비스": "Ulsan Hyundai Mobis Phoebus",
+    "한국가스": "Daegu KOGAS Pegasus",
+    "대구한국가스": "Daegu KOGAS Pegasus",
+    "가스공사": "Daegu KOGAS Pegasus",
+    # WKBL (6 Teams)
+    "우리은행": "Asan Woori Bank Wibee",
+    "아산우리": "Asan Woori Bank Wibee",
+    "삼성생명": "Yongin Samsung Life Blueminx",
+    "용인삼성": "Yongin Samsung Life Blueminx",
+    "KB스타즈": "Cheongju KB Stars",
+    "청주KB": "Cheongju KB Stars",
+    "신한은행": "Incheon Shinhan Bank S-Birds",
+    "인천신한": "Incheon Shinhan Bank S-Birds",
+    "하나은행": "Bucheon Hana Bank",
+    "하나원큐": "Bucheon Hana Bank",
+    "부천하나": "Bucheon Hana Bank",
+    "BNK썸": "Busan BNK Sum",
+    "부산BNK": "Busan BNK Sum",
+    # EASL / B.League / P.League+ / PBA
+    "알바도쿄": "Alvark Tokyo",
+    "류큐골든": "Ryukyu Golden Kings",
+    "나가벨카": "Nagasaki Velca",
+    "히로시마D": "Hiroshima Dragonflies",
+    "치바제츠": "Chiba Jets",
+    "우츠노미": "Utsunomiya Brex",
+    "가와사키B": "Kawasaki Brave Thunders",
+    "타이베푸": "Taipei Fubon Braves",
+    "푸본브레": "Taipei Fubon Braves",
+    "뉴타이베": "New Taipei Kings",
+    "타오위안P": "Taoyuan Pauian Pilots",
+    "마카오블": "Macau Black Bears",
+    "홍콩이스": "Hong Kong Eastern",
+    "산미겔비": "San Miguel Beermen",
+    "메랄코볼": "Meralco Bolts",
+    "지네브라": "Barangay Ginebra San Miguel",
+    "아브라위": "Abra Weavers",
+    "아브라위버": "Abra Weavers",
+    "아브라위버스": "Abra Weavers",
+}
+
+_NORMALIZED_BASKETBALL_MAP: Dict[str, str] = {
+    normalize_alias_key(k): v for k, v in BASKETBALL_TEAM_NAME_MAP.items()
+}
+
+# Teams where API-Basketball serves a blank grey shield (`서울삼성`), defunct franchise crest (`고양소노`, `안양정관`, `한국가스`), or dead 404 (`아브라위`)
+_BK_FORCE_CREST_SPECS: Tuple[Tuple[Tuple[str, ...], str, str, str, str, str], ...] = (
+    (
+        ("서울삼성", "삼성썬더", "Seoul Samsung Thunders", "Seoul Thunders"),
+        "SAMSUNG", "THUNDERS", "#0C4DA2", "#062356", "#FBBF24",
+    ),
+    (
+        ("고양소노", "소노스카", "Goyang Sono Skygunners", "Goyang Skygunners", "Goyang Orions", "Goyang Dayone"),
+        "SONO", "SKYGUNNERS", "#0284C7", "#0B2948", "#7DD3FC",
+    ),
+    (
+        ("아브라위", "아브라위버", "아브라위버스", "Abra Weavers"),
+        "ABRA", "WEAVERS", "#0F766E", "#042F2E", "#FCD34D",
+    ),
+    (
+        ("안양정관", "안양정관장", "안양KGC", "Anyang Jung Kwan Jang Red Boosters", "Anyang KGC"),
+        "정관장", "RED BOOSTERS", "#B91C1C", "#450A0A", "#FDE68A",
+    ),
+    (
+        ("한국가스", "대구한국가스", "가스공사", "Daegu KOGAS Pegasus", "Korea Gas Corporation"),
+        "KOGAS", "PEGASUS", "#1D4ED8", "#0F172A", "#38BDF8",
+    ),
+)
+
+_BK_FALLBACK_CREST_SPECS: Tuple[Tuple[Tuple[str, ...], str, str, str, str, str], ...] = (
+    (("서울SK", "Seoul SK Knights"), "서울 SK", "KNIGHTS", "#DC2626", "#450A0A", "#FDE047"),
+    (("창원LG", "Changwon LG Sakers"), "창원 LG", "SAKERS", "#BE123C", "#3B0712", "#FBBF24"),
+    (("부산KCC", "전주KCC", "Busan KCC Egis"), "부산 KCC", "EGIS", "#1E3A8A", "#0B1638", "#93C5FD"),
+    (("수원KT", "Suwon KT Sonicboom"), "수원 KT", "SONICBOOM", "#18181B", "#09090B", "#EF4444"),
+    (("원주DB", "Wonju DB Promy"), "원주 DB", "PROMY", "#15803D", "#052E16", "#86EFAC"),
+    (("울산모비", "현대모비", "Ulsan Hyundai Mobis Phoebus"), "현대모비스", "PHOEBUS", "#B91C1C", "#1E293B", "#F8FAFC"),
+    (("우리은행", "아산우리", "Asan Woori Bank Wibee"), "우리은행", "WON", "#0284C7", "#0C4A6E", "#BAE6FD"),
+    (("삼성생명", "용인삼성", "Yongin Samsung Life Blueminx"), "삼성생명", "BLUEMINX", "#1D4ED8", "#0A2357", "#93C5FD"),
+    (("KB스타즈", "청주KB", "Cheongju KB Stars"), "KB스타즈", "STARS", "#CA8A04", "#3F2A04", "#FEF08A"),
+    (("신한은행", "인천신한", "Incheon Shinhan Bank S-Birds"), "신한은행", "S-BIRDS", "#1E40AF", "#0F172A", "#60A5FA"),
+    (("하나은행", "하나원큐", "부천하나", "Bucheon Hana Bank"), "하나은행", "HANA", "#0D9488", "#042F2E", "#99F6E4"),
+    (("BNK썸", "부산BNK", "Busan BNK Sum"), "BNK 썸", "SUM", "#DC2626", "#450A0A", "#FCA5A5"),
+)
+
+BASKETBALL_FORCE_OVERRIDE_LOGOS: Dict[str, str] = {}
+for _aliases, _t1, _t2, _c1, _c2, _acc in _BK_FORCE_CREST_SPECS:
+    _uri = make_club_crest_data_uri(_t1, _t2, bg_top=_c1, bg_bot=_c2, accent=_acc)
+    for _al in _aliases:
+        _nk = normalize_alias_key(_al)
+        if _nk:
+            BASKETBALL_FORCE_OVERRIDE_LOGOS[_nk] = _uri
+
+BASKETBALL_FALLBACK_LOGOS: Dict[str, str] = {}
+for _aliases, _t1, _t2, _c1, _c2, _acc in _BK_FALLBACK_CREST_SPECS:
+    _uri = make_club_crest_data_uri(_t1, _t2, bg_top=_c1, bg_bot=_c2, accent=_acc)
+    for _al in _aliases:
+        _nk = normalize_alias_key(_al)
+        if _nk:
+            BASKETBALL_FALLBACK_LOGOS[_nk] = _uri
+
+BASKETBALL_OFFICIAL_LOGOS: Dict[str, str] = {
+    **BASKETBALL_FALLBACK_LOGOS,
+    **BASKETBALL_FORCE_OVERRIDE_LOGOS,
+}
+
+
+def is_placeholder_or_suspect_logo_url(url: Any) -> bool:
+    u = str(url or "").strip()
+    if not u:
+        return True
+    if u.startswith("data:image/"):
+        return False
+    u_low = u.lower()
+    if u == DEFAULT_LOGO:
+        return True
+    return any(
+        tok in u_low
+        for tok in (
+            "/none.",
+            "/null.",
+            "/teams/0.png",
+            "default_logo",
+            "placeholder",
+            "flaticon.com",
+            "soccerball.svg",
+            "basketball.svg",
+            "basketball_ball",
+        )
+    )
+
+
+def translate_basketball_team_name(team_name: str, league_name: str = "") -> str:
+    """Translate Korean Betman basketball shorthand into canonical API-Basketball English search name."""
+    _ = league_name
+    raw = str(team_name or "").strip()
+    if not raw:
+        return ""
+    direct = BASKETBALL_TEAM_NAME_MAP.get(raw)
+    if direct:
+        return direct
+    nk = normalize_alias_key(raw)
+    return _fuzzy_lookup_normalized_map(nk, _NORMALIZED_BASKETBALL_MAP) or raw
+
+
+def resolve_basketball_team_logo(
+    team_name: str,
+    team_id: Optional[int] = None,
+    api_logo: Optional[str] = None,
+    league_name: str = "",
+) -> str:
+    """Deterministic basketball crest resolver: overrides blank/outdated KBL/EASL logos & eliminates 404 icons."""
+    _ = team_id
+    raw = str(team_name or "").strip()
+    nk = normalize_alias_key(raw)
+    en_nk = normalize_alias_key(translate_basketball_team_name(raw, league_name))
+
+    for cand_k in (nk, en_nk):
+        if cand_k and cand_k in BASKETBALL_FORCE_OVERRIDE_LOGOS:
+            return BASKETBALL_FORCE_OVERRIDE_LOGOS[cand_k]
+
+    if api_logo and not is_placeholder_or_suspect_logo_url(api_logo):
+        u = str(api_logo).strip()
+        if u.startswith("http://") or u.startswith("https://") or u.startswith("data:image/"):
+            return u
+
+    for cand_k in (nk, en_nk):
+        if cand_k and cand_k in BASKETBALL_FALLBACK_LOGOS:
+            return BASKETBALL_FALLBACK_LOGOS[cand_k]
+
+    clean_label = raw[:6] if raw else "CLUB"
+    lg_label = str(league_name or "BASKETBALL").strip()[:10]
+    return make_club_crest_data_uri(
+        clean_label,
+        lg_label,
+        bg_top="#162033",
+        bg_bot="#0B111E",
+        accent="#7DD3FC",
+    )
