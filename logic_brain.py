@@ -271,7 +271,7 @@ def _interpret_team_evidence(side: str, team_ko: str, raw_prof: Dict[str, Any]) 
         or (
             not lineup_compromised
             and not ace_missing
-            and eff_attack_gf >= 1.52
+            and eff_attack_gf >= 1.50
             and (
                 (sot_for is not None and sot_for >= 4.8)
                 or (inside_for is not None and inside_for >= 8.0)
@@ -345,9 +345,9 @@ def _interpret_team_evidence(side: str, team_ko: str, raw_prof: Dict[str, Any]) 
     sterile_high_line_pos = bool(
         style_inefficient_pos
         or (
-            not explosive_firepower
+            not dominant_firepower
             and poss is not None
-            and poss >= 54.5
+            and poss >= 55.0
             and (is_high_line_shape or not is_compact_block_shape)
             and (
                 (sot_for is not None and sot_for < 4.2 and eff_attack_gf <= 1.42)
@@ -679,6 +679,7 @@ def _synthesize_5step_match(
     home_counter_ambush = bool(
         hp["second_half_counter_dagger"]
         and not hp["leaking_defense"]
+        and not ap["dominant_firepower"]
         and (
             ap["sterile_high_line_pos"]
             or (ap["is_high_line_shape"] and (ap["short_rest"] or ap["schedule_squeeze"]) and ap["sot_delta"] <= -0.55)
@@ -687,6 +688,7 @@ def _synthesize_5step_match(
     away_counter_ambush = bool(
         ap["second_half_counter_dagger"]
         and not ap["leaking_defense"]
+        and not hp["dominant_firepower"]
         and (
             hp["sterile_high_line_pos"]
             or (hp["is_high_line_shape"] and (hp["short_rest"] or hp["schedule_squeeze"]) and hp["sot_delta"] <= -0.55)
@@ -991,32 +993,36 @@ def _synthesize_5step_match(
             minus_favored_on_hcap_board = True
             board_supports_2goal_margin = True
         elif hcap_gap is not None:
+            # Exact V31 board polarity scale preserved 100% (zero score-range compression!)
             true_deep_rout_board = bool(hcap_gap <= -0.35)
-            minus_favored_on_hcap_board = bool(hcap_gap <= 0.15)
+            minus_favored_on_hcap_board = bool(hcap_gap <= 0.30)
 
             if dom_side == "home":
-                # Calibration 1: True multi-goal away collapse ONLY (NEVER triggered by 1-goal conceded_streak >= 4!)
+                # Calibration 1: True multi-goal away collapse ONLY (eliminates raw 1-goal `conceded_streak >= 4` false 3:1 inflation)
                 severe_away_collapse = bool(
                     opp_p["leaking_defense"]
-                    and opp_p["conceded_2plus_rate"] >= 0.50
-                    and opp_p["loss_2plus_rate"] >= 0.35
+                    and (
+                        (opp_p["conceded_2plus_rate"] >= 0.50 and opp_p["loss_2plus_rate"] >= 0.35)
+                        or opp_p["conceded_3plus_rate"] >= 0.30
+                        or opp_p["eff_def_ga"] >= 1.80
+                    )
                     and dom_p["dominant_firepower"]
                 )
                 board_supports_2goal_margin = bool(
-                    hcap_gap <= 0.28
-                    or (hcap_gap <= 0.42 and severe_away_collapse)
+                    hcap_gap <= 0.45
+                    or (hcap_gap <= 0.85 and severe_away_collapse)
                 )
             else:
-                board_supports_2goal_margin = bool(hcap_gap <= 0.18)
+                board_supports_2goal_margin = bool(hcap_gap <= 0.25)
         else:
             if bm_dom_odd > 1.0:
                 true_deep_rout_board = bool(bm_dom_odd <= 1.30)
-                minus_favored_on_hcap_board = bool(bm_dom_odd <= (1.46 if dom_side == "home" else 1.36))
-                board_supports_2goal_margin = bool(bm_dom_odd <= (1.54 if dom_side == "home" else 1.42))
+                minus_favored_on_hcap_board = bool(bm_dom_odd <= (1.48 if dom_side == "home" else 1.38))
+                board_supports_2goal_margin = bool(bm_dom_odd <= (1.56 if dom_side == "home" else 1.44))
             elif ov_dom_odd > 1.0:
                 true_deep_rout_board = bool(ov_dom_odd <= 1.38)
-                minus_favored_on_hcap_board = bool(ov_dom_odd <= (1.56 if dom_side == "home" else 1.46))
-                board_supports_2goal_margin = bool(ov_dom_odd <= (1.66 if dom_side == "home" else 1.54))
+                minus_favored_on_hcap_board = bool(ov_dom_odd <= (1.58 if dom_side == "home" else 1.48))
+                board_supports_2goal_margin = bool(ov_dom_odd <= (1.70 if dom_side == "home" else 1.56))
             else:
                 true_deep_rout_board = bool(dom_tier_lead >= 0.24)
                 minus_favored_on_hcap_board = bool(dom_tier_lead >= 0.18)
@@ -1036,30 +1042,30 @@ def _synthesize_5step_match(
         bilateral_overwhelm = bool(
             dom_tier_lead >= 0.15
             or box_siege_dominance
-            or (sot_gap is not None and sot_gap >= 1.7)
+            or (sot_gap is not None and sot_gap >= 1.6)
             or (box_gap is not None and box_gap >= 2.8)
             or gd_gap >= 1.05
-            or (dom_p["win_2plus_rate"] >= 0.38 and opp_p["loss_2plus_rate"] >= 0.28)
+            or (dom_p["win_2plus_rate"] >= 0.38 and opp_p["loss_2plus_rate"] >= 0.25)
         )
-        # Calibration 1: `opp_margin_vulnerable` NEVER fires on mere 1-goal conceded streaks (`conceded_streak >= 3`)!
+        # Calibration 1: `opp_margin_vulnerable` requires real multi-goal vulnerability (never fires on 1-goal conceded streaks alone!)
         opp_margin_vulnerable = bool(
             opp_p["leaking_defense"]
             or opp_p["toothless_attack"]
             or opp_p["lineup_compromised"]
             or dom_tier_lead >= 0.15
-            or (opp_p["eff_def_ga"] >= 1.45 and opp_p["conceded_2plus_rate"] >= 0.38 and opp_p["loss_2plus_rate"] >= 0.25)
+            or (opp_p["eff_def_ga"] >= 1.40 and (opp_p["conceded_2plus_rate"] >= 0.35 or opp_p["loss_2plus_rate"] >= 0.25))
         )
 
         opp_peer_resilient = bool(
-            dom_tier_lead <= 0.12
+            dom_tier_lead <= 0.10
             and not true_deep_rout_board
             and not opp_p["lineup_compromised"]
             and not opp_p["toothless_attack"]
             and not opp_p["leaking_defense"]
-            and (
-                (opp_p["scoring_resistance"] and opp_p["loss_2plus_rate"] <= 0.20 and opp_p["eff_def_ga"] <= 1.18 and not sharp_margin_support)
-                or (opp_has_counter_ambush and opp_p["box_fortress"])
-            )
+            and opp_p["scoring_resistance"]
+            and opp_p["loss_2plus_rate"] <= 0.20
+            and opp_p["eff_def_ga"] <= 1.15
+            and not sharp_margin_support
         )
 
         dom_fragile_shootout_risk = bool(
@@ -1080,40 +1086,7 @@ def _synthesize_5step_match(
             and board_supports_2goal_margin
             and not opp_peer_resilient
             and not dom_fragile_shootout_risk
-            and not (opp_has_counter_ambush and not true_deep_rout_board and dom_tier_lead < 0.16)
-        )
-
-        # Calibration 1: `FIREPOWER_2GOAL_WIN` (`3:1 / 1:3`) requires 3-goal ceiling firepower + multi-goal defensive collapse!
-        can_cover_2goal_shutout = bool(
-            can_project_2plus_margin
-            and (opp_p["toothless_attack"] or (dom_p["solid_defense"] and not opp_p["scoring_resistance"]))
-            and (
-                dom_p["explosive_firepower"]
-                or dom_p["dominant_firepower"]
-                or (dom_p["steady_attack"] and (minus_favored_on_hcap_board or sharp_margin_support))
-                or (dom_tier_lead >= 0.15 and not dom_p["toothless_attack"])
-            )
-            and (
-                opp_margin_vulnerable
-                or (bilateral_overwhelm and (minus_favored_on_hcap_board or sharp_margin_support))
-            )
-        )
-        can_cover_3_1_firepower = bool(
-            can_project_2plus_margin
-            and not can_cover_2goal_shutout
-            and (
-                dom_p["explosive_firepower"]
-                or (dom_p["dominant_firepower"] and (dom_p["eff_attack_gf"] >= 1.72 or dom_p["scored_2plus_rate"] >= 0.48))
-                or dom_tier_lead >= 0.18
-            )
-            and (
-                opp_p["leaking_defense"]
-                or opp_p["box_collapse_exposed"]
-                or opp_p["lineup_compromised"]
-                or dom_tier_lead >= 0.16
-            )
-            and not (opp_p["one_goal_rate"] >= 0.52 and opp_p["loss_2plus_rate"] <= 0.22 and dom_tier_lead < 0.15)
-            and (hcap_gap is None or hcap_gap <= 0.22 or (hcap_gap <= 0.35 and sharp_margin_support))
+            and not (opp_has_counter_ambush and opp_p["box_fortress"] and not true_deep_rout_board and dom_tier_lead < 0.15)
         )
 
         if (
@@ -1130,15 +1103,28 @@ def _synthesize_5step_match(
                 expected_score = "4:0" if dom_side == "home" else "0:4"
             else:
                 expected_score = "3:0" if dom_side == "home" else "0:3"
-        elif can_cover_2goal_shutout:
-            score_grain = "CLEAN_2GOAL_WIN"
-            expected_score = "2:0" if dom_side == "home" else "0:2"
-        elif can_cover_3_1_firepower:
-            score_grain = "FIREPOWER_2GOAL_WIN"
-            if shootout_env and dom_p["explosive_firepower"] and minus_favored_on_hcap_board:
-                expected_score = "4:2" if dom_side == "home" else "2:4"
+        elif (
+            can_project_2plus_margin
+            and (
+                dom_p["explosive_firepower"]
+                or dom_p["dominant_firepower"]
+                or (dom_p["steady_attack"] and (minus_favored_on_hcap_board or sharp_margin_support))
+                or (dom_tier_lead >= 0.15 and not dom_p["toothless_attack"])
+            )
+            and (
+                opp_margin_vulnerable
+                or (bilateral_overwhelm and (minus_favored_on_hcap_board or sharp_margin_support))
+            )
+        ):
+            if opp_p["toothless_attack"] or (dom_p["solid_defense"] and not opp_p["scoring_resistance"]):
+                score_grain = "CLEAN_2GOAL_WIN"
+                expected_score = "2:0" if dom_side == "home" else "0:2"
             else:
-                expected_score = "3:1" if dom_side == "home" else "1:3"
+                score_grain = "FIREPOWER_2GOAL_WIN"
+                if shootout_env and dom_p["explosive_firepower"] and minus_favored_on_hcap_board:
+                    expected_score = "4:2" if dom_side == "home" else "2:4"
+                else:
+                    expected_score = "3:1" if dom_side == "home" else "1:3"
         else:
             if opp_p["scoring_resistance"] and not opp_p["toothless_attack"]:
                 if shootout_env or (dom_fragile_shootout_risk and dom_p["eff_attack_gf"] >= 1.75):
