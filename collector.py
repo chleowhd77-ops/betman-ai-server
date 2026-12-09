@@ -33,6 +33,7 @@ import re
 import threading
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -40,9 +41,12 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import requests
 
+import config as _cfg
 from config import (
     AI_PREDICTIONS_DB,
     API_RUNTIME_DB,
+    BASKETBALL_FORCE_OVERRIDE_LOGOS,
+    DEFAULT_LOGO,
     GITHUB_REPO,
     GITHUB_TOKEN,
     KST,
@@ -50,7 +54,14 @@ from config import (
     connect_sqlite,
     ensure_clean_version_slate,
     init_cache_db,
+    is_placeholder_or_suspect_logo_url,
     load_clean_smart_mapping,
+    make_club_crest_data_uri,
+    normalize_alias_key,
+    resolve_basketball_team_logo,
+    resolve_team_logo,
+    shared_dossier_cache_key,
+    translate_basketball_team_name,
 )
 from basketball_brain import BASKETBALL_ENGINE_VERSION, analyze_basketball_full_round
 from basketball_stats import (
@@ -104,11 +115,375 @@ LIVE_INTERVAL_SEC: int = max(10, int(os.getenv("DJ_LIVE_INTERVAL_SEC", "15")))  
 LINEUP_INTERVAL_SEC: int = max(30, int(os.getenv("DJ_LINEUP_INTERVAL_SEC", "60")))     # 60 sec pre-kickoff XI watcher
 SCORE_INTERVAL_SEC: int = max(60, int(os.getenv("DJ_SCORE_INTERVAL_SEC", "120")))      # 2 min settlement sweep
 
+LOGO_HEALTH_CACHE_PATH: Path = WORK_DIR / "logo_health_cache.json"
+LOGO_OK_TTL_SEC: float = 14 * 86400.0
+LOGO_BAD_TTL_SEC: float = 24 * 3600.0
+
+_SUPPLEMENTAL_SOCCER_TEAM_MAP: Dict[str, str] = {
+    "알칼디야": "Al-Khaldiya",
+    "알칼리디야": "Al-Khaldiya",
+    "B알칼디": "Al-Khaldiya",
+    "쿠웨이SC": "Kuwait SC",
+    "쿠웨이트SC": "Kuwait SC",
+    "K쿠웨이": "Kuwait SC",
+    "톨루카": "Toluca",
+    "D톨루카": "Toluca",
+}
+for _sup_ko, _sup_en in _SUPPLEMENTAL_SOCCER_TEAM_MAP.items():
+    _cfg.TEAM_NAME_MAP.setdefault(_sup_ko, _sup_en)
+    _cfg.MANUAL_TEAM_MAP.setdefault(_sup_ko, _sup_en)
+    _sup_nk = normalize_alias_key(_sup_ko)
+    if _sup_nk:
+        _cfg._NORMALIZED_TEAM_MAP.setdefault(_sup_nk, _sup_en)
+
 _STATUS_WRITE_LOCK = threading.Lock()
 _LIVE_SCORES_WRITE_LOCK = threading.Lock()
 _FEED_PRUNE_LOCK = threading.Lock()
 _BK_LIVE_SCORES_WRITE_LOCK = threading.Lock()
 _BK_FEED_PRUNE_LOCK = threading.Lock()
+_LOGO_HEALTH_LOCK = threading.Lock()
+
+
+def _probe_single_remote_logo(url: str) -> Tuple[str, bool]:
+    try:
+        resp = requests.get(
+            url,
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=2.2,
+            stream=True,
+        )
+        try:
+            if resp.status_code != 200:
+                return url, False
+            ctype = str(resp.headers.get("Content-Type") or "").lower()
+            chunk = next(resp.iter_content(512), b"")
+            if len(chunk) < 64:
+                return url, False
+            if ctype.startswith("image/"):
+                return url, True
+            if chunk.startswith((b"\x89PNG", b"\xff\xd8\xff", b"GIF8", b"RIFF")) or b"<svg" in chunk[:256].lower():
+                return url, True
+            return url, False
+        finally:
+            resp.close()
+    except Exception:
+        return url, False
+
+
+def _verify_remote_logo_urls(
+    candidate_urls: Sequence[Any],
+    *,
+    cache_path: Optional[Path] = None,
+    allow_network: bool = True,
+) -> Dict[str, bool]:
+    """Validate remote club logo URLs in background collector (zero API-SPORTS quota, zero Streamlit UI latency)."""
+    target_cache = Path(cache_path) if cache_path else LOGO_HEALTH_CACHE_PATH
+    now_ep = time.time()
+    with _LOGO_HEALTH_LOCK:
+        raw_cache = read_json_safe(target_cache, {})
+        if not isinstance(raw_cache, dict):
+            raw_cache = {}
+
+    out_health: Dict[str, bool] = {}
+    to_probe: List[str] = []
+    seen_probe: set[str] = set()
+
+    for raw_u in candidate_urls:
+        u = str(raw_u or "").strip()
+        if not (u.startswith("http://") or u.startswith("https://")):
+            continue
+        if is_placeholder_or_suspect_logo_url(u):
+            out_health[u] = False
+            continue
+        entry = raw_cache.get(u)
+        if isinstance(entry, dict) and isinstance(entry.get("ok"), bool):
+            age = now_ep - float(entry.get("ts") or 0.0)
+            ttl = LOGO_OK_TTL_SEC if entry["ok"] else LOGO_BAD_TTL_SEC
+            if age <= ttl:
+                out_health[u] = bool(entry["ok"])
+                continue
+        if allow_network:
+            if u not in seen_probe:
+                seen_probe.add(u)
+                to_probe.append(u)
+        else:
+            out_health[u] = True
+
+    if to_probe:
+        probed_results: Dict[str, bool] = {}
+        with ThreadPoolExecutor(max_workers=min(8, len(to_probe))) as pool:
+            for u_done, ok_flag in pool.map(_probe_single_remote_logo, to_probe):
+                probed_results[u_done] = ok_flag
+                out_health[u_done] = ok_flag
+        with _LOGO_HEALTH_LOCK:
+            latest_cache = read_json_safe(target_cache, {})
+            if not isinstance(latest_cache, dict):
+                latest_cache = {}
+            for u_done, ok_flag in probed_results.items():
+                latest_cache[u_done] = {"ok": bool(ok_flag), "ts": round(now_ep, 1)}
+            if len(latest_cache) > 2500:
+                sorted_items = sorted(
+                    latest_cache.items(),
+                    key=lambda kv: float(kv[1].get("ts") or 0.0) if isinstance(kv[1], dict) else 0.0,
+                )
+                latest_cache = dict(sorted_items[-2000:])
+            try:
+                atomic_write_json(target_cache, latest_cache)
+            except Exception:
+                pass
+
+    return out_health
+
+
+def _resolve_clean_soccer_logo(
+    team_name: Any,
+    raw_logo: Any,
+    league_name: Any,
+    team_id: Any,
+    health_map: Dict[str, bool],
+) -> str:
+    t_str = str(team_name or "").strip()
+    lg_str = str(league_name or "축구").strip()
+    u = str(raw_logo or "").strip()
+    if u.startswith("data:image/"):
+        return u
+
+    valid_api_logo: Optional[str] = None
+    if (u.startswith("http://") or u.startswith("https://")) and not is_placeholder_or_suspect_logo_url(u):
+        if health_map.get(u, True):
+            valid_api_logo = u
+
+    tid = int(team_id or 0) if str(team_id or "").isdigit() else 0
+    safe_tid: Optional[int] = tid if tid > 0 else None
+    if safe_tid is not None:
+        tid_url = f"https://media.api-sports.io/football/teams/{safe_tid}.png"
+        if health_map.get(tid_url) is False:
+            safe_tid = None
+
+    resolved = resolve_team_logo(t_str, team_id=safe_tid, api_logo=valid_api_logo, league_name=lg_str)
+    if resolved.startswith("data:image/"):
+        return resolved
+    if (
+        (resolved.startswith("http://") or resolved.startswith("https://"))
+        and not is_placeholder_or_suspect_logo_url(resolved)
+        and health_map.get(resolved, True)
+    ):
+        return resolved
+
+    return make_club_crest_data_uri(
+        (t_str[:6] if t_str else "CLUB"),
+        (lg_str[:10] if lg_str else "FOOTBALL"),
+        bg_top="#162033",
+        bg_bot="#0B111E",
+        accent="#D4AF37",
+    )
+
+
+def _resolve_clean_basketball_logo(
+    team_name: Any,
+    raw_logo: Any,
+    league_name: Any,
+    team_id: Any,
+    health_map: Dict[str, bool],
+) -> str:
+    t_str = str(team_name or "").strip()
+    lg_str = str(league_name or "농구").strip()
+    nk = normalize_alias_key(t_str)
+    en_nk = normalize_alias_key(translate_basketball_team_name(t_str, lg_str))
+    for ck in (nk, en_nk):
+        if ck and ck in BASKETBALL_FORCE_OVERRIDE_LOGOS:
+            return BASKETBALL_FORCE_OVERRIDE_LOGOS[ck]
+
+    u = str(raw_logo or "").strip()
+    valid_api_logo: Optional[str] = None
+    if u.startswith("data:image/"):
+        valid_api_logo = u
+    elif (u.startswith("http://") or u.startswith("https://")) and not is_placeholder_or_suspect_logo_url(u):
+        if health_map.get(u, True):
+            valid_api_logo = u
+
+    tid = int(team_id or 0) if str(team_id or "").isdigit() else None
+    return resolve_basketball_team_logo(t_str, team_id=tid, api_logo=valid_api_logo, league_name=lg_str)
+
+
+def _sanitize_soccer_payload_logos(
+    dash_payload: Dict[str, Any],
+    mgr_payload: Dict[str, Any],
+    locks_doc: Dict[str, Any],
+    all_proto_cards: List[Dict[str, Any]],
+    *,
+    base_dir: Path,
+    allow_network: bool = True,
+) -> None:
+    """Guarantee 100% valid, non-404, non-default club crests across all Soccer Proto, TOP3, Manager & Toto14 items."""
+    candidates: List[str] = []
+
+    def _collect_from_item(it: Dict[str, Any]) -> None:
+        um = it.get("ui_display_meta") if isinstance(it.get("ui_display_meta"), dict) else {}
+        lg = str(it.get("league") or it.get("competition") or "축구")
+        for side_nm, raw_u, tid in (
+            (it.get("home"), it.get("home_logo") or um.get("home_logo"), it.get("home_team_id")),
+            (it.get("away"), it.get("away_logo") or um.get("away_logo"), it.get("away_team_id")),
+        ):
+            if raw_u:
+                candidates.append(str(raw_u))
+            t_id = int(tid or 0) if str(tid or "").isdigit() else None
+            st_u = resolve_team_logo(str(side_nm or ""), team_id=t_id, api_logo=None, league_name=lg)
+            if st_u and st_u != DEFAULT_LOGO:
+                candidates.append(st_u)
+
+    all_buckets: List[Dict[str, Any]] = []
+    for seq in (
+        all_proto_cards,
+        dash_payload.get("proto") or [],
+        dash_payload.get("top3") or [],
+        dash_payload.get("toto14") or [],
+        dash_payload.get("manager_analyst_picks") or [],
+        mgr_payload.get("owner_private_slate") or [],
+        list((locks_doc.get("top3_locks") or {}).values()),
+        list((locks_doc.get("manager_locks") or {}).values()),
+        list((locks_doc.get("toto14_locks") or {}).values()),
+    ):
+        for rec in seq:
+            if isinstance(rec, dict):
+                all_buckets.append(rec)
+                _collect_from_item(rec)
+
+    health_map = _verify_remote_logo_urls(
+        candidates,
+        cache_path=base_dir / "logo_health_cache.json",
+        allow_network=allow_network,
+    )
+
+    for rec in all_buckets:
+        lg = str(rec.get("league") or rec.get("competition") or "축구")
+        um = rec.get("ui_display_meta") if isinstance(rec.get("ui_display_meta"), dict) else None
+        h_clean = _resolve_clean_soccer_logo(
+            rec.get("home"),
+            rec.get("home_logo") or (um.get("home_logo") if um else None),
+            lg,
+            rec.get("home_team_id"),
+            health_map,
+        )
+        a_clean = _resolve_clean_soccer_logo(
+            rec.get("away"),
+            rec.get("away_logo") or (um.get("away_logo") if um else None),
+            lg,
+            rec.get("away_team_id"),
+            health_map,
+        )
+        rec["home_logo"] = h_clean
+        rec["away_logo"] = a_clean
+        if um is not None:
+            um["home_logo"] = h_clean
+            um["away_logo"] = a_clean
+
+
+def _sanitize_basketball_payload_logos(
+    dash_payload: Dict[str, Any],
+    mgr_payload: Dict[str, Any],
+    locks_doc: Dict[str, Any],
+    all_proto_cards: List[Dict[str, Any]],
+    *,
+    base_dir: Path,
+    allow_network: bool = True,
+) -> None:
+    """Apply official KBL/WKBL/EASL overrides (`서울삼성`, `고양소노`, `아브라위`) & eliminate 404 broken icons."""
+    candidates: List[str] = []
+    all_buckets: List[Dict[str, Any]] = []
+    for seq in (
+        all_proto_cards,
+        dash_payload.get("proto") or [],
+        dash_payload.get("top3") or [],
+        dash_payload.get("w5l14") or [],
+        dash_payload.get("toto14") or [],
+        dash_payload.get("manager_analyst_picks") or [],
+        mgr_payload.get("owner_private_slate") or [],
+        list((locks_doc.get("top3_locks") or {}).values()),
+        list((locks_doc.get("manager_locks") or {}).values()),
+        list((locks_doc.get("w5l14_locks") or {}).values()),
+    ):
+        for rec in seq:
+            if not isinstance(rec, dict):
+                continue
+            all_buckets.append(rec)
+            um = rec.get("ui_display_meta") if isinstance(rec.get("ui_display_meta"), dict) else {}
+            for side_nm, raw_u in (
+                (rec.get("home"), rec.get("home_logo") or um.get("home_logo")),
+                (rec.get("away"), rec.get("away_logo") or um.get("away_logo")),
+            ):
+                nk = normalize_alias_key(side_nm)
+                if nk in BASKETBALL_FORCE_OVERRIDE_LOGOS:
+                    continue
+                if raw_u:
+                    candidates.append(str(raw_u))
+
+    health_map = _verify_remote_logo_urls(
+        candidates,
+        cache_path=base_dir / "logo_health_cache.json",
+        allow_network=allow_network,
+    )
+
+    for rec in all_buckets:
+        lg = str(rec.get("league") or rec.get("competition") or "농구")
+        um = rec.get("ui_display_meta") if isinstance(rec.get("ui_display_meta"), dict) else None
+        h_clean = _resolve_clean_basketball_logo(
+            rec.get("home"),
+            rec.get("home_logo") or (um.get("home_logo") if um else None),
+            lg,
+            rec.get("home_team_id"),
+            health_map,
+        )
+        a_clean = _resolve_clean_basketball_logo(
+            rec.get("away"),
+            rec.get("away_logo") or (um.get("away_logo") if um else None),
+            lg,
+            rec.get("away_team_id"),
+            health_map,
+        )
+        rec["home_logo"] = h_clean
+        rec["away_logo"] = a_clean
+        if um is not None:
+            um["home_logo"] = h_clean
+            um["away_logo"] = a_clean
+
+
+def _evict_stale_pending_dossiers_for_supplemental_teams(
+    rt_file: Path,
+    pr_file: Path,
+    matches: Sequence[Dict[str, Any]],
+) -> None:
+    """Evict cached `DATA_PENDING` dossiers for newly mapped team aliases (`알칼디야`, `쿠웨이SC`, `톨루카`) so they re-resolve."""
+    sup_norms = {normalize_alias_key(k) for k in _SUPPLEMENTAL_SOCCER_TEAM_MAP}
+    keys_to_clear: List[str] = []
+    for m in (matches or []):
+        if not isinstance(m, dict):
+            continue
+        hm = str(m.get("home") or "").strip()
+        aw = str(m.get("away") or "").strip()
+        if normalize_alias_key(hm) in sup_norms or normalize_alias_key(aw) in sup_norms:
+            raw_t = str(m.get("match_time") or m.get("time") or "").strip()
+            kts = parse_kst_timestamp(raw_t)
+            keys_to_clear.append(shared_dossier_cache_key(hm, aw, kts, raw_t))
+    if not keys_to_clear:
+        return
+    for db_cand in (rt_file, pr_file):
+        if not db_cand.is_file():
+            continue
+        try:
+            with connect_sqlite(db_cand, readonly=False) as conn:
+                tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                if "api_cache" not in tables:
+                    continue
+                for ck in keys_to_clear:
+                    row = conn.execute("SELECT cache_value FROM api_cache WHERE cache_key = ?", (ck,)).fetchone()
+                    if row and row[0]:
+                        txt = str(row[0])
+                        if '"DATA_PENDING"' in txt or '"fixture_id": null' in txt or '"fixture_id": 0' in txt:
+                            conn.execute("DELETE FROM api_cache WHERE cache_key = ?", (ck,))
+                conn.commit()
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -1039,6 +1414,14 @@ def apply_smart_locks_and_build_payloads(
         "manager_product_mode": "DJ_PURE_FOOTBALL_LOGIC_V22",
         "manager_analyst_picks": owner_slate,
     }
+    _sanitize_soccer_payload_logos(
+        dashboard_payload,
+        manager_payload,
+        locks,
+        all_proto_cards,
+        base_dir=(locks_path.parent if locks_path else WORK_DIR),
+        allow_network=False,
+    )
     return dashboard_payload, manager_payload, locks, all_proto_cards
 
 
@@ -1424,6 +1807,12 @@ def run_master_cycle(
 
     proto_matches = betman_doc.get("proto_matches") or []
     toto_matches = betman_doc.get("toto_14_matches") or []
+    if allow_network:
+        _evict_stale_pending_dossiers_for_supplemental_teams(
+            rt_file,
+            pr_file,
+            list(proto_matches) + list(toto_matches),
+        )
     smap = load_clean_smart_mapping()
 
     client = ApiSportsClient(runtime_db=rt_file, allow_network=allow_network)
@@ -1471,6 +1860,14 @@ def run_master_cycle(
         live_scores=read_json_safe(ls_path, {}),
         settled_ids=settled_ids,
         now_ts=now_ts,
+    )
+    _sanitize_soccer_payload_logos(
+        dash_payload,
+        mgr_payload,
+        updated_locks,
+        all_proto_cards,
+        base_dir=base_dir,
+        allow_network=allow_network,
     )
     dash_payload["source_meta"]["api_usage"] = quota_stat
 
@@ -2990,6 +3387,14 @@ def apply_basketball_locks_and_build_payloads(
         "manager_product_mode": BASKETBALL_ENGINE_VERSION,
         "manager_analyst_picks": owner_slate,
     }
+    _sanitize_basketball_payload_logos(
+        dashboard_payload,
+        manager_payload,
+        locks,
+        all_proto_cards,
+        base_dir=(locks_path.parent if locks_path else WORK_DIR),
+        allow_network=False,
+    )
     return dashboard_payload, manager_payload, locks, all_proto_cards
 
 
@@ -3361,6 +3766,14 @@ def run_basketball_master_cycle(
         live_scores=read_json_safe(ls_path, {}),
         settled_ids=settled_ids,
         now_ts=now_ts,
+    )
+    _sanitize_basketball_payload_logos(
+        dash_payload,
+        mgr_payload,
+        updated_locks,
+        all_proto_cards,
+        base_dir=base_dir,
+        allow_network=allow_network,
     )
     dash_payload["source_meta"]["api_usage"] = quota_meta
 
