@@ -34,7 +34,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from market_collector import analyze_betman_board, build_offered_options, parse_kst_timestamp
 
-ENGINE_VERSION: str = "DJ_PURE_CAUSAL_V32"
+ENGINE_VERSION: str = "DJ_PURE_CAUSAL_V33"
 
 
 # ---------------------------------------------------------------------------
@@ -342,33 +342,46 @@ def _interpret_team_evidence(side: str, team_ko: str, raw_prof: Dict[str, Any]) 
     )
 
     # Calibration 2: Formation × Shooting Efficiency Tactical Archetypes
+    # Teams with proven real goal/shot output (>=1.50 GF or >=4.6 SOT or >=7.0 box shots) are NEVER sterile possession victims!
+    proven_attack_output = bool(
+        dominant_firepower
+        or eff_attack_gf >= 1.50
+        or (sot_for is not None and sot_for >= 4.6)
+        or (inside_for is not None and inside_for >= 7.0)
+        or (xg_for is not None and xg_for >= 1.55)
+    )
     sterile_high_line_pos = bool(
-        style_inefficient_pos
-        or (
-            not dominant_firepower
-            and poss is not None
-            and poss >= 55.0
-            and (is_high_line_shape or not is_compact_block_shape)
-            and (
-                (sot_for is not None and sot_for < 4.2 and eff_attack_gf <= 1.42)
-                or (inside_for is not None and inside_for < 6.3 and eff_attack_gf <= 1.45)
-                or (conv_rate is not None and conv_rate <= 0.24 and eff_attack_gf <= 1.40)
-                or (sot_delta <= -0.80 and eff_attack_gf <= 1.45)
+        not proven_attack_output
+        and (
+            style_inefficient_pos
+            or (
+                poss is not None
+                and poss >= 55.5
+                and (is_high_line_shape or not is_compact_block_shape)
+                and eff_attack_gf <= 1.38
+                and (
+                    (sot_for is not None and sot_for < 4.0)
+                    or (inside_for is not None and inside_for < 5.8)
+                    or (conv_rate is not None and conv_rate <= 0.23)
+                )
             )
         )
     )
+    # True counter-dagger requires low-possession compact block + non-conceding discipline (NEVER teams on a 3+ game conceded streak!)
     second_half_counter_dagger = bool(
         not toothless_attack
         and not lineup_compromised
+        and not leaking_defense
+        and not single_goal_concede_habit
+        and eff_def_ga <= 1.18
         and (
             style_clinical_counter
             or (
-                (is_back3_or_5 or is_compact_block_shape or style_low_block or (poss is not None and poss <= 48.0))
+                (poss is not None and poss <= 47.0)
+                and (is_back3_or_5 or is_compact_block_shape or style_low_block)
                 and (
-                    (conv_rate is not None and conv_rate >= 0.31 and (sot_for is None or sot_for >= 3.6))
-                    or (inside_for is not None and sot_for is not None and sot_for >= 3.9 and inside_for >= 5.8)
-                    or (sot_delta >= 0.75 and eff_attack_gf >= 1.20)
-                    or (formation_changed and shift_gf_delta >= 0.35 and not leaking_defense)
+                    (conv_rate is not None and conv_rate >= 0.32 and (sot_for is None or sot_for >= 3.8))
+                    or (inside_for is not None and sot_for is not None and sot_for >= 4.1 and inside_for >= 6.0 and conv_rate is not None and conv_rate >= 0.29)
                 )
             )
         )
@@ -469,6 +482,7 @@ def _interpret_team_evidence(side: str, team_ko: str, raw_prof: Dict[str, Any]) 
         "style_clinical_counter": style_clinical_counter,
         "style_low_block": style_low_block,
         "style_open_shootout": style_open_shootout,
+        "proven_attack_output": proven_attack_output,
         "sterile_high_line_pos": sterile_high_line_pos,
         "second_half_counter_dagger": second_half_counter_dagger,
         "clinical_box_finisher": clinical_box_finisher,
@@ -679,19 +693,33 @@ def _synthesize_5step_match(
     home_counter_ambush = bool(
         hp["second_half_counter_dagger"]
         and not hp["leaking_defense"]
-        and not ap["dominant_firepower"]
+        and not hp["single_goal_concede_habit"]
+        and not ap["proven_attack_output"]
         and (
             ap["sterile_high_line_pos"]
-            or (ap["is_high_line_shape"] and (ap["short_rest"] or ap["schedule_squeeze"]) and ap["sot_delta"] <= -0.55)
+            or (
+                ap["is_high_line_shape"]
+                and (ap["short_rest"] or ap["schedule_squeeze"])
+                and ap["sot_delta"] <= -0.75
+                and (ap["sot_for"] is not None and ap["sot_for"] < 4.1)
+                and ap["eff_attack_gf"] <= 1.38
+            )
         )
     )
     away_counter_ambush = bool(
         ap["second_half_counter_dagger"]
         and not ap["leaking_defense"]
-        and not hp["dominant_firepower"]
+        and not ap["single_goal_concede_habit"]
+        and not hp["proven_attack_output"]
         and (
             hp["sterile_high_line_pos"]
-            or (hp["is_high_line_shape"] and (hp["short_rest"] or hp["schedule_squeeze"]) and hp["sot_delta"] <= -0.55)
+            or (
+                hp["is_high_line_shape"]
+                and (hp["short_rest"] or hp["schedule_squeeze"])
+                and hp["sot_delta"] <= -0.75
+                and (hp["sot_for"] is not None and hp["sot_for"] < 4.1)
+                and hp["eff_attack_gf"] <= 1.38
+            )
         )
     )
     dog_counter_ambush = bool(
@@ -735,7 +763,7 @@ def _synthesize_5step_match(
         elif fav_p["style_inefficient_pos"] and (dog_p["style_clinical_counter"] or dog_p["solid_defense"]):
             trap_signals.append(f"{fav_nm} 점유율 대비 유효슈팅 비효율 지공 vs {dog_nm} 수비블록 역습 상성")
 
-        if dog_p["is_new_manager"] and not dog_p["leaking_defense"]:
+        if dog_p["is_new_manager"] and not dog_p["leaking_defense"] and not dog_p["single_goal_concede_habit"]:
             trap_signals.append(f"{dog_nm} 신임 감독 부임 반등 효과 및 수비 집중력 상승")
 
         if (fav_side in ov["reverse_sides"] and dog_side in ov["steam_sides"]) or (
@@ -846,8 +874,8 @@ def _synthesize_5step_match(
             and (
                 (not home_lower_div and hp["eff_attack_gf"] - ap["eff_attack_gf"] >= 0.32 and ap["eff_def_ga"] - hp["eff_def_ga"] >= 0.20)
                 or (not home_lower_div and hp["eff_attack_gf"] >= 1.75 and ap["leaking_defense"] and not ap["dominant_firepower"])
-                or (not home_lower_div and home_counter_ambush and not away_counter_ambush)
-                or (not home_lower_div and hp["clinical_box_finisher"] and ap["box_collapse_exposed"])
+                or (not home_lower_div and home_counter_ambush and not away_counter_ambush and ("home" in ov["steam_sides"] or "home" in ov["ah_steam_sides"]))
+                or (not home_lower_div and hp["clinical_box_finisher"] and ap["box_collapse_exposed"] and not ap["proven_attack_output"])
                 or (hp["sot_for"] is not None and ap["sot_for"] is not None and hp["sot_for"] - ap["sot_for"] >= 0.85 and h_adj_gd >= a_adj_gd + 0.15)
                 or ("home" in ov["steam_sides"] and hp["eff_attack_gf"] >= ap["eff_attack_gf"] - 0.10 and not hp["toothless_attack"])
                 or (not home_lower_div and hp["high_urgency"] and not ap["high_urgency"] and hp["venue_unbeaten_rate"] >= 0.68 and not hp["toothless_attack"])
@@ -863,8 +891,8 @@ def _synthesize_5step_match(
             and (
                 (not away_lower_div and ap["eff_attack_gf"] - hp["eff_attack_gf"] >= 0.32 and hp["eff_def_ga"] - ap["eff_def_ga"] >= 0.20)
                 or (not away_lower_div and ap["eff_attack_gf"] >= 1.75 and hp["leaking_defense"] and not hp["dominant_firepower"])
-                or (not away_lower_div and away_counter_ambush and not home_counter_ambush)
-                or (not away_lower_div and ap["clinical_box_finisher"] and hp["box_collapse_exposed"])
+                or (not away_lower_div and away_counter_ambush and not home_counter_ambush and ("away" in ov["steam_sides"] or "away" in ov["ah_steam_sides"]))
+                or (not away_lower_div and ap["clinical_box_finisher"] and hp["box_collapse_exposed"] and not hp["proven_attack_output"])
                 or (ap["sot_for"] is not None and hp["sot_for"] is not None and ap["sot_for"] - hp["sot_for"] >= 0.85 and a_adj_gd >= h_adj_gd + 0.15)
                 or ("away" in ov["steam_sides"] and ap["eff_attack_gf"] >= hp["eff_attack_gf"] - 0.10 and not ap["toothless_attack"])
                 or (not away_lower_div and ap["high_urgency"] and not hp["high_urgency"] and ap["eff_attack_gf"] >= 1.35)
@@ -933,12 +961,22 @@ def _synthesize_5step_match(
                 )
             )
         )
-        if severe_trap and dog_p["scoring_resistance"] and not dog_p["lineup_compromised"] and (
-            fav_p["leaking_defense"]
-            or fav_p["lineup_compromised"]
-            or dog_side in ov["steam_sides"]
-            or dog_side in bm_steam_sides
-            or (dog_counter_ambush and (fav_p["eff_def_ga"] >= 1.32 or dog_side in ov["ah_steam_sides"]))
+        if (
+            severe_trap
+            and dog_p["scoring_resistance"]
+            and not dog_p["lineup_compromised"]
+            and not dog_p["single_goal_concede_habit"]
+            and (
+                fav_p["leaking_defense"]
+                or fav_p["lineup_compromised"]
+                or dog_side in ov["steam_sides"]
+                or dog_side in bm_steam_sides
+                or (
+                    dog_counter_ambush
+                    and fav_p["eff_def_ga"] >= 1.35
+                    and (dog_side in ov["ah_steam_sides"] or fav_side in ov["reverse_sides"])
+                )
+            )
         ):
             dom_side = dog_side
             score_grain = "FAV_BUBBLE_DIRECT_UPSET"
