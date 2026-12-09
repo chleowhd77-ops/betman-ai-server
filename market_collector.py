@@ -112,6 +112,18 @@ def parse_kst_timestamp(raw_time: Any, *, now_dt: Optional[datetime] = None) -> 
     return dt.timestamp() if dt is not None else None
 
 
+def parse_betman_sales_deadline(raw_time: Any, *, now_dt: Optional[datetime] = None) -> Optional[datetime]:
+    """Return Betman's official sales deadline in KST (23:00 night close for 23:00~08:00 kickoffs)."""
+    ko = parse_kst_kickoff(raw_time, now_dt=now_dt)
+    if ko is None:
+        return None
+    if ko.hour < 8 or (ko.hour == 8 and ko.minute == 0):
+        return (ko - timedelta(days=1)).replace(hour=23, minute=0, second=0, microsecond=0)
+    if ko.hour == 23:
+        return ko.replace(hour=23, minute=0, second=0, microsecond=0)
+    return ko
+
+
 def is_match_upcoming_or_inplay(
     record: Dict[str, Any],
     *,
@@ -186,6 +198,8 @@ _AUX_LINE_SKIP_RE = re.compile(
     re.IGNORECASE,
 )
 _ODD_EVEN_CELL_TOKEN_RE = re.compile(r"(?:^|\s)(?:홀|짝|SUM|홀짝)(?:\s|$)", re.IGNORECASE)
+_CANCELLED_STATUS_TAG_RE = re.compile(r"경기취소|발매취소|경기연기|적중특례|취소|연기", re.IGNORECASE)
+_BLOCKED_STATUS_TAG_RE = re.compile(r"발매차단|발매중지|판매중지|발매전", re.IGNORECASE)
 
 
 def _extract_official_opening_odds(ul: str) -> Dict[str, float]:
@@ -298,9 +312,88 @@ def _normalize_totals_markets(markets: Sequence[Dict[str, Any]]) -> List[Dict[st
     return sorted(by_line.values(), key=lambda x: float(x["line"]))
 
 
+def _dedupe_handicap_by_source_id(
+    h_list: List[Dict[str, Any]],
+    odd_h: Optional[float],
+    odd_a: Optional[float],
+) -> List[Dict[str, Any]]:
+    """Ensure each non-empty `source_market_id` maps to AT MOST ONE handicap line (purges legacy ghost lines)."""
+    if len(h_list) <= 1:
+        return h_list
+    by_sid: Dict[str, List[Dict[str, Any]]] = {}
+    for item in h_list:
+        sid = str(item.get("source_market_id") or "").strip()
+        if sid:
+            by_sid.setdefault(sid, []).append(item)
+    if not any(len(v) > 1 for v in by_sid.values()):
+        return h_list
+
+    chosen_line_for_sid: Dict[str, float] = {}
+    for sid, group in by_sid.items():
+        if len(group) == 1:
+            chosen_line_for_sid[sid] = float(group[0]["line"])
+            continue
+        if odd_h is not None and odd_a is not None and abs(odd_h - odd_a) > 0.05:
+            want_positive_home_line = bool(odd_h > odd_a)
+            aligned = [g for g in group if (float(g["line"]) > 0.0) == want_positive_home_line]
+            pick = aligned[-1] if aligned else group[-1]
+        else:
+            pick = sorted(
+                group,
+                key=lambda g: abs((_valid_odd(g.get("home")) or 9.9) - (_valid_odd(g.get("away")) or 9.9)),
+            )[0]
+        chosen_line_for_sid[sid] = float(pick["line"])
+
+    cleaned = [
+        item
+        for item in h_list
+        if not str(item.get("source_market_id") or "").strip()
+        or abs(float(item["line"]) - chosen_line_for_sid[str(item.get("source_market_id")).strip()]) < 1e-6
+    ]
+    return sorted(cleaned, key=lambda x: (abs(float(x["line"])), float(x["line"])))
+
+
+def _dedupe_totals_by_source_id(t_list: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Ensure each non-empty `source_market_id` maps to AT MOST ONE Under/Over line."""
+    if len(t_list) <= 1:
+        return t_list
+    by_sid: Dict[str, List[Dict[str, Any]]] = {}
+    for item in t_list:
+        sid = str(item.get("source_market_id") or "").strip()
+        if sid:
+            by_sid.setdefault(sid, []).append(item)
+    if not any(len(v) > 1 for v in by_sid.values()):
+        return t_list
+
+    chosen_line_for_sid: Dict[str, float] = {}
+    for sid, group in by_sid.items():
+        if len(group) == 1:
+            chosen_line_for_sid[sid] = float(group[0]["line"])
+        else:
+            pick = sorted(
+                group,
+                key=lambda g: abs((_valid_odd(g.get("under")) or 9.9) - (_valid_odd(g.get("over")) or 9.9)),
+            )[0]
+            chosen_line_for_sid[sid] = float(pick["line"])
+
+    cleaned = [
+        item
+        for item in t_list
+        if not str(item.get("source_market_id") or "").strip()
+        or abs(float(item["line"]) - chosen_line_for_sid[str(item.get("source_market_id")).strip()]) < 1e-6
+    ]
+    return sorted(cleaned, key=lambda x: float(x["line"]))
+
+
 def _sync_primary_summary_fields(rec: Dict[str, Any]) -> Dict[str, Any]:
     """Populate top-level `handi_*` and `uo_*` from full `handicap_markets` & `totals_markets` lists."""
-    h_list = _normalize_handicap_markets(rec.get("handicap_markets") or [])
+    oh_ref = _valid_odd(rec.get("odd_h"))
+    oa_ref = _valid_odd(rec.get("odd_a"))
+    h_list = _dedupe_handicap_by_source_id(
+        _normalize_handicap_markets(rec.get("handicap_markets") or []),
+        oh_ref,
+        oa_ref,
+    )
     if not h_list and rec.get("handi_base") not in (None, "", 0, "0"):
         h_list = _normalize_handicap_markets([
             {
@@ -324,7 +417,7 @@ def _sync_primary_summary_fields(rec: Dict[str, Any]) -> Dict[str, Any]:
         rec["handi_d"] = None
         rec["handi_a"] = None
 
-    t_list = _normalize_totals_markets(rec.get("totals_markets") or [])
+    t_list = _dedupe_totals_by_source_id(_normalize_totals_markets(rec.get("totals_markets") or []))
     if not t_list and rec.get("uo_base") not in (None, "", 0, "0"):
         t_list = _normalize_totals_markets([
             {
@@ -407,8 +500,14 @@ def is_toto14_round_active(
     return ref_now <= latest_ko + timedelta(hours=post_finish_grace_hours)
 
 
-def parse_wisetoto_proto_html(html_text: str, game_year: str) -> List[Dict[str, Any]]:
-    """Parse Wisetoto Proto HTML into multi-market match dicts while strictly isolating Odd/Even & half-time markets."""
+def parse_wisetoto_proto_html(
+    html_text: str,
+    game_year: str,
+    *,
+    now_dt: Optional[datetime] = None,
+) -> List[Dict[str, Any]]:
+    """Parse Wisetoto Proto HTML into multi-market match dicts while isolating Odd/Even, half-time & blocked markets."""
+    ref_now = now_dt or datetime.now(KST)
     gm: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
     order_keys: List[Tuple[str, str, str]] = []
     base_nulls = (
@@ -418,6 +517,9 @@ def parse_wisetoto_proto_html(html_text: str, game_year: str) -> List[Dict[str, 
     )
 
     all_uls = re.findall(r"<ul[^>]*>[\s\S]*?</ul>", html_text)
+    sc_uls = [u for u in all_uls if re.search(r'class=["\'][^"\']*\ba3\s+sc\b', u)]
+    round_has_live_rs = any("rs(" in u for u in sc_uls)
+    in_betman_daytime_sale = not (ref_now.hour >= 23 or ref_now.hour < 8)
     raw_months = [
         int(m.group(1))
         for m in (re.search(r'"a2"[^>]*>\s*(\d{1,2})[.\-/]\d{1,2}', u) for u in all_uls)
@@ -425,9 +527,7 @@ def parse_wisetoto_proto_html(html_text: str, game_year: str) -> List[Dict[str, 
     ]
     has_dec = 12 in raw_months
 
-    for ul in all_uls:
-        if not re.search(r'class=["\'][^"\']*\ba3\s+sc\b', ul):
-            continue
+    for ul in sc_uls:
 
         no = re.findall(r'class=["\'][^"\']*\ba1\b[^"\']*["\'][^>]*>\s*(\d+)\s*<', ul)
         tm = re.findall(r'class=["\'][^"\']*\ba2\b[^"\']*["\'][^>]*>([^<]+)<', ul)
@@ -478,6 +578,60 @@ def parse_wisetoto_proto_html(html_text: str, game_year: str) -> List[Dict[str, 
         if has_aux_rs and not rm:
             continue
 
+        dt = _format_wisetoto_dt(tm[0], game_year, has_december_in_round=has_dec, now_dt=ref_now)
+        dl_dt = parse_betman_sales_deadline(dt, now_dt=ref_now)
+        is_pre_deadline_row = bool(dl_dt is not None and ref_now < dl_dt - timedelta(minutes=5))
+
+        tag_txts = re.findall(
+            r'<span[^>]*class=["\'][^"\']*\btag\b[^"\']*["\'][^>]*>([^<]*)<',
+            ul,
+            flags=re.IGNORECASE,
+        )
+        status_tag_str = " ".join(html.unescape(x).strip() for x in tag_txts if x).strip()
+        is_cancelled_row = bool(_CANCELLED_STATUS_TAG_RE.search(status_tag_str))
+        is_blocked_row = bool(
+            _BLOCKED_STATUS_TAG_RE.search(status_tag_str)
+            or (not has_any_rs and round_has_live_rs and in_betman_daytime_sale and is_pre_deadline_row)
+        )
+
+        gk = (hi[2], hn, an)
+        if gk not in gm:
+            gm[gk] = {
+                **dict.fromkeys(base_nulls),
+                "id": no[0],
+                "league": lgs,
+                "time": dt,
+                "match_time": dt,
+                "deadline_time": (dt.split()[-1] + " 마감") if dt else "",
+                "home": hn,
+                "away": an,
+                "handicap_markets": [],
+                "totals_markets": [],
+                "_blocked_market_ids": [],
+                "_sale_blocked_1x2": False,
+                "_match_cancelled": False,
+            }
+            order_keys.append(gk)
+
+        rec = gm[gk]
+        has_1x2_rs = any(k[1:] == ("", "n") for k in rm)
+        has_hcap_rs = any(k[2] == "y" for k in rm)
+        has_uo_rs = any(k[2] == "u" for k in rm)
+        has_line_num = bool(re.search(r"[+-]?\d+(?:\.\d+)?", lt))
+
+        is_uo_row = bool(has_uo_rs or (((ln_cls == "un") or lt.upper().startswith("U")) and has_line_num))
+        is_hcap_row = bool(not is_uo_row and (has_hcap_rs or (((ln_cls in ("hm", "hp")) or lt.upper().startswith("H")) and has_line_num)))
+
+        if is_cancelled_row or is_blocked_row:
+            rec["_blocked_market_ids"].append(no[0])
+            if not is_hcap_row and not is_uo_row and lt == "":
+                rec["id"] = no[0]
+                if is_cancelled_row:
+                    rec["_match_cancelled"] = True
+                else:
+                    rec["_sale_blocked_1x2"] = True
+            continue
+
         closed_cells: Dict[str, float] = {}
         has_odd_even_text = False
         if not has_any_rs:
@@ -520,32 +674,6 @@ def parse_wisetoto_proto_html(html_text: str, game_year: str) -> List[Dict[str, 
         if has_odd_even_text:
             continue
         official_open = _extract_official_opening_odds(ul)
-
-        dt = _format_wisetoto_dt(tm[0], game_year, has_december_in_round=has_dec)
-        gk = (hi[2], hn, an)
-        if gk not in gm:
-            gm[gk] = {
-                **dict.fromkeys(base_nulls),
-                "id": no[0],
-                "league": lgs,
-                "time": dt,
-                "match_time": dt,
-                "deadline_time": (dt.split()[-1] + " 마감") if dt else "",
-                "home": hn,
-                "away": an,
-                "handicap_markets": [],
-                "totals_markets": [],
-            }
-            order_keys.append(gk)
-
-        rec = gm[gk]
-        has_1x2_rs = any(k[1:] == ("", "n") for k in rm)
-        has_hcap_rs = any(k[2] == "y" for k in rm)
-        has_uo_rs = any(k[2] == "u" for k in rm)
-        has_line_num = bool(re.search(r"[+-]?\d+(?:\.\d+)?", lt))
-
-        is_uo_row = bool(has_uo_rs or (((ln_cls == "un") or lt.upper().startswith("U")) and has_line_num))
-        is_hcap_row = bool(not is_uo_row and (has_hcap_rs or (((ln_cls in ("hm", "hp")) or lt.upper().startswith("H")) and has_line_num)))
 
         if not is_hcap_row and not is_uo_row and (has_1x2_rs or lt == ""):
             if has_any_rs:
@@ -631,7 +759,13 @@ def parse_wisetoto_proto_html(html_text: str, game_year: str) -> List[Dict[str, 
     results: List[Dict[str, Any]] = []
     for gk in order_keys:
         rec = _sync_primary_summary_fields(gm[gk])
-        if rec["odd_h"] or rec["handicap_markets"] or rec["totals_markets"]:
+        if (
+            rec["odd_h"]
+            or rec["handicap_markets"]
+            or rec["totals_markets"]
+            or rec.get("_sale_blocked_1x2")
+            or rec.get("_match_cancelled")
+        ):
             results.append(rec)
     return results
 
@@ -806,10 +940,23 @@ def fetch_toto14(session: Optional[requests.Session] = None) -> Tuple[Optional[D
 # ---------------------------------------------------------------------------
 # 3. Non-Destructive Market Merger (Preserves In-Play Odds, Drops Finished Matches)
 # ---------------------------------------------------------------------------
-def _merge_single_proto_match(fresh: Dict[str, Any], prev: Dict[str, Any]) -> Dict[str, Any]:
-    """Merge fresh scrape with previous snapshot without ever erasing closed odds or opening prices."""
-    merged = dict(prev)
-    f_id, p_id = str(fresh.get("id") or ""), str(prev.get("id") or "")
+def _strip_transient_scrape_keys(rec: Dict[str, Any]) -> Dict[str, Any]:
+    for tk in ("_blocked_market_ids", "_sale_blocked_1x2", "_match_cancelled"):
+        rec.pop(tk, None)
+    return rec
+
+
+def _merge_single_proto_match(
+    fresh: Dict[str, Any],
+    prev: Dict[str, Any],
+    *,
+    now_dt: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Merge fresh scrape with previous snapshot while replacing shifted `source_market_id` lines & purging blocked rows."""
+    ref_now = now_dt or datetime.now(KST)
+    clean_prev = _sync_primary_summary_fields(dict(prev))
+    merged = dict(clean_prev)
+    f_id, p_id = str(fresh.get("id") or ""), str(clean_prev.get("id") or "")
     if p_id.isdigit() and f_id.isdigit():
         merged["id"] = p_id if int(p_id) <= int(f_id) else f_id
     else:
@@ -818,8 +965,14 @@ def _merge_single_proto_match(fresh: Dict[str, Any], prev: Dict[str, Any]) -> Di
     for meta_k in ("sport", "league", "time", "match_time", "deadline_time", "home", "away", "fixture_id", "api_fixture_id"):
         if fresh.get(meta_k) not in (None, ""):
             merged[meta_k] = fresh[meta_k]
+
+    dl_dt = parse_betman_sales_deadline(merged.get("match_time") or merged.get("time"), now_dt=ref_now)
+    pre_deadline = bool(dl_dt is not None and ref_now < dl_dt - timedelta(minutes=5))
+    blocked_ids = {str(x).strip() for x in (fresh.get("_blocked_market_ids") or []) if str(x).strip()}
+    sale_blocked_1x2 = bool(fresh.get("_sale_blocked_1x2"))
+
     if isinstance(fresh.get("w5l_market"), dict) and any(fresh["w5l_market"].get(k) for k in ("home", "five", "away")):
-        prev_w5l = prev.get("w5l_market") if isinstance(prev.get("w5l_market"), dict) else {}
+        prev_w5l = clean_prev.get("w5l_market") if isinstance(clean_prev.get("w5l_market"), dict) else {}
         w5l_merged = dict(prev_w5l)
         w5l_merged.update({k: v for k, v in fresh["w5l_market"].items() if v is not None})
         for sk, ok in (("home", "opening_home"), ("five", "opening_five"), ("away", "opening_away")):
@@ -829,67 +982,146 @@ def _merge_single_proto_match(fresh: Dict[str, Any], prev: Dict[str, Any]) -> Di
         merged["w5l_market"] = w5l_merged
 
     for k_cur, k_open in (("odd_h", "opening_odd_h"), ("odd_d", "opening_odd_d"), ("odd_a", "opening_odd_a")):
-        p_cur = _valid_odd(prev.get(k_cur))
-        p_open = _valid_odd(prev.get(k_open)) or p_cur
+        p_cur = _valid_odd(clean_prev.get(k_cur))
+        p_open = _valid_odd(clean_prev.get(k_open)) or p_cur
         f_cur = _valid_odd(fresh.get(k_cur))
         if p_open is not None:
             merged[k_open] = p_open
         elif f_cur is not None:
             merged[k_open] = f_cur
-        merged[k_cur] = f_cur if f_cur is not None else p_cur
+        if sale_blocked_1x2 and pre_deadline:
+            merged[k_cur] = None
+        else:
+            merged[k_cur] = f_cur if f_cur is not None else p_cur
 
-    prev_h_by_line = {float(m["line"]): m for m in _normalize_handicap_markets(prev.get("handicap_markets") or [])}
-    fresh_h_by_line = {float(m["line"]): m for m in _normalize_handicap_markets(fresh.get("handicap_markets") or [])}
-    all_h_lines = sorted(set(prev_h_by_line.keys()) | set(fresh_h_by_line.keys()), key=lambda x: (abs(x), x))
+    if sale_blocked_1x2 and pre_deadline:
+        merged["sale_blocked"] = True
+    else:
+        merged.pop("sale_blocked", None)
+
+    fresh_has_live_scrape = bool(
+        _valid_odd(fresh.get("odd_h")) is not None
+        or _valid_odd(fresh.get("odd_a")) is not None
+        or fresh.get("handicap_markets")
+        or fresh.get("totals_markets")
+        or sale_blocked_1x2
+        or blocked_ids
+    )
+
+    # Handicap markets merge: match by `source_market_id` first so shifted lines (`-1.0 -> +1.0`) NEVER leave ghosts!
+    prev_h_list = _normalize_handicap_markets(clean_prev.get("handicap_markets") or [])
+    fresh_h_list = _normalize_handicap_markets(fresh.get("handicap_markets") or [])
+    prev_h_by_sid = {str(m["source_market_id"]): m for m in prev_h_list if str(m.get("source_market_id") or "")}
+    prev_h_by_line = {float(m["line"]): m for m in prev_h_list}
+    fresh_h_sids = {str(m["source_market_id"]) for m in fresh_h_list if str(m.get("source_market_id") or "")}
+    fresh_h_lines = {float(m["line"]) for m in fresh_h_list}
+
     merged_h_list: List[Dict[str, Any]] = []
-    for ln in all_h_lines:
-        pm = prev_h_by_line.get(ln) or {}
-        fm = fresh_h_by_line.get(ln) or {}
+    for fm in fresh_h_list:
+        ln = float(fm["line"])
+        sid = str(fm.get("source_market_id") or "")
+        if sid and sid in blocked_ids:
+            continue
+        if sid and sid in prev_h_by_sid:
+            pm = prev_h_by_sid[sid]
+        else:
+            cand_pm = prev_h_by_line.get(ln) or {}
+            cand_sid = str(cand_pm.get("source_market_id") or "")
+            pm = {} if (cand_sid and sid and cand_sid != sid) else cand_pm
+
+        same_line = bool(pm and abs(float(pm.get("line", 0.0)) - ln) < 1e-6)
         is_frac = abs(ln - round(ln)) > 1e-9
         hm_out: Dict[str, Any] = {
-            "source_market_id": str(fm.get("source_market_id") or pm.get("source_market_id") or ""),
+            "source_market_id": sid or (str(pm.get("source_market_id") or "") if same_line else ""),
             "line": ln,
-            "home": _valid_odd(fm.get("home")) or _valid_odd(pm.get("home")),
-            "draw": None if is_frac else (_valid_odd(fm.get("draw")) or _valid_odd(pm.get("draw"))),
-            "away": _valid_odd(fm.get("away")) or _valid_odd(pm.get("away")),
-            "is_two_way": bool(is_frac or (fm.get("draw") is None and pm.get("draw") is None)),
-            "odds_source": str(fm.get("odds_source") or pm.get("odds_source") or "betman"),
+            "home": _valid_odd(fm.get("home")) or (_valid_odd(pm.get("home")) if same_line else None),
+            "draw": None if is_frac else (_valid_odd(fm.get("draw")) or (_valid_odd(pm.get("draw")) if same_line else None)),
+            "away": _valid_odd(fm.get("away")) or (_valid_odd(pm.get("away")) if same_line else None),
+            "is_two_way": bool(is_frac or (fm.get("draw") is None and (not same_line or pm.get("draw") is None))),
+            "odds_source": str(fm.get("odds_source") or (pm.get("odds_source") if same_line else None) or "betman"),
         }
         for side_k, op_k in (("home", "opening_home"), ("draw", "opening_draw"), ("away", "opening_away")):
-            op_val = _valid_odd(pm.get(op_k)) or _valid_odd(pm.get(side_k)) or _valid_odd(fm.get(side_k))
+            if same_line:
+                op_val = _valid_odd(pm.get(op_k)) or _valid_odd(pm.get(side_k)) or _valid_odd(fm.get(op_k)) or _valid_odd(fm.get(side_k))
+            else:
+                op_val = _valid_odd(fm.get(op_k)) or _valid_odd(fm.get(side_k))
             if op_val is not None and not (is_frac and side_k == "draw"):
                 hm_out[op_k] = op_val
         if hm_out["home"] or hm_out["away"]:
             merged_h_list.append(hm_out)
+
+    # Retain closed/in-play `prev` handicap rows ONLY after deadline (and NEVER if their `source_market_id` shifted or was blocked)
+    if not (pre_deadline and fresh_has_live_scrape):
+        for pm in prev_h_list:
+            p_sid = str(pm.get("source_market_id") or "")
+            p_ln = float(pm["line"])
+            if p_sid and (p_sid in fresh_h_sids or p_sid in blocked_ids):
+                continue
+            if p_ln in fresh_h_lines:
+                continue
+            merged_h_list.append(dict(pm))
     merged["handicap_markets"] = merged_h_list
 
-    prev_t_by_line = {float(m["line"]): m for m in _normalize_totals_markets(prev.get("totals_markets") or [])}
-    fresh_t_by_line = {float(m["line"]): m for m in _normalize_totals_markets(fresh.get("totals_markets") or [])}
-    all_t_lines = sorted(set(prev_t_by_line.keys()) | set(fresh_t_by_line.keys()))
+    # Totals markets merge: match by `source_market_id` first so shifted goal lines NEVER leave ghosts!
+    prev_t_list = _normalize_totals_markets(clean_prev.get("totals_markets") or [])
+    fresh_t_list = _normalize_totals_markets(fresh.get("totals_markets") or [])
+    prev_t_by_sid = {str(m["source_market_id"]): m for m in prev_t_list if str(m.get("source_market_id") or "")}
+    prev_t_by_line = {float(m["line"]): m for m in prev_t_list}
+    fresh_t_sids = {str(m["source_market_id"]) for m in fresh_t_list if str(m.get("source_market_id") or "")}
+    fresh_t_lines = {float(m["line"]) for m in fresh_t_list}
+
     merged_t_list: List[Dict[str, Any]] = []
-    for ln in all_t_lines:
-        pt = prev_t_by_line.get(ln) or {}
-        ft = fresh_t_by_line.get(ln) or {}
+    for ft in fresh_t_list:
+        ln = float(ft["line"])
+        sid = str(ft.get("source_market_id") or "")
+        if sid and sid in blocked_ids:
+            continue
+        if sid and sid in prev_t_by_sid:
+            pt = prev_t_by_sid[sid]
+        else:
+            cand_pt = prev_t_by_line.get(ln) or {}
+            cand_sid = str(cand_pt.get("source_market_id") or "")
+            pt = {} if (cand_sid and sid and cand_sid != sid) else cand_pt
+
+        same_line = bool(pt and abs(float(pt.get("line", 0.0)) - ln) < 1e-6)
         tm_out: Dict[str, Any] = {
-            "source_market_id": str(ft.get("source_market_id") or pt.get("source_market_id") or ""),
+            "source_market_id": sid or (str(pt.get("source_market_id") or "") if same_line else ""),
             "line": ln,
-            "under": _valid_odd(ft.get("under")) or _valid_odd(pt.get("under")),
-            "over": _valid_odd(ft.get("over")) or _valid_odd(pt.get("over")),
-            "odds_source": str(ft.get("odds_source") or pt.get("odds_source") or "betman"),
+            "under": _valid_odd(ft.get("under")) or (_valid_odd(pt.get("under")) if same_line else None),
+            "over": _valid_odd(ft.get("over")) or (_valid_odd(pt.get("over")) if same_line else None),
+            "odds_source": str(ft.get("odds_source") or (pt.get("odds_source") if same_line else None) or "betman"),
         }
         for side_k, op_k in (("under", "opening_under"), ("over", "opening_over")):
-            op_val = _valid_odd(pt.get(op_k)) or _valid_odd(pt.get(side_k)) or _valid_odd(ft.get(side_k))
+            if same_line:
+                op_val = _valid_odd(pt.get(op_k)) or _valid_odd(pt.get(side_k)) or _valid_odd(ft.get(op_k)) or _valid_odd(ft.get(side_k))
+            else:
+                op_val = _valid_odd(ft.get(op_k)) or _valid_odd(ft.get(side_k))
             if op_val is not None:
                 tm_out[op_k] = op_val
         if tm_out["under"] or tm_out["over"]:
             merged_t_list.append(tm_out)
+
+    if not (pre_deadline and fresh_has_live_scrape):
+        for pt in prev_t_list:
+            p_sid = str(pt.get("source_market_id") or "")
+            p_ln = float(pt["line"])
+            if p_sid and (p_sid in fresh_t_sids or p_sid in blocked_ids):
+                continue
+            if p_ln in fresh_t_lines:
+                continue
+            merged_t_list.append(dict(pt))
     merged["totals_markets"] = merged_t_list
+
     merged.pop("retained_from_last_good", None)
+    _strip_transient_scrape_keys(merged)
     return _sync_primary_summary_fields(merged)
 
 
 def _seed_opening_prices(rec: Dict[str, Any]) -> Dict[str, Any]:
     out = dict(rec)
+    if out.get("_sale_blocked_1x2"):
+        out["sale_blocked"] = True
+    _strip_transient_scrape_keys(out)
     for k_cur, k_open in (("odd_h", "opening_odd_h"), ("odd_d", "opening_odd_d"), ("odd_a", "opening_odd_a")):
         cur = _valid_odd(out.get(k_cur))
         if cur is not None and _valid_odd(out.get(k_open)) is None:
@@ -940,9 +1172,14 @@ def merge_proto_preserving_odds(
             continue
         sig = canonical_match_signature(fr)
         fid_s = str(fr.get("id") or "")
+        if fr.get("_match_cancelled"):
+            used_sigs.add(sig)
+            if fid_s:
+                used_ids.add(fid_s)
+            continue
         prev_match = prev_by_sig.get(sig) or (prev_by_id.get(fid_s) if fid_s else None)
         if prev_match is not None:
-            item = _merge_single_proto_match(fr, prev_match)
+            item = _merge_single_proto_match(fr, prev_match, now_dt=ref_now)
         else:
             item = _seed_opening_prices(fr)
         merged_out.append(item)
@@ -997,6 +1234,8 @@ def _format_line_str(line_val: float, *, signed: bool) -> str:
 
 def build_offered_options(bm: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Convert ALL Betman markets (1X2, ±1/±2/±3.5 handicaps, multi-line U/O) into candidate options."""
+    if isinstance(bm, dict) and bm.get("sale_blocked"):
+        return []
     rec = _sync_primary_summary_fields(dict(bm or {}))
     options: List[Dict[str, Any]] = []
     seen: set[Tuple[str, str, Optional[float]]] = set()
@@ -1871,6 +2110,8 @@ def fetch_basketball_w5l(session: Optional[requests.Session] = None) -> Tuple[Op
 
 def build_basketball_offered_options(bm: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Convert Basketball Betman markets (2-way `일반 승·패`, 2-way point spreads, multi-line U/O) into options."""
+    if isinstance(bm, dict) and bm.get("sale_blocked"):
+        return []
     raw = dict(bm or {})
     raw["sport"] = "basketball"
     raw["odd_d"] = None
