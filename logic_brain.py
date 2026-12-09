@@ -2,10 +2,10 @@
 """D.J SPORTS ANALYTICS — Pure Football Causal Reasoning Engine (`logic_brain.py`).
 
 100% Drop-in Compatible with `collector.py`, `stats_extractor.py`, and `app.py`:
-- Exports `ENGINE_VERSION` (`DJ_PURE_CAUSAL_V34`) and `analyze_full_round(...)` with exact schema parity.
+- Exports `ENGINE_VERSION` (`DJ_PURE_CAUSAL_V35`) and `analyze_full_round(...)` with exact schema parity.
 - ZERO 9x9 Poisson score-grid probability math, ZERO `EV = prob * odds`, ZERO minimum-odds cutoffs,
   ZERO `vote` public-popularity fallbacks, ZERO percent symbols, ZERO duplicate/contradictory commentary.
-- Key V34 Pure Football Causal Calibrations:
+- Key V35 Pure Football Causal Calibrations:
   1. Conceded-Streak `3:1` Bubble Elimination:
      * Strictly separates `single_goal_concede_habit` (teams conceding 1 goal in tight `1:1 / 2:1` games without
        multi-goal collapse) from genuine `leaking_defense` (multi-goal defensive breakdown).
@@ -34,7 +34,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from market_collector import analyze_betman_board, build_offered_options, parse_kst_timestamp
 
-ENGINE_VERSION: str = "DJ_PURE_CAUSAL_V34"
+ENGINE_VERSION: str = "DJ_PURE_CAUSAL_V35"
 
 
 # ---------------------------------------------------------------------------
@@ -610,6 +610,36 @@ def _inspect_board_minus1_polarity(
             minus_cands.append((abs(abs(ln) - 1.0), od))
         elif sd == opp_side and ((opp_side == "home" and 0.5 <= ln <= 1.5) or (opp_side == "away" and -1.5 <= ln <= -0.5)):
             plus_cands.append((abs(abs(ln) - 1.0), od))
+    minus_cands.sort(key=lambda x: x[0])
+    plus_cands.sort(key=lambda x: x[0])
+    return (
+        minus_cands[0][1] if minus_cands else None,
+        plus_cands[0][1] if plus_cands else None,
+    )
+
+
+def _inspect_board_minus2_polarity(
+    options: Sequence[Dict[str, Any]],
+    dom_side: str,
+) -> Tuple[Optional[float], Optional[float]]:
+    """Return `(minus2_odd_for_dom, plus2_shield_odd_for_opp)` on Betman's `±2.0 / ±2.5` deep handicap line."""
+    if dom_side not in ("home", "away"):
+        return None, None
+    opp_side = _opp_side(dom_side)
+    minus_cands: List[Tuple[float, float]] = []
+    plus_cands: List[Tuple[float, float]] = []
+    for o in (options or []):
+        if o.get("market_key") != "handicap":
+            continue
+        ln = _fn(o.get("line"), 0.0)
+        od = _fn(o.get("decimal_odds"), 0.0)
+        if od <= 1.0:
+            continue
+        sd = o.get("selection_side")
+        if sd == dom_side and ((dom_side == "home" and -2.6 <= ln <= -1.8) or (dom_side == "away" and 1.8 <= ln <= 2.6)):
+            minus_cands.append((abs(abs(ln) - 2.0), od))
+        elif sd == opp_side and ((opp_side == "home" and 1.8 <= ln <= 2.6) or (opp_side == "away" and -2.6 <= ln <= -1.8)):
+            plus_cands.append((abs(abs(ln) - 2.0), od))
     minus_cands.sort(key=lambda x: x[0])
     plus_cands.sort(key=lambda x: x[0])
     return (
@@ -1261,7 +1291,7 @@ def _opt_1x2(options: Sequence[Dict[str, Any]], side: str) -> Optional[Dict[str,
 
 
 def _is_board_1x2_underdog(options: Sequence[Dict[str, Any]], team_side: str) -> bool:
-    """Return True only when `team_side` is priced longer than its opponent on Betman's 1X2 board."""
+    """Return True when `team_side` is priced equal-or-longer than its opponent on Betman's 1X2 board."""
     if team_side not in ("home", "away"):
         return False
     t_opt = _opt_1x2(options, team_side)
@@ -1270,7 +1300,51 @@ def _is_board_1x2_underdog(options: Sequence[Dict[str, Any]], team_side: str) ->
         return False
     t_od = _fn(t_opt.get("decimal_odds"), 0.0)
     o_od = _fn(o_opt.get("decimal_odds"), 0.0)
-    return bool(t_od > 1.0 and o_od > 1.0 and t_od > o_od + 0.12)
+    return bool(t_od > 1.0 and o_od > 1.0 and t_od >= o_od)
+
+
+def _opt_primary_25_totals(
+    options: Sequence[Dict[str, Any]],
+    direction: str,
+) -> Optional[Dict[str, Any]]:
+    """Select genuine `2.5` (`2.0~2.5`) main goal line ONLY (never jumps to `3.5/4.5 언더` or `1.5 오버`)."""
+    cands = [
+        o for o in options
+        if o.get("market_key") == "totals"
+        and o.get("selection_side") == direction
+        and 2.0 <= _fn(o.get("line"), 0.0) <= 2.55
+    ]
+    if not cands:
+        return None
+    cands.sort(key=lambda x: abs(_fn(x.get("line"), 2.5) - 2.5))
+    return cands[0]
+
+
+def _is_contested_battle_board(
+    synth: Dict[str, Any],
+    options: Sequence[Dict[str, Any]],
+    dom_side: str,
+) -> bool:
+    """Distinguish razor-thin contested peer battles from clear structural favorites via Betman's board polarity."""
+    if synth.get("is_overwhelming_giant"):
+        return False
+    if synth.get("is_tight_board"):
+        return True
+    board = synth.get("board") or {}
+    regime = str(board.get("regime") or "")
+    if regime in (
+        "SINGLE_HOME_MINUS1_DOG_SHIELD",
+        "BALANCED_MULTI_HCAP_DOG_SHIELD",
+        "BALANCED_PLUS_HCAP_HOME_SHIELD",
+    ):
+        return True
+    if dom_side in ("home", "away"):
+        if _is_board_1x2_underdog(options, dom_side):
+            return True
+        m1_od, p1_od = _inspect_board_minus1_polarity(options, dom_side)
+        if m1_od is not None and p1_od is not None and p1_od <= 1.72 and (m1_od - p1_od) >= 1.50:
+            return True
+    return False
 
 
 def _opt_plus_shield(options: Sequence[Dict[str, Any]], team_side: str) -> Optional[Dict[str, Any]]:
@@ -1405,8 +1479,12 @@ def _align_badge_score_with_pick(base_score: str, picked_opt: Dict[str, Any], do
             max_g = max(0, int(math.ceil(ln)) - 1)
             if max_g <= 1:
                 hg, ag = (1, 0) if dom_side == "home" else ((0, 1) if dom_side == "away" else (0, 0))
+            elif dom_side == "home":
+                hg, ag = (2, 0) if (hg - ag) >= 2 else (1, 0)
+            elif dom_side == "away":
+                hg, ag = (0, 2) if (ag - hg) >= 2 else (0, 1)
             else:
-                hg = ag = (1, 1) if dom_side == "neutral" else ((2, 0) if dom_side == "home" else (0, 2))
+                hg, ag = (1, 1)
     elif mk == "1x2":
         if sd == "home" and hg <= ag:
             hg = ag + 1
@@ -1495,7 +1573,9 @@ def _compose_causal_reason_ko(
 
         if mk == "handicap":
             sh_nm = home if sd == "home" else away
-            clauses.append(f"단순 언더 함정 대신 {sh_nm} 승리부터 무승부({aligned_score})까지 모두 적중하는 [{lbl} ({odd_txt})] 정석 방어 직결")
+            clauses.append(f"{sh_nm} 승리부터 무승부({aligned_score})까지 동시 방어하는 [{lbl} ({odd_txt})] 정석 방어 직결")
+        elif mk == "totals" and sd == "under":
+            clauses.append(f"팽팽한 접전 수비 집중력 속 다득점이 억제되는 {aligned_score} 저득점 결로 승패 변수를 모두 포괄하는 [{lbl} ({odd_txt})] 정석 직결")
         elif mk == "totals" and sd == "over":
             clauses.append(f"맞불 공방 속 골 볼륨이 열리는 {aligned_score} 결에 맞춰 [{lbl} ({odd_txt})] 직결")
         elif is_manager and sd == "draw":
@@ -1556,7 +1636,10 @@ def _compose_causal_reason_ko(
             clauses.append(f"해외 배당·핸디캡 흐름에서도 {dom_nm} 방향 하락 지지 동반")
 
         if mk == "totals":
-            clauses.append(f"{board.get('tot_intent_ko') or '기준점 흐름'}과 맞물린 {aligned_score} 결로 [{lbl} ({odd_txt})] 직결")
+            if sd == "under":
+                clauses.append(f"팽팽한 배당 경합 속 무리한 승패 단통 대신 수비 제어와 맞물린 {aligned_score} 저득점 결 [{lbl} ({odd_txt})] 정석 방어 직결")
+            else:
+                clauses.append(f"팽팽한 배당 경합 속 양 팀 득점력이 맞부딪히는 {aligned_score} 공방 결 [{lbl} ({odd_txt})] 정석 직결")
         elif grain == "BLOWOUT_ROUT":
             if is_manager and mk == "handicap":
                 clauses.append(f"프로토 일반 단통을 넘어 핸디캡 기준점과 화력 격차가 일치하는 {aligned_score} 대승 결로 [{lbl} ({odd_txt})] 승부처 직격")
@@ -1661,11 +1744,18 @@ def _evaluate_single_proto(
     dom_is_1x2_underdog = _is_board_1x2_underdog(options, dom_side)
 
     # -----------------------------------------------------------------------
-    # 1) Proto LIVE Pick (`proto_opt`): Easiest, Most Natural Target (Rule 5.2)
-    #    - Leading team wins (`대승`, `2골차 완승`, `1골차 승부`): ALWAYS `일반 승·패` first!
-    #    - Underdog / Trap defense (`정배 거품`, `역배 우세`, `백중세`): `+1 플핸` shield or main `2.5 언더/오버`!
-    #    - NEVER minus-handicap on any 1-goal grain under any circumstance!
+    # 1) Proto LIVE Pick (`proto_opt`): Easiest, Most Natural Defensive/Orthodox Target (Rule 5.2)
+    #    - Clear structural favorites (`대승`, `2골차 완승`, 확실한 정배 `1골차 우세`): `일반 승·패`!
+    #    - Contested peer battles (`경합·백중세`): `2.5 언더`, `2.5 오버`, or open `+1 플핸` defense!
+    #    - NEVER minus-handicap on any 1-goal grain, NEVER artificial `3.5/4.5 언더`!
     # -----------------------------------------------------------------------
+    ov = synth["ov"]
+    contested_battle = _is_contested_battle_board(synth, options, dom_side)
+    u25_opt = _opt_primary_25_totals(options, "under")
+    o25_opt = _opt_primary_25_totals(options, "over")
+    base_hg, base_ag = [int(x) for x in base_exp_score.split(":")]
+    base_tot_goals = base_hg + base_ag
+
     proto_opt: Optional[Dict[str, Any]] = None
     if grain in ("BLOWOUT_ROUT", "CLEAN_2GOAL_WIN", "FIREPOWER_2GOAL_WIN") and dom_side in ("home", "away"):
         proto_opt = _opt_1x2(options, dom_side)
@@ -1673,34 +1763,107 @@ def _evaluate_single_proto(
             proto_opt = _opt_minus_handicap(options, dom_side, prefer_deep=False)
         if proto_opt is None:
             proto_opt = _opt_main_totals(options, tot_lean, main_tline)
+
     elif grain in ("CONTESTED_1GOAL_WIN", "HIGH_SCORING_1GOAL_WIN") and dom_side in ("home", "away"):
-        if dom_is_1x2_underdog:
-            proto_opt = _opt_plus_shield(options, dom_side) or _opt_1x2(options, dom_side) or _opt_main_totals(options, tot_lean, main_tline)
-        else:
+        if not contested_battle:
+            # Clear structural favorite (`1.30~1.80` range with solid board backing): straight `일반 승·패`
             proto_opt = _opt_1x2(options, dom_side) or _opt_plus_shield(options, dom_side) or _opt_main_totals(options, tot_lean, main_tline)
-    elif grain == "FAV_BUBBLE_DIRECT_UPSET" and dom_side in ("home", "away"):
-        proto_opt = _opt_plus_shield(options, dom_side) or _opt_1x2(options, dom_side) or _opt_main_totals(options, tot_lean, main_tline)
-    elif grain == "FAV_BUBBLE_PLUS_SHIELD" and dom_side in ("home", "away"):
-        proto_opt = _opt_plus_shield(options, dom_side) or _opt_1x2(options, "draw") or _opt_main_totals(options, tot_lean, main_tline)
-    elif grain == "BALANCED_CONTEST":
-        proto_opt = _opt_best_plus_shield_for_balance(options, synth["balance_lean_side"], hp, ap)
-        if proto_opt is None:
-            if tot_lean == "over":
-                proto_opt = _opt_main_totals(options, "over", main_tline) or _opt_1x2(options, "draw")
+        else:
+            # Tight contested peer battle: avoid reckless mid/high-odds 1X2 single-way in Proto LIVE!
+            dom_shield = _opt_plus_shield(options, dom_side)
+            is_knockout_cup_or_po = bool(
+                synth.get("comp_cat") == "DOMESTIC_CUP"
+                or "FA컵" in league
+                or "승강" in league
+                or "PO" in league.upper()
+            )
+            low_scoring_battle = bool(
+                u25_opt is not None
+                and grain != "HIGH_SCORING_1GOAL_WIN"
+                and not synth.get("shootout_env")
+                and (
+                    base_tot_goals <= 1
+                    or board.get("tot_lean") == "under"
+                    or ov["tot_steam"] == "under"
+                    or (
+                        is_knockout_cup_or_po
+                        and (hp["eff_attack_gf"] + ap["eff_attack_gf"]) <= 2.65
+                        and (hp["eff_def_ga"] + ap["eff_def_ga"]) <= 2.35
+                    )
+                    or (
+                        (hp["solid_defense"] or hp["style_low_block"])
+                        and (ap["solid_defense"] or ap["style_low_block"])
+                        and (hp["eff_attack_gf"] + ap["eff_attack_gf"]) <= 2.55
+                    )
+                )
+            )
+            open_scoring_battle = bool(
+                o25_opt is not None
+                and not low_scoring_battle
+                and base_tot_goals >= 3
+                and (hp["eff_attack_gf"] + ap["eff_attack_gf"]) >= 2.80
+                and not (hp["solid_defense"] and ap["solid_defense"])
+                and (
+                    grain == "HIGH_SCORING_1GOAL_WIN"
+                    or synth.get("shootout_env")
+                    or board.get("tot_lean") == "over"
+                    or ov["tot_steam"] == "over"
+                )
+            )
+            if dom_shield is not None:
+                if low_scoring_battle and base_tot_goals <= 1 and (board.get("tot_lean") == "under" or ov["tot_steam"] == "under"):
+                    proto_opt = u25_opt
+                else:
+                    proto_opt = dom_shield
+            elif low_scoring_battle:
+                proto_opt = u25_opt
+            elif open_scoring_battle:
+                proto_opt = o25_opt
+            elif grain == "HIGH_SCORING_1GOAL_WIN" and board.get("tot_lean") == "over":
+                proto_opt = _opt_main_totals(options, "over", main_tline) or _opt_1x2(options, dom_side)
             else:
-                proto_opt = _opt_1x2(options, "draw") or _opt_main_totals(options, "under", main_tline)
+                proto_opt = _opt_1x2(options, dom_side)
+
+    elif grain == "FAV_BUBBLE_DIRECT_UPSET" and dom_side in ("home", "away"):
+        proto_opt = _opt_plus_shield(options, dom_side) or (u25_opt if base_tot_goals <= 2 and board.get("tot_lean") == "under" else None) or _opt_1x2(options, dom_side)
+
+    elif grain == "FAV_BUBBLE_PLUS_SHIELD" and dom_side in ("home", "away"):
+        if u25_opt is not None and base_tot_goals <= 2 and (board.get("tot_lean") == "under" or ov["tot_steam"] == "under"):
+            proto_opt = _opt_plus_shield(options, dom_side) or u25_opt or _opt_1x2(options, "draw")
+        else:
+            proto_opt = _opt_plus_shield(options, dom_side) or (o25_opt if base_tot_goals >= 4 else None) or _opt_1x2(options, "draw")
+
+    elif grain == "BALANCED_CONTEST":
+        lean_sd = synth["balance_lean_side"]
+        lean_shield = _opt_plus_shield(options, lean_sd)
+        any_shield = _opt_best_plus_shield_for_balance(options, lean_sd, hp, ap)
+        fav_conflict_shield = bool(
+            any_shield is not None
+            and synth["fav_side"] in ("home", "away")
+            and any_shield.get("selection_side") != synth["fav_side"]
+        )
+        if base_tot_goals >= 4:
+            proto_opt = o25_opt or lean_shield or any_shield or _opt_main_totals(options, "over", main_tline) or _opt_1x2(options, "draw")
+        elif u25_opt is not None and (
+            board.get("tot_lean") == "under"
+            or ov["tot_steam"] == "under"
+            or synth.get("is_cup_intl")
+            or (hp["eff_attack_gf"] + ap["eff_attack_gf"]) <= 2.55
+            or fav_conflict_shield
+        ):
+            proto_opt = u25_opt
+        elif lean_shield is not None:
+            proto_opt = lean_shield
+        elif o25_opt is not None and (board.get("tot_lean") == "over" or ov["tot_steam"] == "over"):
+            proto_opt = o25_opt
+        elif any_shield is not None:
+            proto_opt = any_shield
+        else:
+            proto_opt = _opt_1x2(options, "draw") or u25_opt or _opt_main_totals(options, tot_lean, main_tline)
+
     elif grain == "TIGHT_DEADLOCK_DRAW":
         shield_opt = _opt_best_plus_shield_for_balance(options, synth["balance_lean_side"], hp, ap)
-        strict_under_lock = bool(
-            (hp["solid_defense"] or hp["style_low_block"] or hp["box_fortress"])
-            and (ap["solid_defense"] or ap["style_low_block"] or ap["box_fortress"])
-            and (hp["eff_attack_gf"] + ap["eff_attack_gf"]) <= 2.05
-            and (synth["ov"]["tot_steam"] == "under" or board.get("tot_lean") == "under" or shield_opt is None)
-        )
-        if strict_under_lock:
-            proto_opt = _opt_main_totals(options, "under", main_tline) or shield_opt or _opt_1x2(options, "draw")
-        else:
-            proto_opt = shield_opt or _opt_main_totals(options, "under", main_tline) or _opt_1x2(options, "draw")
+        proto_opt = u25_opt or shield_opt or _opt_1x2(options, "draw") or _opt_main_totals(options, "under", main_tline)
 
     if proto_opt is None:
         proto_opt = _opt_1x2(options, "home") or options[0]
@@ -1724,14 +1887,12 @@ def _evaluate_single_proto(
     }
 
     # -----------------------------------------------------------------------
-    # 2) Manager Investment Pick (`mgr_candidate`): 3 Pure Tactical Pillars (Rule 5.1)
-    #    - 100% EXCLUDES: `언더/오버`, `±핸디무`, `+1 방어 플핸`, reckless `-1 마핸` on 1-goal games,
-    #      and heavy-chalk `일반 승·패` copies.
-    #    - INCLUDES ONLY:
-    #      * Pillar ②: Verified 2+ goal minus-handicaps (`-1` or verified deep `-2/-3.5`)
-    #      * Pillar ①-A: Verified favorite-collapse / counter-ambush `일반 역배 단통` (where Proto took `+1 플핸`)
-    #      * Pillar ①-B: Contested peer-board decisive 1-goal `일반 승·패 단통` (where `-1` is NOT the play)
-    #      * Pillar ③: Verified dual low-block / goalkeeper-fortress deadlock `일반 무승부`
+    # 2) Manager Investment Pick (`mgr_candidate`): 3 Balanced Tactical Pillars (Rule 5.1)
+    #    - 100% EXCLUDES: `언더/오버`, `±핸디무`, `+1 방어 플핸`, reckless `-1` on 1-goal games,
+    #      and compressed low-merit `-1` chalk compromises (`1.30~1.58배` on deep boards).
+    #    - PRIMARY PILLAR ①: Decisive contested `일반 승·패 단통` & verified `일반 역배`!
+    #    - PILLAR ②: Verified 2-goal `-1 마핸` & multi-handicap board-backed `3:0` `-2/-3.5 마핸`!
+    #    - PILLAR ③: Verified dual low-block / goalkeeper-fortress deadlock `일반 무승부`!
     # -----------------------------------------------------------------------
     mgr_opt: Optional[Dict[str, Any]] = None
     mgr_role_ko = ""
@@ -1742,10 +1903,10 @@ def _evaluate_single_proto(
 
     dom_p = hp if dom_side == "home" else ap
     opp_p = ap if dom_side == "home" else hp
-    ov = synth["ov"]
     regime = str(board.get("regime") or "")
     dom_tier_lead = synth["tier_gap"] if dom_side == "home" else -synth["tier_gap"]
     minus1_odd, plus1_odd = _inspect_board_minus1_polarity(options, dom_side)
+    minus2_odd, plus2_odd = _inspect_board_minus2_polarity(options, dom_side)
     dom_counter_win = bool(
         (dom_side == "home" and synth.get("home_counter_ambush"))
         or (dom_side == "away" and synth.get("away_counter_ambush"))
@@ -1762,31 +1923,55 @@ def _evaluate_single_proto(
     )
 
     if grain == "BLOWOUT_ROUT" and dom_side in ("home", "away"):
+        exp_margin = abs(base_hg - base_ag)
+        board_backs_minus2 = bool(
+            minus2_odd is not None
+            and plus2_odd is not None
+            and minus2_odd <= plus2_odd + 0.15
+        )
         deep_shutout_rout = bool(
             regime in ("DEEP_HOME_MINUS_OPEN", "DEEP_AWAY_MINUS_OPEN")
+            and exp_margin >= 3
+            and not dom_p["lineup_compromised"]
             and (
-                (minus1_odd is not None and plus1_odd is not None and (minus1_odd - plus1_odd) <= -1.25)
-                or (minus1_odd is None and dom_tier_lead >= 0.24)
+                (board_backs_minus2 and (dom_p["dominant_firepower"] or dom_tier_lead >= 0.20))
+                or (
+                    dom_p["explosive_firepower"]
+                    and opp_p["toothless_attack"]
+                    and (
+                        (minus1_odd is not None and plus1_odd is not None and (minus1_odd - plus1_odd) <= -1.25)
+                        or (minus1_odd is None and dom_tier_lead >= 0.24)
+                    )
+                    and (opp_p["conceded_2plus_rate"] >= 0.50 or opp_p["loss_2plus_rate"] >= 0.38 or dom_tier_lead >= 0.28)
+                )
             )
-            and dom_p["explosive_firepower"]
-            and opp_p["toothless_attack"]
-            and (opp_p["conceded_2plus_rate"] >= 0.50 or opp_p["loss_2plus_rate"] >= 0.38 or dom_tier_lead >= 0.28)
+        )
+        compressed_chalk_minus1 = bool(
+            minus1_odd is not None
+            and plus1_odd is not None
+            and (plus1_odd - minus1_odd) >= 2.20
         )
         if deep_shutout_rout:
             mgr_opt = _opt_minus_handicap(options, dom_side, prefer_deep=True) or _opt_minus_handicap(options, dom_side, prefer_deep=False)
-            mgr_role_ko = "전항목 일치 다득점 대승 마핸"
+            mgr_role_ko = "다중 마핸 기준점 일치 다득점 대승 마핸"
             mgr_pillar = 2
-        else:
+        elif not compressed_chalk_minus1:
             mgr_opt = _opt_minus_handicap(options, dom_side, prefer_deep=False)
             if mgr_opt is not None:
                 mgr_role_ko = "체급·화력 압도 다득점 마핸"
                 mgr_pillar = 2
 
     elif grain in ("CLEAN_2GOAL_WIN", "FIREPOWER_2GOAL_WIN") and dom_side in ("home", "away"):
-        mgr_opt = _opt_minus_handicap(options, dom_side, prefer_deep=False)
-        if mgr_opt is not None:
-            mgr_role_ko = "화력·박스 타격 2골차 완승 마핸" if grain == "FIREPOWER_2GOAL_WIN" else "무실점 제어 2골차 완승 마핸"
-            mgr_pillar = 2
+        compressed_chalk_minus1 = bool(
+            minus1_odd is not None
+            and plus1_odd is not None
+            and (plus1_odd - minus1_odd) >= 2.20
+        )
+        if not compressed_chalk_minus1:
+            mgr_opt = _opt_minus_handicap(options, dom_side, prefer_deep=False)
+            if mgr_opt is not None:
+                mgr_role_ko = "화력·박스 타격 2골차 완승 마핸" if grain == "FIREPOWER_2GOAL_WIN" else "무실점 제어 2골차 완승 마핸"
+                mgr_pillar = 2
 
     elif grain in ("FAV_BUBBLE_DIRECT_UPSET", "CONTESTED_1GOAL_WIN", "HIGH_SCORING_1GOAL_WIN") and dom_side in ("home", "away"):
         sot_lead = (
@@ -1794,6 +1979,7 @@ def _evaluate_single_proto(
             if (dom_p["sot_for"] is not None and opp_p["sot_for"] is not None)
             else None
         )
+        gd_lead = dom_p["opp_adj_gd"] - opp_p["opp_adj_gd"]
         if grain == "FAV_BUBBLE_DIRECT_UPSET":
             if (
                 not dom_p["lineup_compromised"]
@@ -1804,56 +1990,42 @@ def _evaluate_single_proto(
                 mgr_opt = _opt_1x2(options, dom_side)
                 mgr_role_ko = "정배 균열·후반 역습 타격 역배 단통"
                 mgr_pillar = 1
-        elif dom_is_1x2_underdog and proto_opt.get("market_key") == "handicap":
-            # Pillar ①-A: Underdog where Proto LIVE took `+1 플핸` shield, escalated to direct 1X2 winner
-            has_underdog_punch = bool(
-                not dom_p["lineup_compromised"]
-                and not dom_p["toothless_attack"]
-                and dom_tier_lead >= -0.08
-                and (dom_p["second_half_counter_dagger"] or dom_p["steady_attack"] or dom_p["dominant_firepower"])
-                and (opp_p["leaking_defense"] or opp_p["lineup_compromised"] or dom_counter_win)
-            )
-            has_decisive_edge = bool(
+        elif contested_battle:
+            # Pillar ①: Contested peer match where `dom_side` holds decisive tactical/shot/market superiority
+            has_pitch_driver = bool(
                 dom_counter_win
-                or (sot_lead is not None and sot_lead >= 1.1)
-                or ((dom_tier_lead >= 0.05 or h2h_dom_for_side) and dom_p["high_urgency"])
-                or ((dom_side in ov["steam_sides"] or dom_side in ov["ah_steam_sides"]) and (sot_lead is None or sot_lead >= 0.55))
+                or (sot_lead is not None and sot_lead >= 0.85)
+                or (dom_p["clinical_box_finisher"] and (opp_p["box_collapse_exposed"] or opp_p["leaking_defense"]))
+                or (gd_lead >= 0.45 and dom_p["eff_attack_gf"] >= opp_p["eff_attack_gf"] + 0.15)
+                or (dom_p["steady_attack"] and opp_p["leaking_defense"])
+                or opp_p["lineup_compromised"]
             )
-            if has_underdog_punch and has_decisive_edge and "draw" not in ov["steam_sides"]:
-                mgr_opt = _opt_1x2(options, dom_side)
-                mgr_role_ko = "후반 역습 상성·실전 우위 역배 단통"
-                mgr_pillar = 1
-        else:
-            # Pillar ①-B: Contested peer match where Betman's board prices a genuine 1-goal battle (never heavy chalk)
-            contested_peer_board = bool(
-                not synth.get("is_overwhelming_giant")
-                and (
-                    synth.get("is_tight_board")
-                    or (minus1_odd is not None and plus1_odd is not None and (minus1_odd - plus1_odd) >= 0.65)
-                )
+            has_confirming_edge = bool(
+                dom_side in ov["steam_sides"]
+                or dom_side in ov["ah_steam_sides"]
+                or dom_counter_win
+                or opp_p["lineup_compromised"]
+                or (dom_p["high_urgency"] and not opp_p["high_urgency"])
+                or h2h_dom_for_side
+                or (sot_lead is not None and sot_lead >= 1.25 and gd_lead >= 0.35)
             )
-            decisive_1goal_dominance = bool(
+            no_fav_trap = bool(not synth["trap_signals"] or dom_is_1x2_underdog)
+            if (
                 bool(dossier.get("both_shots_observed"))
                 and not dom_p["lineup_compromised"]
                 and not dom_p["toothless_attack"]
-                and not synth["trap_signals"]
+                and no_fav_trap
                 and "draw" not in ov["steam_sides"]
-                and (
-                    dom_counter_win
-                    or (sot_lead is not None and sot_lead >= 1.15)
-                    or (dom_p["clinical_box_finisher"] and opp_p["box_collapse_exposed"])
-                )
-                and (
-                    dom_side in ov["steam_sides"]
-                    or dom_side in ov["ah_steam_sides"]
-                    or opp_p["lineup_compromised"]
-                    or (dom_p["high_urgency"] and not opp_p["high_urgency"])
-                )
-            )
-            if contested_peer_board and decisive_1goal_dominance:
+                and has_pitch_driver
+                and has_confirming_edge
+            ):
                 mgr_opt = _opt_1x2(options, dom_side)
-                mgr_role_ko = "접전 판 주도·전술 상성 단통 승부처"
-                mgr_pillar = 3
+                mgr_role_ko = (
+                    "후반 역습 상성·실전 우위 역배 단통"
+                    if dom_is_1x2_underdog
+                    else "경합 판 실전 주도·단통 승부처"
+                )
+                mgr_pillar = 1
 
     elif grain == "TIGHT_DEADLOCK_DRAW":
         # Pillar ③: Verified dual low-block / box-fortress deadlock `일반 무승부` (Rule 5.1 ③)
@@ -1886,7 +2058,7 @@ def _evaluate_single_proto(
             sd_chk = mgr_opt.get("selection_side")
             if (sd_chk == "home" and ln_chk > 0.0) or (sd_chk == "away" and ln_chk < 0.0):
                 mgr_opt = None
-        elif mgr_opt.get("raw_pick") == proto_opt.get("raw_pick") and mgr_pillar != 3:
+        elif mgr_opt.get("raw_pick") == proto_opt.get("raw_pick") and not (mgr_pillar == 1 and contested_battle):
             mgr_opt = None
 
     mgr_candidate: Optional[Dict[str, Any]] = None
@@ -1912,22 +2084,30 @@ def _evaluate_single_proto(
                     or (grain == "FAV_BUBBLE_DIRECT_UPSET" and synth["fav_side"] in ov["reverse_sides"])
                 )
 
-            hcap_board_favors_minus = bool(minus1_odd is not None and plus1_odd is not None and minus1_odd <= plus1_odd + 0.12)
-            # Cap polarity_strength at 0.85 so ultra-short chalk `-1` (`1.25~1.34배`) never artificially leapfrogs sharper verified matches!
-            polarity_strength = (
-                max(-0.6, min(0.85, plus1_odd - minus1_odd))
-                if (minus1_odd is not None and plus1_odd is not None)
-                else 0.0
-            )
+            picked_line_abs = abs(_fn(mgr_opt.get("line"), 0.0))
+            if mgr_opt.get("market_key") == "handicap" and picked_line_abs >= 1.8:
+                hcap_board_backed = bool(minus2_odd is not None and plus2_odd is not None and minus2_odd <= plus2_odd + 0.15)
+                polarity_strength = (
+                    max(-0.5, min(0.85, plus2_odd - minus2_odd))
+                    if (minus2_odd is not None and plus2_odd is not None)
+                    else 0.25
+                )
+            else:
+                hcap_board_backed = bool(minus1_odd is not None and plus1_odd is not None and minus1_odd <= plus1_odd + 0.12)
+                polarity_strength = (
+                    max(-0.5, min(0.75, plus1_odd - minus1_odd))
+                    if (minus1_odd is not None and plus1_odd is not None)
+                    else 0.0
+                )
 
             non_overlapping_target = mgr_opt.get("raw_pick") != proto_opt.get("raw_pick")
-            if non_overlapping_target and both_shots_ok and (
-                (grain in ("BLOWOUT_ROUT", "CLEAN_2GOAL_WIN") and hcap_board_favors_minus)
-                or (grain == "FIREPOWER_2GOAL_WIN" and hcap_board_favors_minus and market_aligned)
-                or (mgr_pillar == 1 and market_aligned and (dom_counter_win or grain == "FAV_BUBBLE_DIRECT_UPSET"))
+            if both_shots_ok and (
+                (mgr_pillar == 1 and (market_aligned or dom_counter_win or grain == "FAV_BUBBLE_DIRECT_UPSET" or non_overlapping_target))
+                or (mgr_pillar == 2 and hcap_board_backed and (grain in ("BLOWOUT_ROUT", "CLEAN_2GOAL_WIN") or market_aligned))
+                or (mgr_pillar == 3 and market_aligned)
             ):
                 tactical_tier = 1
-            elif non_overlapping_target and mgr_pillar in (1, 2):
+            elif both_shots_ok:
                 tactical_tier = 2
             else:
                 tactical_tier = 3
@@ -1942,16 +2122,30 @@ def _evaluate_single_proto(
                 if dom_side in ("home", "away")
                 else 0.6
             )
-            tactical_bonus = 0.65 if (dom_counter_win or (dom_side in ("home", "away") and dom_p["clinical_box_finisher"])) else 0.0
-            dominance_strength = round(
-                polarity_strength * 0.75 + max(0.0, dom_tier_lead) * 2.0 + sot_gap_val * 0.42 + gd_gap_val * 0.42 + tactical_bonus,
-                3,
-            )
+            tactical_bonus = 0.70 if (dom_counter_win or (dom_side in ("home", "away") and dom_p["clinical_box_finisher"])) else 0.0
+            if mgr_pillar == 1:
+                # Measure contested 1X2 strikes on pitch/shot/market merit without penalizing peer tier_gap!
+                sep_bonus = 0.45 if non_overlapping_target else 0.0
+                urg_bonus = 0.35 if (dom_side in ("home", "away") and dom_p["high_urgency"] and not opp_p["high_urgency"]) else 0.0
+                rot_bonus = 0.55 if (dom_side in ("home", "away") and opp_p["lineup_compromised"]) else 0.0
+                dominance_strength = round(
+                    sot_gap_val * 0.55 + gd_gap_val * 0.52 + tactical_bonus + sep_bonus + urg_bonus + rot_bonus,
+                    3,
+                )
+            else:
+                dominance_strength = round(
+                    polarity_strength * 0.65 + max(0.0, dom_tier_lead) * 1.65 + sot_gap_val * 0.42 + gd_gap_val * 0.42 + tactical_bonus,
+                    3,
+                )
 
+            # Pillar ① (decisive `일반 승·패` / `역배`) leads when causal tier & verification match (Rule 5.1 ①)
+            pillar_order = 0 if mgr_pillar == 1 else 1
             mgr_sort_key = (
                 tactical_tier,
                 0 if both_shots_ok else 1,
                 0 if market_aligned else 1,
+                pillar_order,
+                0 if non_overlapping_target else 1,
                 0 if xi_verified else (1 if xi_partial else 2),
                 -dominance_strength,
                 float(kts or 0.0),
@@ -1960,6 +2154,7 @@ def _evaluate_single_proto(
                 (44.0 - tactical_tier * 7.0)
                 + (12.0 if both_shots_ok else 0.0)
                 + (8.5 if market_aligned else 0.0)
+                + (3.0 if mgr_pillar == 1 else 0.0)
                 + (5.0 if xi_verified else (2.5 if xi_partial else 0.0))
                 + min(14.0, max(0.0, dominance_strength * 3.6)),
                 2,
@@ -1987,6 +2182,7 @@ def _evaluate_single_proto(
                 "triggers": mgr_triggers,
                 "stat_badge": f"유력결 {mgr_score}",
                 "reason_ko": mgr_reason,
+                "_pillar": mgr_pillar,
                 "_sort_key": mgr_sort_key,
             }
 
@@ -2322,11 +2518,34 @@ def analyze_full_round(
         for idx, c in enumerate(t3_cands[:3], start=1)
     ]
 
-    # Selective High-Conviction Manager Investment Picks (`owner_private_slate`: up to 10, zero forced padding!)
+    # Selective High-Conviction Manager Investment Picks (`owner_private_slate`: up to 10, balanced 1X2 + Handicap, zero forced padding!)
     mgr_cands.sort(key=lambda x: x["_sort_key"])
+    p13_pool = [c for c in mgr_cands if c.get("_pillar") in (1, 3)]
+    p2_pool = [c for c in mgr_cands if c.get("_pillar") == 2]
+    selected_mgr: List[Dict[str, Any]] = []
+    used_mgr_ids: set[str] = set()
+
+    # Guarantee balanced mix: Pillar ①/③ (`일반 승·패·역배·무`) up to 5 + Pillar ② (`검증 마핸`) up to 5 first, then fill up to 10 by pure causal rank
+    for cand in p13_pool[:5]:
+        selected_mgr.append(cand)
+        used_mgr_ids.add(str(cand["match_id"]))
+    for cand in p2_pool[:5]:
+        if len(selected_mgr) >= 10:
+            break
+        if str(cand["match_id"]) not in used_mgr_ids:
+            selected_mgr.append(cand)
+            used_mgr_ids.add(str(cand["match_id"]))
+    for cand in mgr_cands:
+        if len(selected_mgr) >= 10:
+            break
+        if str(cand["match_id"]) not in used_mgr_ids:
+            selected_mgr.append(cand)
+            used_mgr_ids.add(str(cand["match_id"]))
+
+    selected_mgr.sort(key=lambda x: x["_sort_key"])
     owner_private_slate: List[Dict[str, Any]] = []
-    for idx, mc in enumerate(mgr_cands[:10], start=1):
-        clean_mc = {k: v for k, v in mc.items() if k != "_sort_key"}
+    for idx, mc_item in enumerate(selected_mgr[:10], start=1):
+        clean_mc = {k: v for k, v in mc_item.items() if not str(k).startswith("_")}
         clean_mc["owner_rank"] = idx
         clean_mc["member_rank"] = idx
         owner_private_slate.append(clean_mc)
