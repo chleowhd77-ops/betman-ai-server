@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 KST = timezone(timedelta(hours=9))
-CLEAN_SLATE_VERSION: str = "dj_pure_football_logic_v43"
+CLEAN_SLATE_VERSION: str = "dj_pure_football_logic_v46"
 
 WORK_DIR = Path(__file__).resolve().parent
 APP_ROOT = WORK_DIR.parent.parent if WORK_DIR.parent.name == "work" else WORK_DIR.parent
@@ -274,7 +274,17 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "PSV 에인트호번": "PSV Eindhoven",
     "PSV에인트호번": "PSV Eindhoven",
     "RB라이프치히": "RB Leipzig",
+    "RB오미야": "Omiya Ardija",
     "RB오미야 아르디자": "Omiya Ardija",
+    "오미야": "Omiya Ardija",
+    "라이프치": "RB Leipzig",
+    "도치기시": "Tochigi City",
+    "도치기시티": "Tochigi City",
+    "브리로어": "Brisbane Roar",
+    "브리즈번 로어": "Brisbane Roar",
+    "마멜로디": "Mamelodi Sundowns",
+    "마멜로디 선다운스": "Mamelodi Sundowns",
+    "오클랜드FC": "Auckland FC",
     "RCD에스파뇰": "Espanyol",
     "RC랑스": "Lens",
     "RC셀타데비고": "Celta Vigo",
@@ -3657,7 +3667,7 @@ for _syn_k, _ref_ko in _DIRECT_ENGLISH_SYNONYMS.items():
 
 
 _CLUB_PREFIX_STRIP_RE = re.compile(
-    r"^(?:afc|cfc|sfc|fsv|vfl|vfb|tsv|ssv|rsc|krc|kaa|gnk|hnk|cfr|fcsb|fk|sk|bk|ik|if|nk|ac|as|fc|sc|cf|cd|ud|rc|ca|ec|se|cr|sv|kv)+",
+    r"^(?:afc|cfc|sfc|fsv|vfl|vfb|tsv|ssv|rsc|krc|kaa|gnk|hnk|cfr|fcsb|rb|fk|sk|bk|ik|if|nk|ac|as|fc|sc|cf|cd|ud|rc|ca|ec|se|cr|sv|kv)+",
     re.IGNORECASE,
 )
 _CLUB_SUFFIX_STRIP_RE = re.compile(
@@ -3822,21 +3832,21 @@ CONTINENTAL_COMP_IDS = set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 1
 
 # Unlisted lower-half club baselines per league (strictly calibrated BELOW each league's top/upper-mid clubs so unlisted relegation sides NEVER outrank giants!)
 GLOBAL_LEAGUE_TIERS: Dict[int, float] = {
-    # England (EPL 39 -> 0.90, Champ 40 -> 0.83, L1 41 -> 0.74, L2 42 -> 0.66)
-    39: 0.90, 40: 0.83, 41: 0.74, 42: 0.66, 43: 0.58,
-    # Spain (LaLiga 140 -> 0.89, LaLiga2 141 -> 0.80)
-    140: 0.89, 141: 0.80,
-    # Italy (Serie A 135 -> 0.88, Serie B 136 -> 0.79, Serie C 138 -> 0.70)
-    135: 0.88, 136: 0.79, 138: 0.70,
-    # Germany (Bundesliga 78 -> 0.88, 2.Bundesliga 79 -> 0.80, 3.Liga 80 -> 0.71)
-    78: 0.88, 79: 0.80, 80: 0.71,
-    # France (Ligue 1 61 -> 0.87, Ligue 2 62 -> 0.78, National 63 -> 0.69)
-    61: 0.87, 62: 0.78, 63: 0.69,
+    # England (EPL 39 -> 0.88, Champ 40 -> 0.82, L1 41 -> 0.74, L2 42 -> 0.66)
+    39: 0.88, 40: 0.82, 41: 0.74, 42: 0.66, 43: 0.58,
+    # Spain (LaLiga 140 -> 0.87, LaLiga2 141 -> 0.79)
+    140: 0.87, 141: 0.79,
+    # Italy (Serie A 135 -> 0.86, Serie B 136 -> 0.78, Serie C 138 -> 0.70)
+    135: 0.86, 136: 0.78, 138: 0.70,
+    # Germany (Bundesliga 78 -> 0.86, 2.Bundesliga 79 -> 0.79, 3.Liga 80 -> 0.71)
+    78: 0.86, 79: 0.79, 80: 0.71,
+    # France (Ligue 1 61 -> 0.85, Ligue 2 62 -> 0.77, National 63 -> 0.69)
+    61: 0.85, 62: 0.77, 63: 0.69,
     # Portugal, Netherlands, Belgium, Turkey
-    94: 0.82, 95: 0.74,
-    88: 0.82, 89: 0.73,
-    144: 0.81, 145: 0.71,
-    203: 0.81, 204: 0.72,
+    94: 0.81, 95: 0.73,
+    88: 0.81, 89: 0.72,
+    144: 0.80, 145: 0.71,
+    203: 0.80, 204: 0.72,
     # Secondary UEFA First/Second Divisions
     179: 0.77, 180: 0.68,  # Scotland
     218: 0.79, 219: 0.69,  # Austria
@@ -3890,8 +3900,8 @@ GLOBAL_LEAGUE_TIERS: Dict[int, float] = {
     262: 0.81,
     239: 0.78, 242: 0.78, 250: 0.76, 265: 0.76, 268: 0.77, 281: 0.74, 344: 0.70,
     # Asia & Oceania (J1/J2/J3, K1/K2, Saudi, Qatar, UAE, Iran, China, Australia, SEA)
-    98: 0.80, 99: 0.71, 100: 0.63,
-    292: 0.79, 293: 0.70, 294: 0.62,
+    98: 0.79, 99: 0.71, 100: 0.63,
+    292: 0.78, 293: 0.70, 294: 0.62,
     307: 0.77, 308: 0.66,
     305: 0.74,
     301: 0.74,
@@ -4711,6 +4721,24 @@ def is_cup_or_international(comp_id: Optional[int], comp_name: str = "") -> bool
     )
 
 
+_LOWER_DIVISION_LEAGUE_IDS: set[int] = {
+    40, 41, 42, 43,      # England: Championship, League One, League Two, National League
+    141,                 # Spain: LaLiga 2
+    136, 138,            # Italy: Serie B, Serie C
+    79, 80,              # Germany: 2. Bundesliga, 3. Liga
+    62, 63,              # France: Ligue 2, National
+    95,                  # Portugal: Liga Portugal 2
+    89,                  # Netherlands: Eerste Divisie
+    145,                 # Belgium: Challenger Pro League
+    204,                 # Turkey: 1. Lig
+    180, 219, 208, 120, 346, 236, 104, 114, 107,  # UEFA 2nd divisions
+    72, 129,             # Brazil Serie B, Argentina Primera Nacional
+    99, 100,             # Japan: J2, J3
+    293, 294,            # Korea: K League 2, K3
+    308,                 # Saudi Division 1
+}
+
+
 def _lookup_league_baseline_tier(
     league_id: Optional[int],
     league_name: str,
@@ -4733,51 +4761,57 @@ def _lookup_league_baseline_tier(
         return 0.78
 
     dom_vals = [
-        GLOBAL_LEAGUE_TIERS[lid]
+        GLOBAL_LEAGUE_TIERS[int(lid)]
         for lid in recent_league_ids
-        if lid in GLOBAL_LEAGUE_TIERS and lid not in CONTINENTAL_COMP_IDS
+        if lid and int(lid) in GLOBAL_LEAGUE_TIERS and int(lid) not in CONTINENTAL_COMP_IDS
     ]
     if dom_vals:
         return round(sum(dom_vals) / len(dom_vals), 3)
 
-    if league_id in GLOBAL_LEAGUE_TIERS and league_id not in CONTINENTAL_COMP_IDS:
+    if league_id and int(league_id) in GLOBAL_LEAGUE_TIERS and int(league_id) not in CONTINENTAL_COMP_IDS:
         return GLOBAL_LEAGUE_TIERS[int(league_id)]
 
     ln_low = str(league_name or "").casefold()
+    if "efl챔" in ln_low or "챔피언십" in ln_low or "championship" in ln_low:
+        return 0.82
+    if "리그원" in ln_low or "league one" in ln_low:
+        return 0.74
+    if "리그투" in ln_low or "league two" in ln_low:
+        return 0.66
     if "epl" in ln_low or "프리미어" in ln_low or "premier league" in ln_low:
-        return 0.90
+        return 0.88
     if "라리가2" in ln_low or "laliga 2" in ln_low or "segunda" in ln_low:
-        return 0.80
-    if "라리가" in ln_low or "laliga" in ln_low:
-        return 0.89
-    if "세리에b" in ln_low or "serie b" in ln_low:
         return 0.79
-    if "세리에a" in ln_low or "serie a" in ln_low:
-        return 0.88
-    if "분데스2" in ln_low or "2. 분데스" in ln_low or "2. bundesliga" in ln_low:
-        return 0.80
-    if "분데스" in ln_low or "bundesliga" in ln_low:
-        return 0.88
-    if "리그2" in ln_low or "ligue 2" in ln_low:
-        return 0.78
-    if "리그1" in ln_low or "리그앙" in ln_low or "ligue 1" in ln_low:
+    if "라리가" in ln_low or "laliga" in ln_low:
         return 0.87
+    if "세리에b" in ln_low or "serie b" in ln_low:
+        return 0.78
+    if "세리에a" in ln_low or "serie a" in ln_low:
+        return 0.86
+    if "분데스2" in ln_low or "독일2" in ln_low or "2. 분데스" in ln_low or "2. bundesliga" in ln_low:
+        return 0.79
+    if "분데스" in ln_low or "bundesliga" in ln_low:
+        return 0.86
+    if "리그2" in ln_low or "프리그2" in ln_low or "ligue 2" in ln_low:
+        return 0.77
+    if "리그1" in ln_low or "프리그1" in ln_low or "리그앙" in ln_low or "ligue 1" in ln_low:
+        return 0.85
     if "j2" in ln_low:
         return 0.71
     if "j3" in ln_low:
         return 0.63
     if "j1" in ln_low:
-        return 0.80
+        return 0.79
     if "k리그2" in ln_low or "k league 2" in ln_low:
         return 0.70
     if "k리그1" in ln_low or "k league 1" in ln_low:
-        return 0.79
-    if "챔피언십" in ln_low or "championship" in ln_low:
-        return 0.83
+        return 0.78
+    if "에이르스터" in ln_low or "eerste" in ln_low:
+        return 0.72
     if "에레디비" in ln_low or "프리메이라" in ln_low:
-        return 0.82
-    if "쉬페르" in ln_low:
         return 0.81
+    if "쉬페르" in ln_low:
+        return 0.80
     if "사우디" in ln_low:
         return 0.77
     if "mls" in ln_low or "메이저리그사커" in ln_low:
@@ -4790,13 +4824,67 @@ def _lookup_league_baseline_tier(
     return None
 
 
+def _resolve_active_domestic_division(
+    league_id: Optional[int],
+    league_name: str,
+    recent_league_ids: Sequence[int],
+) -> Tuple[Optional[int], Optional[float], bool]:
+    """Identify a club's actual current domestic division `(dom_lid, dom_base, is_lower_div)`.
+
+    Prevents static `CLUB_DIRECT_TIERS` from assigning old 1st-division giant ratings to relegated 2nd-division clubs
+    (`Wolves` / `West Ham` in Championship, `Sagan Tosu` / `Sapporo` in J2) or old 2nd-division ratings to promoted
+    1st-division clubs (`Paris FC` in Ligue 1, `Leeds` in EPL), while preserving full cross-division gaps in Cups/Playoffs.
+    """
+    dom_lids = [
+        int(lid)
+        for lid in (recent_league_ids or ())
+        if lid and int(lid) in GLOBAL_LEAGUE_TIERS and int(lid) not in CONTINENTAL_COMP_IDS
+    ]
+    if dom_lids:
+        counts: Dict[int, int] = {}
+        first_pos: Dict[int, int] = {}
+        for idx, dl in enumerate(dom_lids):
+            counts[dl] = counts.get(dl, 0) + 1
+            first_pos.setdefault(dl, idx)
+        prim_lid = sorted(counts.keys(), key=lambda k: (-counts[k], first_pos[k]))[0]
+        return prim_lid, GLOBAL_LEAGUE_TIERS[prim_lid], (prim_lid in _LOWER_DIVISION_LEAGUE_IDS)
+
+    ln_low = str(league_name or "").casefold()
+    is_playoff_or_cup = bool(
+        is_cup_or_international(league_id, league_name)
+        or "승강" in ln_low
+        or re.search(r"(?:^|[^a-z])po(?:$|[^a-z])", ln_low)
+    )
+    if is_playoff_or_cup:
+        return None, None, False
+
+    if league_id and int(league_id) in GLOBAL_LEAGUE_TIERS and int(league_id) not in CONTINENTAL_COMP_IDS:
+        dl = int(league_id)
+        return dl, GLOBAL_LEAGUE_TIERS[dl], (dl in _LOWER_DIVISION_LEAGUE_IDS)
+
+    if not league_id and ln_low:
+        str_base = _lookup_league_baseline_tier(None, league_name, (), is_w=False)
+        if str_base is not None:
+            is_low_str = any(
+                tok in ln_low
+                for tok in (
+                    "efl챔", "챔피언십", "championship", "리그원", "league one", "리그투", "league two",
+                    "라리가2", "laliga 2", "segunda", "세리에b", "serie b", "분데스2", "독일2", "2. bundesliga",
+                    "리그2", "프리그2", "ligue 2", "에이르스터", "eerste", "j2", "j3", "k리그2", "k league 2",
+                )
+            )
+            return None, str_base, is_low_str
+
+    return None, None, False
+
+
 def infer_team_tier(
     team_name: str,
     league_id: Optional[int] = None,
     league_name: str = "",
     recent_league_ids: Sequence[int] = (),
 ) -> float:
-    """Return collision-safe, inversion-free strength tier (~0.38 to ~1.04) across Men's, Women's, Youth & National teams."""
+    """Return collision-safe, current-division-synchronized strength tier (~0.38 to ~1.04)."""
     raw = str(team_name or "").strip()
     is_w = is_womens_team(raw, league_name)
     age_grp = extract_age_group(raw, league_name)
@@ -4832,7 +4920,6 @@ def infer_team_tier(
             sen_tier = 0.65
 
         if age_grp:
-            # Youth National Teams (`U23 / U21 / U20 / U19 / U17`): prevent 1.02 senior superstar gaps while preserving confederation class
             if sen_tier >= 0.96:
                 return 0.90
             if sen_tier >= 0.89:
@@ -4854,11 +4941,13 @@ def infer_team_tier(
     if age_grp or is_reserve_club:
         lg_base = _lookup_league_baseline_tier(league_id, league_name, recent_league_ids, is_w=False)
         if age_grp and not is_reserve_club:
-            # Academy U21/U19 side: if competing in senior EFL Trophy / cup, cap at League Two/One border (`0.70`)
             return min(lg_base, 0.72) if lg_base is not None else 0.70
         return min(lg_base, 0.76) if lg_base is not None else 0.73
 
-    # 4) Men's Senior Clubs — Exact / Affix-Stripped Lookup with Domestic-League Country Guard for Namesakes
+    # 4) Men's Senior Clubs — Exact / Affix-Stripped Lookup synchronized with Active Domestic Division
+    _active_lid, active_dom_base, active_is_lower_div = _resolve_active_domestic_division(
+        league_id, league_name, recent_league_ids
+    )
     known_dom_lids = [
         int(lid) for lid in list(recent_league_ids) + ([int(league_id)] if league_id else [])
         if lid and int(lid) not in CONTINENTAL_COMP_IDS
@@ -4868,11 +4957,19 @@ def infer_team_tier(
             continue
         allowed_lids = _NAMESAKE_ALLOWED_DOMESTIC_LIDS.get(cand)
         if allowed_lids and known_dom_lids and not any(dl in allowed_lids for dl in known_dom_lids):
-            # e.g., Chilean `Everton` (`265`), Uruguayan `Liverpool` (`268`), Ecuadorian `Barcelona` (`242`), Argentine/Russian `Arsenal` (`128/235`)
             continue
-        return _CLUB_TIER_BY_EXACT_OR_AFFIX[cand]
+        static_tier = _CLUB_TIER_BY_EXACT_OR_AFFIX[cand]
+        if active_dom_base is not None:
+            if active_is_lower_div:
+                # Relegated club competing in a 2nd/3rd division: synchronize to `[dom_base, dom_base + 0.03]`
+                return round(min(max(static_tier, active_dom_base), active_dom_base + 0.03), 3)
+            # Active 1st-division club: lift promoted clubs with old 2nd-div ratings up to `active_dom_base` floor
+            return round(max(static_tier, active_dom_base), 3)
+        return static_tier
 
     # 5) Domestic League Baseline Fallback
+    if active_dom_base is not None:
+        return active_dom_base
     return _lookup_league_baseline_tier(league_id, league_name, recent_league_ids, is_w=False) or 0.76
 
 # ---------------------------------------------------------------------------
@@ -4979,7 +5076,7 @@ def shared_dossier_cache_key(
         ko_key = str(raw_time or "").strip()
     ident = f"{str(home or '').strip().casefold()}|{str(away or '').strip().casefold()}|{ko_key}"
     digest = hashlib.sha256(ident.encode("utf-8")).hexdigest()[:24]
-    return f"dossier_v43_{digest}"
+    return f"dossier_v46_{digest}"
 
 
 # ---------------------------------------------------------------------------
