@@ -46,6 +46,7 @@ from config import (
     API_MIN_REQUEST_INTERVAL,
     API_RUNTIME_DB,
     DEFAULT_LOGO,
+    GLOBAL_LEAGUE_TIERS,
     KST,
     STRICT_REFEREES,
     WORK_DIR,
@@ -121,6 +122,15 @@ def _table_exists(conn: Optional[sqlite3.Connection], table_name: str) -> bool:
 _CONTINENTAL_CLUB_LEAGUE_IDS = {
     2, 3, 848, 17, 18, 13, 11, 16, 12, 15, 531, 541, 1083, 1139,
 }
+_DOMESTIC_CUP_LEAGUE_IDS = {
+    45, 46, 48, 528,
+    143, 556,
+    137, 547,
+    81, 529,
+    66, 526,
+    90, 96, 97, 147, 206, 181, 185,
+    101, 102, 295, 257,
+}
 
 
 def classify_competition_type(league_id: Optional[int], league_name: str) -> str:
@@ -193,6 +203,13 @@ def classify_competition_type(league_id: Optional[int], league_name: str) -> str
     ):
         return "NATIONAL_TEAM"
 
+    if lid in _DOMESTIC_CUP_LEAGUE_IDS:
+        return "DOMESTIC_CUP"
+    if lid > 0 and lid in GLOBAL_LEAGUE_TIERS:
+        return "DOMESTIC_LEAGUE"
+    if "챔피언십" in compact or "championship" in low or "efl챔" in compact:
+        return "DOMESTIC_LEAGUE"
+
     if "챔피언십" not in compact and "championship" not in low:
         if any(
             tok in low
@@ -242,7 +259,7 @@ def classify_competition_type(league_id: Optional[int], league_name: str) -> str
         ):
             return "DOMESTIC_CUP"
 
-    if is_cup_or_international(lid if lid > 0 else None, raw):
+    if lid in _DOMESTIC_CUP_LEAGUE_IDS or is_cup_or_international(lid if lid > 0 else None, raw):
         return "DOMESTIC_CUP"
     return "DOMESTIC_LEAGUE"
 
@@ -1679,16 +1696,99 @@ def build_team_deep_profile(
                 fx_raw = fetched_fx
 
     matches = _normalize_recent_fixture_list(fx_raw, before_ts=kickoff_ts)
+    last10 = matches[:10]
+    last5 = matches[:5]
+    last3 = matches[:3]
+
+    eff_season = _si(season) or (
+        next((m.get("season") for m in last10 if m.get("season")), None)
+        or (datetime.fromtimestamp(kickoff_ts, tz=KST).year if kickoff_ts else datetime.now(KST).year)
+    )
+    dom_m = next(
+        (m for m in last10 if m.get("comp_category") == "DOMESTIC_LEAGUE" and m.get("league_id")),
+        None,
+    )
+    dom_standings: Dict[str, Any] = {}
+    if (
+        tid > 0
+        and dom_m is not None
+        and today_comp_cat in ("DOMESTIC_LEAGUE", "DOMESTIC_CUP", "CONTINENTAL")
+        and not (today_comp_cat == "DOMESTIC_LEAGUE" and (standings_side or {}).get("rank"))
+    ):
+        dom_lid_pre = int(dom_m["league_id"])
+        dom_season_pre = _si(dom_m.get("season")) or eff_season
+        st_pair_dom, _ = _resolve_standings_pair(
+            dom_lid_pre, int(dom_season_pre), tid, None, False, store, client=client
+        )
+        if st_pair_dom.get("rank"):
+            dom_standings = st_pair_dom
+
     recent_lids = [m["league_id"] for m in matches if m.get("league_id")]
-    st_lid = _si((standings_side or {}).get("league_id"))
+    st_lid = _si((standings_side or {}).get("league_id")) or _si(dom_standings.get("league_id"))
     if st_lid:
         recent_lids.insert(0, st_lid)
     own_tier = infer_team_tier(local_name, league_id=league_id, league_name=league_name, recent_league_ids=recent_lids)
 
-    # 1) Recent Results, Venue Split, Scoring Resistance, Breakdown Margins & Conceded Streak
-    last10 = matches[:10]
-    last5 = matches[:5]
-    last3 = matches[:3]
+    cached_tables_by_lid: Dict[int, Dict[str, Dict[str, Any]]] = {}
+
+    def _lookup_cached_opp_standing(opp_lid: Optional[int], opp_tid: int) -> Dict[str, Any]:
+        if not opp_lid or opp_tid <= 0:
+            return {}
+        lid_i = int(opp_lid)
+        if lid_i not in cached_tables_by_lid:
+            found_tbl: Dict[str, Dict[str, Any]] = {}
+            for s_yr in (int(eff_season), int(eff_season) - 1):
+                c_tbl = store.get_general(f"standings_v22_{lid_i}_{s_yr}", max_age_hours=72.0)
+                if isinstance(c_tbl, dict) and not c_tbl.get("_empty"):
+                    found_tbl = c_tbl
+                    break
+            cached_tables_by_lid[lid_i] = found_tbl
+        row_opp = cached_tables_by_lid[lid_i].get(str(opp_tid))
+        return row_opp if isinstance(row_opp, dict) else {}
+
+    def _evaluate_match_opponent_context(m_row: Dict[str, Any]) -> Tuple[bool, bool, float, bool, bool]:
+        is_h_m = (tid > 0 and m_row["home_id"] == tid) or (
+            tid <= 0 and normalize_alias_key(local_name) in normalize_alias_key(m_row["home_name"])
+        )
+        is_same_v = bool((side == "home" and is_h_m) or (side == "away" and not is_h_m))
+        opp_tid_m = int(m_row["away_id"] if is_h_m else m_row["home_id"])
+        opp_nm_m = str(m_row["away_name"] if is_h_m else m_row["home_name"])
+        m_lid_i = _si(m_row.get("league_id"))
+        m_ln_s = str(m_row.get("league_name") or "")
+        m_cat_s = str(m_row.get("comp_category") or "DOMESTIC_LEAGUE")
+
+        o_tier = infer_team_tier(
+            opp_nm_m,
+            league_id=m_lid_i,
+            league_name=m_ln_s,
+            recent_league_ids=([int(m_lid_i)] if m_lid_i else ()),
+        )
+        if m_cat_s == "CONTINENTAL":
+            cont_floor = 0.85 if m_lid_i == 2 else (0.82 if m_lid_i == 3 else 0.79)
+            o_tier = max(o_tier, cont_floor)
+
+        o_st = _lookup_cached_opp_standing(m_lid_i, opp_tid_m) if m_cat_s == "DOMESTIC_LEAGUE" else {}
+        o_rk = _si(o_st.get("rank"))
+        o_tot = _si(o_st.get("total_teams")) or 20
+        o_top_cut = _si(o_st.get("top_cutoff_rank")) or max(3, o_tot // 4)
+        o_rel_cut = _si(o_st.get("releg_start_rank")) or (o_tot - max(3, o_tot // 5) + 1)
+
+        tough_opp = bool(
+            m_cat_s == "CONTINENTAL"
+            or o_tier >= own_tier + 0.04
+            or (own_tier >= 0.90 and o_tier >= 0.94)
+            or (o_rk is not None and o_tot >= 8 and o_rk <= max(4, o_top_cut))
+        )
+        weak_opp = bool(
+            not tough_opp
+            and (
+                o_tier <= own_tier - 0.05
+                or (o_rk is not None and o_tot >= 8 and o_rk >= min(o_rel_cut, o_tot - max(3, o_tot // 5) + 1))
+            )
+        )
+        return is_h_m, is_same_v, round(o_tier, 3), tough_opp, weak_opp
+
+    # 1) Recent Results, Opponent Schedule Difficulty, Venue Split, Scoring Resistance & Streaks
     last_match_comp_cat = str(last10[0].get("comp_category") or "") if last10 else ""
     form_chars: List[str] = []
     gf_list: List[int] = []
@@ -1698,6 +1798,16 @@ def build_team_deep_profile(
     venue_ga: List[int] = []
     venue_pts: List[int] = []
     opp_adj_diffs: List[float] = []
+    opp_tiers_list: List[float] = []
+    tough_flags: List[bool] = []
+    weak_flags: List[bool] = []
+    non_elite_gf: List[int] = []
+    non_elite_ga: List[int] = []
+    non_elite_pts: List[int] = []
+    vs_tough_gf: List[int] = []
+    vs_tough_ga: List[int] = []
+    vs_tough_pts: List[int] = []
+    match_ctx_by_fid: Dict[int, Dict[str, Any]] = {}
 
     conceded_streak = 0
     streak_open = True
@@ -1715,17 +1825,9 @@ def build_team_deep_profile(
     failed_to_score = 0
 
     for m in last10:
-        is_h = (tid > 0 and m["home_id"] == tid) or (
-            tid <= 0 and normalize_alias_key(local_name) in normalize_alias_key(m["home_name"])
-        )
+        is_h, is_same_v, opp_tier, is_tough_opp, is_weak_opp = _evaluate_match_opponent_context(m)
         gf = m["home_goals"] if is_h else m["away_goals"]
         ga = m["away_goals"] if is_h else m["home_goals"]
-        own_m_name = (m["home_name"] if is_h else m["away_name"]) or local_name
-        opp_name = m["away_name"] if is_h else m["home_name"]
-        m_lid = m.get("league_id")
-        m_lname = m.get("league_name") or ""
-        own_m_tier = infer_team_tier(own_m_name, league_id=m_lid, league_name=m_lname)
-        opp_tier = infer_team_tier(opp_name, league_id=m_lid, league_name=m_lname)
 
         pts = 3 if gf > ga else (1 if gf == ga else 0)
         ch = "W" if gf > ga else ("D" if gf == ga else "L")
@@ -1733,8 +1835,29 @@ def build_team_deep_profile(
         gf_list.append(gf)
         ga_list.append(ga)
         pts_list.append(pts)
+        opp_tiers_list.append(opp_tier)
+        tough_flags.append(is_tough_opp)
+        weak_flags.append(is_weak_opp)
 
-        tier_shift = opp_tier - own_m_tier
+        if m["fixture_id"] > 0:
+            match_ctx_by_fid[m["fixture_id"]] = {
+                "is_venue": is_same_v,
+                "is_tough": is_tough_opp,
+                "is_weak": is_weak_opp,
+                "opp_tier": opp_tier,
+            }
+
+        if str(m.get("comp_category") or "") != "FRIENDLY" or today_comp_cat == "FRIENDLY":
+            if is_tough_opp:
+                vs_tough_gf.append(gf)
+                vs_tough_ga.append(ga)
+                vs_tough_pts.append(pts)
+            else:
+                non_elite_gf.append(gf)
+                non_elite_ga.append(ga)
+                non_elite_pts.append(pts)
+
+        tier_shift = opp_tier - own_tier
         opp_adj_diffs.append((gf - ga) + tier_shift)
 
         if streak_open:
@@ -1769,7 +1892,7 @@ def build_team_deep_profile(
         if abs(gf - ga) == 1:
             one_goal_games += 1
 
-        if (side == "home" and is_h) or (side == "away" and not is_h):
+        if is_same_v:
             venue_gf.append(gf)
             venue_ga.append(ga)
             venue_pts.append(pts)
@@ -1788,6 +1911,23 @@ def build_team_deep_profile(
     ga3 = round(sum(ga_list[:3]) / n3, 2) if n3 > 0 else ga5
     ppg3 = round(sum(pts_list[:3]) / n3, 2) if n3 > 0 else ppg5
     form_momentum = round((ppg3 - ppg10), 2) if (ppg3 is not None and ppg10 is not None) else 0.0
+
+    opp_tier_avg5 = round(sum(opp_tiers_list[:5]) / n5, 3) if n5 > 0 else None
+    opp_tier_avg10 = round(sum(opp_tiers_list) / n10, 3) if n10 > 0 else opp_tier_avg5
+    tough_opp_count5 = sum(1 for x in tough_flags[:5] if x)
+    tough_opp_count10 = sum(1 for x in tough_flags if x)
+    weak_opp_count5 = sum(1 for x in weak_flags[:5] if x)
+    weak_opp_count10 = sum(1 for x in weak_flags if x)
+
+    n_ne = len(non_elite_gf)
+    non_elite_gf_pg = round(sum(non_elite_gf) / n_ne, 2) if n_ne > 0 else None
+    non_elite_ga_pg = round(sum(non_elite_ga) / n_ne, 2) if n_ne > 0 else None
+    non_elite_ppg = round(sum(non_elite_pts) / n_ne, 2) if n_ne > 0 else None
+
+    n_vt = len(vs_tough_gf)
+    vs_tough_gf_pg = round(sum(vs_tough_gf) / n_vt, 2) if n_vt > 0 else None
+    vs_tough_ga_pg = round(sum(vs_tough_ga) / n_vt, 2) if n_vt > 0 else None
+    vs_tough_ppg = round(sum(vs_tough_pts) / n_vt, 2) if n_vt > 0 else None
 
     v_slice_gf = venue_gf
     v_slice_ga = venue_ga
@@ -1816,6 +1956,7 @@ def build_team_deep_profile(
         is_h = tid > 0 and m["home_id"] == tid
         gf = m["home_goals"] if is_h else m["away_goals"]
         ga = m["away_goals"] if is_h else m["home_goals"]
+        m_ctx = match_ctx_by_fid.get(fid) or {}
 
         cached_rows = _fetch_completed_fixture_stats_rows(
             fid, float(m.get("timestamp") or 0.0), store, client, allow_fetch=False
@@ -1831,6 +1972,9 @@ def build_team_deep_profile(
                     "ga": ga,
                     "own": pair_st[0],
                     "opp": pair_st[1],
+                    "is_venue": bool(m_ctx.get("is_venue")),
+                    "is_tough": bool(m_ctx.get("is_tough")),
+                    "is_weak": bool(m_ctx.get("is_weak")),
                 }
                 own_sot_by_fid[fid] = pair_st[0].get("sot")
         else:
@@ -1854,6 +1998,7 @@ def build_team_deep_profile(
             is_h = m["home_id"] == tid
             gf = m["home_goals"] if is_h else m["away_goals"]
             ga = m["away_goals"] if is_h else m["home_goals"]
+            m_ctx = match_ctx_by_fid.get(fid) or {}
             fetched_rows = _fetch_completed_fixture_stats_rows(
                 fid, float(m.get("timestamp") or 0.0), store, client, allow_fetch=True
             )
@@ -1867,16 +2012,15 @@ def build_team_deep_profile(
                     "ga": ga,
                     "own": pair_st[0],
                     "opp": pair_st[1],
+                    "is_venue": bool(m_ctx.get("is_venue")),
+                    "is_tough": bool(m_ctx.get("is_tough")),
+                    "is_weak": bool(m_ctx.get("is_weak")),
                 }
                 own_sot_by_fid[fid] = pair_st[0].get("sot")
 
     # Same-Competition Season Supplement: when domestic 2nd-tier / secondary leagues lack API stats in `last10`,
     # recover real official tournament stats & formations from earlier rounds of today's competition (`league_id`)!
     comp_extra_matches: List[Dict[str, Any]] = []
-    eff_season = _si(season) or (
-        next((m.get("season") for m in last10 if m.get("season")), None)
-        or (datetime.fromtimestamp(kickoff_ts, tz=KST).year if kickoff_ts else datetime.now(KST).year)
-    )
     need_comp_supplement = bool(
         len(stat_by_fid) < 2
         and tid > 0
@@ -1916,9 +2060,9 @@ def build_team_deep_profile(
             if cfid in checked_stat_fids or len(stat_by_fid) >= 5:
                 continue
             checked_stat_fids.add(cfid)
-            is_h = cm["home_id"] == tid
-            gf = cm["home_goals"] if is_h else cm["away_goals"]
-            ga = cm["away_goals"] if is_h else cm["home_goals"]
+            cm_is_h, cm_same_v, _cm_ot, cm_tough, cm_weak = _evaluate_match_opponent_context(cm)
+            gf = cm["home_goals"] if cm_is_h else cm["away_goals"]
+            ga = cm["away_goals"] if cm_is_h else cm["home_goals"]
             can_net = bool(comp_stat_fetches < 4 and client is not None and client.allow_network)
             c_rows = _fetch_completed_fixture_stats_rows(
                 cfid, float(cm.get("timestamp") or 0.0), store, client, allow_fetch=can_net
@@ -1934,6 +2078,9 @@ def build_team_deep_profile(
                     "ga": ga,
                     "own": pair_st[0],
                     "opp": pair_st[1],
+                    "is_venue": cm_same_v,
+                    "is_tough": cm_tough,
+                    "is_weak": cm_weak,
                 }
                 own_sot_by_fid[cfid] = pair_st[0].get("sot")
 
@@ -2091,6 +2238,10 @@ def build_team_deep_profile(
         vals = [x[bucket][key] for x in per_match_stats if key in x[bucket]][:limit]
         return round(sum(vals) / len(vals), 2) if vals else None
 
+    def _avg_filtered_metric(rows_sub: Sequence[Dict[str, Any]], bucket: str, key: str, limit: int = 6) -> Optional[float]:
+        vals = [x[bucket][key] for x in rows_sub if key in x[bucket]][:limit]
+        return round(sum(vals) / len(vals), 2) if vals else None
+
     sot_for = _avg_metric("own", "sot")
     sot_against = _avg_metric("opp", "sot")
     inside_for = _avg_metric("own", "insidebox")
@@ -2105,6 +2256,26 @@ def build_team_deep_profile(
     saves_pg = _avg_metric("own", "saves")
     blocked_shots_pg = _avg_metric("own", "blocked_shots")
     fouls_pg = _avg_metric("own", "fouls")
+
+    venue_stat_rows = [x for x in per_match_stats if x.get("is_venue")]
+    venue_stat_matches = len(venue_stat_rows)
+    venue_sot_for_pg = _avg_filtered_metric(venue_stat_rows, "own", "sot")
+    venue_sot_against_pg = _avg_filtered_metric(venue_stat_rows, "opp", "sot")
+    venue_insidebox_for_pg = _avg_filtered_metric(venue_stat_rows, "own", "insidebox")
+    venue_xg_for_pg = _avg_filtered_metric(venue_stat_rows, "own", "xg")
+    venue_xg_against_pg = _avg_filtered_metric(venue_stat_rows, "opp", "xg")
+
+    non_elite_stat_rows = [x for x in per_match_stats if not x.get("is_tough")]
+    non_elite_sot_for_pg = _avg_filtered_metric(non_elite_stat_rows, "own", "sot")
+    non_elite_sot_against_pg = _avg_filtered_metric(non_elite_stat_rows, "opp", "sot")
+    non_elite_xg_for_pg = _avg_filtered_metric(non_elite_stat_rows, "own", "xg")
+    non_elite_xg_against_pg = _avg_filtered_metric(non_elite_stat_rows, "opp", "xg")
+
+    vs_tough_stat_rows = [x for x in per_match_stats if x.get("is_tough")]
+    vs_tough_sot_for_pg = _avg_filtered_metric(vs_tough_stat_rows, "own", "sot")
+    vs_tough_sot_against_pg = _avg_filtered_metric(vs_tough_stat_rows, "opp", "sot")
+    vs_tough_xg_for_pg = _avg_filtered_metric(vs_tough_stat_rows, "own", "xg")
+    vs_tough_xg_against_pg = _avg_filtered_metric(vs_tough_stat_rows, "opp", "xg")
 
     pass_acc_vals = [
         (x["own"]["passes_acc"] / x["own"]["passes_tot"]) * 100.0
@@ -2218,11 +2389,25 @@ def build_team_deep_profile(
             and (avg_total_goals_5 if avg_total_goals_5 is not None else 3.00) >= 2.90
         )
     )
+    venue_gf_pg_pre = round(sum(v_slice_gf) / nv, 2) if nv > 0 else None
+    gauntlet_depressed_attack = bool(
+        tough_opp_count5 >= 2
+        and (
+            (n_ne >= 2 and non_elite_gf_pg is not None and non_elite_gf_pg >= 1.50)
+            or (nv >= 3 and venue_gf_pg_pre is not None and venue_gf_pg_pre >= 1.65)
+            or (gf10 is not None and gf10 >= 1.55)
+        )
+    )
     if poss_avg is not None and sot_for is not None:
-        sot_dominates = bool(sot_against is None or (sot_for - sot_against) >= 0.8)
+        sot_dominates = bool(
+            sot_against is None
+            or (sot_for - sot_against) >= 0.8
+            or (gauntlet_depressed_attack and non_elite_sot_for_pg is not None and (non_elite_sot_against_pg is None or non_elite_sot_for_pg > non_elite_sot_against_pg))
+        )
         box_leads_outside = bool(inside_for is None or outside_for_pg is None or inside_for > outside_for_pg)
         sterile_ball_holding = bool(
             poss_avg > 53.0
+            and not gauntlet_depressed_attack
             and (
                 (eff_gf_style is not None and eff_gf_style <= 1.15 and (xg_for is None or xg_for < 1.45))
                 or (sot_against is not None and sot_for <= sot_against and (eff_gf_style is None or eff_gf_style <= 1.35))
@@ -2275,7 +2460,7 @@ def build_team_deep_profile(
     next_is_cup_or_intl = False
     next_league_name = ""
     next_comp_cat = ""
-    if tid > 0 and kickoff_ts and kickoff_ts > time.time() - 7200:
+    if tid > 0 and kickoff_ts and kickoff_ts > time.time() - 48 * 3600:
         nf_rows = store.get_general(f"next_fixtures_v22_{tid}", max_age_hours=18.0)
         if nf_rows is None:
             nf_rows = store.get_request_cached("/fixtures", {"team": tid, "next": 3})
@@ -2305,27 +2490,9 @@ def build_team_deep_profile(
                     n_lid = _si(n_lg.get("id"))
                     next_league_name = str(n_lg.get("name") or "").strip()
                     next_comp_cat = classify_competition_type(n_lid, next_league_name)
-                    next_is_cup_or_intl = is_cup_or_international(n_lid, next_league_name)
+                    next_is_cup_or_intl = bool(next_comp_cat != "DOMESTIC_LEAGUE")
 
-    # Standings & Adaptive Point-Gap Motivation (supports Domestic League, Continental League/Group Phase, National Team & Cup!)
-    dom_m = next(
-        (m for m in last10 if m.get("comp_category") == "DOMESTIC_LEAGUE" and m.get("league_id")),
-        None,
-    )
-    dom_standings: Dict[str, Any] = {}
-    if (
-        tid > 0
-        and dom_m is not None
-        and today_comp_cat in ("DOMESTIC_LEAGUE", "DOMESTIC_CUP", "CONTINENTAL")
-        and not (today_comp_cat == "DOMESTIC_LEAGUE" and (standings_side or {}).get("rank"))
-    ):
-        dom_lid = int(dom_m["league_id"])
-        dom_season = _si(dom_m.get("season")) or eff_season
-        st_pair_dom, _ = _resolve_standings_pair(
-            dom_lid, int(dom_season), tid, None, False, store, client=client
-        )
-        if st_pair_dom.get("rank"):
-            dom_standings = st_pair_dom
+    # Standings & Adaptive Point-Gap Motivation (`dom_m` & `dom_standings` already resolved above)
 
     tourn_standings = dict(standings_side or {})
     is_prom_rel_po = bool("승강" in league_name or ("po" in league_name.lower() and today_comp_cat != "CONTINENTAL"))
@@ -2756,6 +2923,34 @@ def build_team_deep_profile(
         "ppg10": ppg10,
         "form_momentum": form_momentum,
         "opp_adj_goal_diff": round(sum(opp_adj_diffs[:6]) / len(opp_adj_diffs[:6]), 2) if opp_adj_diffs else None,
+        "opp_tier_avg5": opp_tier_avg5,
+        "opp_tier_avg10": opp_tier_avg10,
+        "tough_opp_count5": tough_opp_count5,
+        "tough_opp_count10": tough_opp_count10,
+        "weak_opp_count5": weak_opp_count5,
+        "weak_opp_count10": weak_opp_count10,
+        "non_elite_matches": n_ne,
+        "non_elite_gf_pg": non_elite_gf_pg,
+        "non_elite_ga_pg": non_elite_ga_pg,
+        "non_elite_ppg": non_elite_ppg,
+        "non_elite_sot_for_pg": non_elite_sot_for_pg,
+        "non_elite_sot_against_pg": non_elite_sot_against_pg,
+        "non_elite_xg_for_pg": non_elite_xg_for_pg,
+        "non_elite_xg_against_pg": non_elite_xg_against_pg,
+        "vs_tough_matches": n_vt,
+        "vs_tough_gf_pg": vs_tough_gf_pg,
+        "vs_tough_ga_pg": vs_tough_ga_pg,
+        "vs_tough_ppg": vs_tough_ppg,
+        "vs_tough_sot_for_pg": vs_tough_sot_for_pg,
+        "vs_tough_sot_against_pg": vs_tough_sot_against_pg,
+        "vs_tough_xg_for_pg": vs_tough_xg_for_pg,
+        "vs_tough_xg_against_pg": vs_tough_xg_against_pg,
+        "venue_stat_matches": venue_stat_matches,
+        "venue_sot_for_pg": venue_sot_for_pg,
+        "venue_sot_against_pg": venue_sot_against_pg,
+        "venue_insidebox_for_pg": venue_insidebox_for_pg,
+        "venue_xg_for_pg": venue_xg_for_pg,
+        "venue_xg_against_pg": venue_xg_against_pg,
         "venue_matches": nv,
         "venue_gf_pg": round(sum(v_slice_gf) / nv, 2) if nv > 0 else None,
         "venue_ga_pg": round(sum(v_slice_ga) / nv, 2) if nv > 0 else None,
@@ -3127,6 +3322,7 @@ def resolve_fixture_identity(
     hid = _si(cached_ident.get("home_id") or h_stat.get("id"), 0) or 0
     aid = _si(cached_ident.get("away_id") or a_stat.get("id"), 0) or 0
     lid = _si(cached_ident.get("league_id"))
+    api_league_name = str(cached_ident.get("api_league_name") or "").strip()
     default_yr = datetime.fromtimestamp(kts, tz=KST).year if kts else datetime.now(KST).year
     season = _si(cached_ident.get("season")) or default_yr
     board_referee = str(cached_ident.get("referee") or "").strip()
@@ -3213,6 +3409,7 @@ def resolve_fixture_identity(
             hid = _si(hm_w.get("id"), hid) or 0
             aid = _si(aw_w.get("id"), aid) or 0
             lid = _si(lg_w.get("id")) or lid
+            api_league_name = str(lg_w.get("name") or api_league_name or "").strip()
             season = _si(lg_w.get("season")) or season
             board_referee = str(fx_i.get("referee") or board_referee or "").strip()
             vn_obj = fx_i.get("venue") if isinstance(fx_i.get("venue"), dict) else {}
@@ -3225,6 +3422,7 @@ def resolve_fixture_identity(
                 "home_id": hid,
                 "away_id": aid,
                 "league_id": lid,
+                "api_league_name": api_league_name,
                 "season": season,
                 "referee": board_referee,
                 "venue": board_venue,
@@ -3266,6 +3464,7 @@ def resolve_fixture_identity(
                 "home_id": hid,
                 "away_id": aid,
                 "league_id": lid,
+                "api_league_name": api_league_name,
                 "season": season,
                 "referee": board_referee,
                 "venue": board_venue,
@@ -3283,6 +3482,7 @@ def resolve_fixture_identity(
         "home_id": hid or None,
         "away_id": aid or None,
         "league_id": lid,
+        "api_league_name": api_league_name,
         "season": season,
         "kickoff_ts": kts,
         "home_logo": h_logo,
@@ -3390,13 +3590,15 @@ def extract_match_dossier(
         hid = ident["home_id"]
         aid = ident["away_id"]
         lid = ident["league_id"]
+        api_league_nm = str(ident.get("api_league_name") or "").strip()
         season = ident["season"]
         kts = ident["kickoff_ts"]
         home_ko = str(match.get("home") or "").strip()
         away_ko = str(match.get("away") or "").strip()
         league_ko = str(match.get("league") or "축구").strip()
-        comp_category = classify_competition_type(lid, league_ko)
-        is_cup_intl = comp_category != "DOMESTIC_LEAGUE" or is_cup_or_international(lid, league_ko)
+        eff_comp_label = f"{league_ko} {api_league_nm}".strip() if api_league_nm else league_ko
+        comp_category = classify_competition_type(lid, eff_comp_label)
+        is_cup_intl = bool(comp_category != "DOMESTIC_LEAGUE")
 
         home_st, away_st = _resolve_standings_pair(
             lid, season, hid, aid, (comp_category == "FRIENDLY"), st, client=eff_client
@@ -3446,7 +3648,7 @@ def extract_match_dossier(
             side="home",
             team_id=hid,
             local_name=home_ko,
-            league_name=league_ko,
+            league_name=eff_comp_label,
             league_id=lid,
             kickoff_ts=kts,
             standings_side=home_st,
@@ -3460,7 +3662,7 @@ def extract_match_dossier(
             side="away",
             team_id=aid,
             local_name=away_ko,
-            league_name=league_ko,
+            league_name=eff_comp_label,
             league_id=lid,
             kickoff_ts=kts,
             standings_side=away_st,
@@ -3660,6 +3862,7 @@ def extract_match_dossier(
             "home_ko": home_ko,
             "away_ko": away_ko,
             "league_ko": league_ko,
+            "api_league_name": api_league_nm,
             "league_id": lid,
             "comp_category": comp_category,
             "season": season,
