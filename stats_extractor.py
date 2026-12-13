@@ -1125,19 +1125,32 @@ def summarize_overseas_market(
             steam_sides.append(a_sd)
 
     lt_tot_map = lt.get("totals_by_line") or {}
+    op_tot_map = op.get("totals_by_line") or {}
     fair_totals: Dict[float, Dict[str, float]] = {}
+    totals_drop_by_line: Dict[float, Dict[str, float]] = {}
     for ln, pair in lt_tot_map.items():
         ps, _ = devig_probabilities([pair["under"], pair["over"]])
         fair_totals[ln] = {"under": ps[0], "over": ps[1]}
+        op_pair = op_tot_map.get(ln) or {}
+        if op_pair:
+            ln_dp: Dict[str, float] = {}
+            for sd in ("under", "over"):
+                if op_pair.get(sd) and pair.get(sd) and op_pair[sd] > 1.0:
+                    ln_dp[sd] = round((op_pair[sd] - pair[sd]) / op_pair[sd], 4)
+            if ln_dp:
+                totals_drop_by_line[ln] = ln_dp
+
     main_tot_line = _select_main_2way_line(lt_tot_map, "under", "over")
+    opening_main_tot_line = _select_main_2way_line(op_tot_map, "under", "over")
+    totals_line_shift = (
+        round(main_tot_line - opening_main_tot_line, 2)
+        if (main_tot_line is not None and opening_main_tot_line is not None)
+        else None
+    )
 
     tot_drop_pct: Dict[str, float] = {}
     if main_tot_line is not None:
-        op_t = (op.get("totals_by_line") or {}).get(main_tot_line) or {}
-        lt_t = lt_tot_map.get(main_tot_line) or {}
-        for sd in ("under", "over"):
-            if op_t.get(sd) and lt_t.get(sd) and op_t[sd] > 1.0:
-                tot_drop_pct[sd] = round((op_t[sd] - lt_t[sd]) / op_t[sd], 4)
+        tot_drop_pct = dict(totals_drop_by_line.get(main_tot_line) or {})
 
     # Genuine Reverse Line Movement (`RLM`):
     # 1) Opening 1X2 favorite drifts UPWARD (`open_fav_side in reverse_sides`) while money steams onto Underdog/Draw or AH shifts against favorite!
@@ -1189,9 +1202,12 @@ def summarize_overseas_market(
         "fair_euro_hcap": fair_euro_hcap,
         "eh_drop_pct": eh_drop_pct,
         "main_totals_line": main_tot_line,
+        "opening_main_totals_line": opening_main_tot_line,
+        "totals_line_shift": totals_line_shift,
         "totals_by_line": lt_tot_map,
         "fair_totals": fair_totals,
         "totals_drop_pct": tot_drop_pct,
+        "totals_drop_by_line": totals_drop_by_line,
         "reverse_line_movement": reverse_line_movement,
     }
 
@@ -1248,6 +1264,16 @@ def _normalize_recent_fixture_list(raw_list: Any, before_ts: Optional[float] = N
         h_tm = item.get("home") if isinstance(item.get("home"), dict) else (tm_blk.get("home") or {})
         a_tm = item.get("away") if isinstance(item.get("away"), dict) else (tm_blk.get("away") or {})
         lg_blk = item.get("competition") if isinstance(item.get("competition"), dict) else (item.get("league") or {})
+        sc_blk = item.get("score") if isinstance(item.get("score"), dict) else {}
+        ht_blk = sc_blk.get("halftime") if isinstance(sc_blk.get("halftime"), dict) else {}
+        raw_hth = _si(item.get("ht_home_goals") if item.get("ht_home_goals") is not None else ht_blk.get("home"))
+        raw_hta = _si(item.get("ht_away_goals") if item.get("ht_away_goals") is not None else ht_blk.get("away"))
+        valid_ht = bool(
+            raw_hth is not None
+            and raw_hta is not None
+            and 0 <= raw_hth <= goals[0]
+            and 0 <= raw_hta <= goals[1]
+        )
 
         cleaned.append({
             "fixture_id": fid,
@@ -1258,6 +1284,8 @@ def _normalize_recent_fixture_list(raw_list: Any, before_ts: Optional[float] = N
             "away_name": str(a_tm.get("name") or ""),
             "home_goals": goals[0],
             "away_goals": goals[1],
+            "ht_home_goals": raw_hth if valid_ht else None,
+            "ht_away_goals": raw_hta if valid_ht else None,
             "league_id": _si(lg_blk.get("id")),
             "league_name": str(lg_blk.get("name") or ""),
             "comp_category": classify_competition_type(_si(lg_blk.get("id")), str(lg_blk.get("name") or "")),
@@ -1287,6 +1315,7 @@ def _parse_stat_array(stat_items: Sequence[Dict[str, Any]]) -> Dict[str, float]:
         "fouls": "fouls",
         "yellow cards": "yellow_cards",
         "red cards": "red_cards",
+        "offsides": "offsides",
         "passes accurate": "passes_acc",
         "total passes": "passes_tot",
     }
@@ -1823,11 +1852,33 @@ def build_team_deep_profile(
     one_goal_games = 0
     clean_sheets = 0
     failed_to_score = 0
+    ht_gf_list: List[int] = []
+    ht_ga_list: List[int] = []
+    sh_gf_list: List[int] = []
+    sh_ga_list: List[int] = []
+    ht_clean_sheets = 0
+    second_half_surge_cnt = 0
+    second_half_collapse_cnt = 0
 
     for m in last10:
         is_h, is_same_v, opp_tier, is_tough_opp, is_weak_opp = _evaluate_match_opponent_context(m)
         gf = m["home_goals"] if is_h else m["away_goals"]
         ga = m["away_goals"] if is_h else m["home_goals"]
+        ht_gf_m = m.get("ht_home_goals") if is_h else m.get("ht_away_goals")
+        ht_ga_m = m.get("ht_away_goals") if is_h else m.get("ht_home_goals")
+        if ht_gf_m is not None and ht_ga_m is not None:
+            sh_gf_m = max(0, gf - int(ht_gf_m))
+            sh_ga_m = max(0, ga - int(ht_ga_m))
+            ht_gf_list.append(int(ht_gf_m))
+            ht_ga_list.append(int(ht_ga_m))
+            sh_gf_list.append(sh_gf_m)
+            sh_ga_list.append(sh_ga_m)
+            if int(ht_ga_m) == 0:
+                ht_clean_sheets += 1
+            if sh_gf_m > sh_ga_m:
+                second_half_surge_cnt += 1
+            if int(ht_gf_m) >= int(ht_ga_m) and sh_ga_m > sh_gf_m and gf <= ga:
+                second_half_collapse_cnt += 1
 
         pts = 3 if gf > ga else (1 if gf == ga else 0)
         ch = "W" if gf > ga else ("D" if gf == ga else "L")
@@ -1928,6 +1979,13 @@ def build_team_deep_profile(
     vs_tough_gf_pg = round(sum(vs_tough_gf) / n_vt, 2) if n_vt > 0 else None
     vs_tough_ga_pg = round(sum(vs_tough_ga) / n_vt, 2) if n_vt > 0 else None
     vs_tough_ppg = round(sum(vs_tough_pts) / n_vt, 2) if n_vt > 0 else None
+
+    n_ht = len(ht_gf_list)
+    first_half_gf_pg = round(sum(ht_gf_list) / n_ht, 2) if n_ht > 0 else None
+    first_half_ga_pg = round(sum(ht_ga_list) / n_ht, 2) if n_ht > 0 else None
+    second_half_gf_pg = round(sum(sh_gf_list) / n_ht, 2) if n_ht > 0 else None
+    second_half_ga_pg = round(sum(sh_ga_list) / n_ht, 2) if n_ht > 0 else None
+    ht_clean_sheet_rate = round(ht_clean_sheets / n_ht, 2) if n_ht > 0 else None
 
     v_slice_gf = venue_gf
     v_slice_ga = venue_ga
@@ -2256,6 +2314,10 @@ def build_team_deep_profile(
     saves_pg = _avg_metric("own", "saves")
     blocked_shots_pg = _avg_metric("own", "blocked_shots")
     fouls_pg = _avg_metric("own", "fouls")
+    yellow_cards_pg = _avg_metric("own", "yellow_cards")
+    offsides_pg = _avg_metric("own", "offsides")
+    outsidebox_for_pg = _avg_metric("own", "outsidebox")
+    outsidebox_against_pg = _avg_metric("opp", "outsidebox")
 
     venue_stat_rows = [x for x in per_match_stats if x.get("is_venue")]
     venue_stat_matches = len(venue_stat_rows)
@@ -2567,6 +2629,54 @@ def build_team_deep_profile(
         st_rank = raw_st_rank
         st_total = raw_st_total
 
+    table_played = _si(eff_standings.get("played")) if st_rank else None
+    top_z_pts = _si(eff_standings.get("top_zone_min_pts")) if st_rank else None
+    dng_z_pts = _si(eff_standings.get("danger_zone_max_pts")) if st_rank else None
+    pts_to_top_zone = (top_z_pts - st_pts) if (st_pts is not None and top_z_pts is not None) else None
+    pts_above_danger_zone = (
+        (st_pts - dng_z_pts)
+        if (st_pts is not None and dng_z_pts is not None and not eff_table_is_intl)
+        else None
+    )
+
+    split_st_src = (
+        dom_standings
+        if (dom_standings.get("home_played") is not None and today_comp_cat in ("DOMESTIC_CUP", "CONTINENTAL"))
+        else eff_standings
+    )
+    season_played = _si(split_st_src.get("played"))
+    season_gf_tot = _si(split_st_src.get("gf"))
+    season_ga_tot = _si(split_st_src.get("ga"))
+    season_gf_pg = round(season_gf_tot / season_played, 2) if (season_played and season_played > 0 and season_gf_tot is not None) else None
+    season_ga_pg = round(season_ga_tot / season_played, 2) if (season_played and season_played > 0 and season_ga_tot is not None) else None
+
+    sv_pref = "home" if side == "home" else "away"
+    season_venue_played = _si(split_st_src.get(f"{sv_pref}_played"))
+    sv_w = _si(split_st_src.get(f"{sv_pref}_win"))
+    sv_d = _si(split_st_src.get(f"{sv_pref}_draw"))
+    sv_gf = _si(split_st_src.get(f"{sv_pref}_gf"))
+    sv_ga = _si(split_st_src.get(f"{sv_pref}_ga"))
+    if season_venue_played and season_venue_played > 0:
+        season_venue_gf_pg = round(sv_gf / season_venue_played, 2) if sv_gf is not None else None
+        season_venue_ga_pg = round(sv_ga / season_venue_played, 2) if sv_ga is not None else None
+        season_venue_ppg = (
+            round((sv_w * 3 + sv_d) / season_venue_played, 2)
+            if (sv_w is not None and sv_d is not None)
+            else None
+        )
+        season_venue_win_rate = round(sv_w / season_venue_played, 2) if sv_w is not None else None
+        season_venue_unbeaten_rate = (
+            round((sv_w + sv_d) / season_venue_played, 2)
+            if (sv_w is not None and sv_d is not None)
+            else None
+        )
+    else:
+        season_venue_gf_pg = None
+        season_venue_ga_pg = None
+        season_venue_ppg = None
+        season_venue_win_rate = None
+        season_venue_unbeaten_rate = None
+
     # 5) Parse Injuries & Confirmed XI first so real goalscorer `ace_name` can cross-check active/injured roster vs transferred players!
     inj_count = 0
     questionable_count = 0
@@ -2816,6 +2926,53 @@ def build_team_deep_profile(
     if ace_norm and ace_norm in missing_norms:
         ace_missing = True
 
+    core_pos_by_norm: Dict[str, str] = {}
+    core_frontline_norms: set[str] = set()
+    for cp in core_11_raw:
+        if not isinstance(cp, dict):
+            continue
+        cnm_n = _norm_player_name(cp.get("name"))
+        if not cnm_n:
+            continue
+        st_app = starter_appearances.get(cnm_n) or {}
+        sg_app = season_goals_by_norm.get(cnm_n) or {}
+        c_pos = str(cp.get("pos") or st_app.get("pos") or sg_app.get("pos") or "").strip().upper()[:1]
+        core_pos_by_norm[cnm_n] = c_pos
+        if c_pos == "F" or int(st_app.get("frontline_starts") or 0) > 0:
+            core_frontline_norms.add(cnm_n)
+
+    core_gk_norms = {k for k, v in core_pos_by_norm.items() if v == "G"}
+    core_def_norms = {k for k, v in core_pos_by_norm.items() if v == "D"}
+    gk_key_missing = bool(core_gk_norms & missing_norms)
+    def_key_missing_count = len(core_def_norms & missing_norms)
+    att_key_missing_count = len(core_frontline_norms & missing_norms)
+
+    distinct_scorers_recent = sum(1 for v in recent_goals_by_norm.values() if int(v.get("goals") or 0) >= 1)
+    if distinct_scorers_recent == 0 and season_goals_by_norm:
+        distinct_scorers_recent = sum(1 for v in season_goals_by_norm.values() if int(v.get("goals") or 0) >= 2)
+    ace_recent_goals = int((recent_goals_by_norm.get(ace_norm) or {}).get("goals") or 0) if ace_norm else 0
+    ace_season_goals = int((season_goals_by_norm.get(ace_norm) or {}).get("goals") or 0) if ace_norm else 0
+    tot_recent_tracked_g = sum(int(v.get("goals") or 0) for v in recent_goals_by_norm.values())
+    tot_season_tracked_g = sum(int(v.get("goals") or 0) for v in season_goals_by_norm.values())
+    if ace_norm and tot_recent_tracked_g >= 3 and ace_recent_goals > 0:
+        ace_goal_share: Optional[float] = round(ace_recent_goals / tot_recent_tracked_g, 2)
+    elif ace_norm and tot_season_tracked_g >= 4 and ace_season_goals > 0:
+        ace_goal_share = round(ace_season_goals / tot_season_tracked_g, 2)
+    else:
+        ace_goal_share = None
+
+    other_season_max_g = max(
+        [int(v.get("goals") or 0) for k, v in season_goals_by_norm.items() if k != ace_norm],
+        default=0,
+    )
+    one_man_scoring_dependency = bool(
+        ace_norm
+        and (
+            (tot_recent_tracked_g >= 4 and ace_recent_goals * 2 >= tot_recent_tracked_g and distinct_scorers_recent <= 3)
+            or (ace_season_goals >= 6 and other_season_max_g <= 2 and distinct_scorers_recent <= 3)
+        )
+    )
+
     rotation_count: Optional[int] = None
     raw_lineup_diff: Optional[int] = None
     heavy_rotation = False
@@ -2830,6 +2987,18 @@ def build_team_deep_profile(
         if ace_norm:
             ace_starting = ace_norm in starter_norms
             ace_missing = not ace_starting
+        if len(core_norms) >= 8:
+            valid_reg_pool = (core_norms | same_comp_norms) if (today_comp_cat in ("CONTINENTAL", "NATIONAL_TEAM") and same_comp_norms) else core_norms
+            if core_gk_norms and not ((core_gk_norms | (same_comp_norms & core_gk_norms)) & starter_norms):
+                gk_key_missing = True
+            def_key_missing_count = max(
+                def_key_missing_count,
+                len(core_def_norms - (starter_norms & valid_reg_pool)),
+            )
+            att_key_missing_count = max(
+                att_key_missing_count,
+                len(core_frontline_norms - (starter_norms & valid_reg_pool)),
+            )
 
         if len(last_match_xi_norms) >= 11:
             raw_lineup_diff = max(0, 11 - len(starter_norms & last_match_xi_norms))
@@ -2945,6 +3114,14 @@ def build_team_deep_profile(
         "vs_tough_sot_against_pg": vs_tough_sot_against_pg,
         "vs_tough_xg_for_pg": vs_tough_xg_for_pg,
         "vs_tough_xg_against_pg": vs_tough_xg_against_pg,
+        "ht_matches": n_ht,
+        "first_half_gf_pg": first_half_gf_pg,
+        "first_half_ga_pg": first_half_ga_pg,
+        "second_half_gf_pg": second_half_gf_pg,
+        "second_half_ga_pg": second_half_ga_pg,
+        "ht_clean_sheet_rate": ht_clean_sheet_rate,
+        "second_half_surge_cnt": second_half_surge_cnt,
+        "second_half_collapse_cnt": second_half_collapse_cnt,
         "venue_stat_matches": venue_stat_matches,
         "venue_sot_for_pg": venue_sot_for_pg,
         "venue_sot_against_pg": venue_sot_against_pg,
@@ -2989,6 +3166,10 @@ def build_team_deep_profile(
         "saves_pg": saves_pg,
         "blocked_shots_pg": blocked_shots_pg,
         "fouls_pg": fouls_pg,
+        "yellow_cards_pg": yellow_cards_pg,
+        "offsides_pg": offsides_pg,
+        "outsidebox_for_pg": outsidebox_for_pg,
+        "outsidebox_against_pg": outsidebox_against_pg,
         "red_cards_recent": red_cards_recent,
         "sot_trend_delta": sot_trend_delta,
         "conversion_rate": conversion_rate,
@@ -3025,12 +3206,32 @@ def build_team_deep_profile(
         "total_teams": st_total if st_rank else None,
         "points": st_pts,
         "goals_diff": st_gd,
+        "table_played": table_played,
+        "pts_to_top_zone": pts_to_top_zone,
+        "pts_above_danger_zone": pts_above_danger_zone,
+        "season_played": season_played,
+        "season_gf_pg": season_gf_pg,
+        "season_ga_pg": season_ga_pg,
+        "season_venue_played": season_venue_played,
+        "season_venue_gf_pg": season_venue_gf_pg,
+        "season_venue_ga_pg": season_venue_ga_pg,
+        "season_venue_ppg": season_venue_ppg,
+        "season_venue_win_rate": season_venue_win_rate,
+        "season_venue_unbeaten_rate": season_venue_unbeaten_rate,
         "motivation": motivation,
         "injuries_count": inj_count,
         "questionable_count": questionable_count,
         "key_injuries_count": key_injuries_count,
+        "gk_key_missing": gk_key_missing,
+        "def_key_missing_count": def_key_missing_count,
+        "att_key_missing_count": att_key_missing_count,
         "ace_name": ace_name or None,
         "ace_missing": ace_missing,
+        "ace_recent_goals": ace_recent_goals,
+        "ace_season_goals": ace_season_goals,
+        "ace_goal_share": ace_goal_share,
+        "distinct_scorers_recent": distinct_scorers_recent,
+        "one_man_scoring_dependency": one_man_scoring_dependency,
         "missing_names": missing_names[:8],
         "questionable_names": questionable_names[:6],
         "core_11_ready": len(core_norms) >= 8,
@@ -3074,7 +3275,7 @@ def _resolve_standings_pair(
                 continue
             # Upgrade legacy cached standings rows that lack `top_zone_min_pts` if raw request cache is available
             sample_v = next((v for v in cached_map.values() if isinstance(v, dict)), None)
-            if sample_v and "top_cutoff_rank" in sample_v:
+            if sample_v and "top_cutoff_rank" in sample_v and "home_played" in sample_v:
                 table_map = cached_map
                 break
             raw_check = store.get_request_cached("/standings", {"league": lid, "season": s_try})
@@ -3150,12 +3351,34 @@ def _resolve_standings_pair(
                         rk = _si(r.get("rank"))
                         if t_id and rk:
                             all_blk = r.get("all") if isinstance(r.get("all"), dict) else {}
+                            all_gls = all_blk.get("goals") if isinstance(all_blk.get("goals"), dict) else {}
+                            hm_blk = r.get("home") if isinstance(r.get("home"), dict) else {}
+                            hm_gls = hm_blk.get("goals") if isinstance(hm_blk.get("goals"), dict) else {}
+                            aw_blk = r.get("away") if isinstance(r.get("away"), dict) else {}
+                            aw_gls = aw_blk.get("goals") if isinstance(aw_blk.get("goals"), dict) else {}
                             parsed_map[str(t_id)] = {
                                 "rank": rk,
                                 "total_teams": tot_t,
                                 "points": _si(r.get("points")),
                                 "goals_diff": _si(r.get("goalsDiff")),
                                 "played": _si(all_blk.get("played")),
+                                "win": _si(all_blk.get("win")),
+                                "draw": _si(all_blk.get("draw")),
+                                "lose": _si(all_blk.get("lose")),
+                                "gf": _si(all_gls.get("for")),
+                                "ga": _si(all_gls.get("against")),
+                                "home_played": _si(hm_blk.get("played")),
+                                "home_win": _si(hm_blk.get("win")),
+                                "home_draw": _si(hm_blk.get("draw")),
+                                "home_lose": _si(hm_blk.get("lose")),
+                                "home_gf": _si(hm_gls.get("for")),
+                                "home_ga": _si(hm_gls.get("against")),
+                                "away_played": _si(aw_blk.get("played")),
+                                "away_win": _si(aw_blk.get("win")),
+                                "away_draw": _si(aw_blk.get("draw")),
+                                "away_lose": _si(aw_blk.get("lose")),
+                                "away_gf": _si(aw_gls.get("for")),
+                                "away_ga": _si(aw_gls.get("against")),
                                 "description": str(r.get("description") or ""),
                                 "form": str(r.get("form") or ""),
                                 "league_id": lid,
@@ -3522,13 +3745,29 @@ def _extract_h2h_summary(
         norm_h2h = _normalize_recent_fixture_list(raw_rows, before_ts=kickoff_ts)[:10]
         if norm_h2h:
             hw = dr = aw = h_2p = a_2p = btts = tot_g = 0
+            rec_tot = rec_hw = rec_dr = rec_aw = 0
+            sv_tot = sv_hw = sv_dr = sv_aw = 0
+            u25_cnt = o25_cnt = cs_h_cnt = cs_a_cnt = 0
+            ref_h2h_ts = kickoff_ts or time.time()
+
             for m in norm_h2h:
                 hg, ag = m["home_goals"], m["away_goals"]
-                cur_h_g = hg if m["home_id"] == hid else ag
-                cur_a_g = ag if m["home_id"] == hid else hg
-                tot_g += cur_h_g + cur_a_g
+                is_same_host = bool(m["home_id"] == hid)
+                cur_h_g = hg if is_same_host else ag
+                cur_a_g = ag if is_same_host else hg
+                m_tot_g = cur_h_g + cur_a_g
+                tot_g += m_tot_g
+                if m_tot_g <= 2:
+                    u25_cnt += 1
+                else:
+                    o25_cnt += 1
+                if cur_a_g == 0:
+                    cs_h_cnt += 1
+                if cur_h_g == 0:
+                    cs_a_cnt += 1
                 if cur_h_g > 0 and cur_a_g > 0:
                     btts += 1
+
                 if cur_h_g > cur_a_g:
                     hw += 1
                     if cur_h_g - cur_a_g >= 2:
@@ -3539,6 +3778,26 @@ def _extract_h2h_summary(
                         a_2p += 1
                 else:
                     dr += 1
+
+                m_ts = float(m.get("timestamp") or 0.0)
+                if m_ts <= 0.0 or (ref_h2h_ts - m_ts) <= 1280.0 * 86400.0:
+                    rec_tot += 1
+                    if cur_h_g > cur_a_g:
+                        rec_hw += 1
+                    elif cur_a_g > cur_h_g:
+                        rec_aw += 1
+                    else:
+                        rec_dr += 1
+
+                if is_same_host:
+                    sv_tot += 1
+                    if cur_h_g > cur_a_g:
+                        sv_hw += 1
+                    elif cur_a_g > cur_h_g:
+                        sv_aw += 1
+                    else:
+                        sv_dr += 1
+
             last_m = norm_h2h[0]
             lh_g = last_m["home_goals"] if last_m["home_id"] == hid else last_m["away_goals"]
             la_g = last_m["away_goals"] if last_m["home_id"] == hid else last_m["home_goals"]
@@ -3552,8 +3811,20 @@ def _extract_h2h_summary(
                 "away_wins": aw,
                 "home_2plus_wins": h_2p,
                 "away_2plus_wins": a_2p,
+                "recent_total": rec_tot,
+                "recent_home_wins": rec_hw,
+                "recent_draws": rec_dr,
+                "recent_away_wins": rec_aw,
+                "same_venue_total": sv_tot,
+                "same_venue_home_wins": sv_hw,
+                "same_venue_draws": sv_dr,
+                "same_venue_away_wins": sv_aw,
                 "avg_goals": round(tot_g / n, 2),
                 "btts_rate": round(btts / n, 2),
+                "under25_rate": round(u25_cnt / n, 2),
+                "over25_rate": round(o25_cnt / n, 2),
+                "home_clean_sheet_rate": round(cs_h_cnt / n, 2),
+                "away_clean_sheet_rate": round(cs_a_cnt / n, 2),
                 "last_score_for_current_pair": f"{lh_g}:{la_g}",
                 "days_since_last_h2h": days_ago,
                 "immediate_rematch": bool(days_ago is not None and 0 < days_ago <= 14.0),
