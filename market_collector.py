@@ -113,15 +113,15 @@ def parse_kst_timestamp(raw_time: Any, *, now_dt: Optional[datetime] = None) -> 
 
 
 def parse_betman_sales_deadline(raw_time: Any, *, now_dt: Optional[datetime] = None) -> Optional[datetime]:
-    """Return Betman's official sales deadline in KST (23:00 night close for 23:00~08:00 kickoffs)."""
+    """Return Betman's official sales deadline in KST (10m before daytime kickoff; 22:00 night close for 22:00~08:10 kickoffs)."""
     ko = parse_kst_kickoff(raw_time, now_dt=now_dt)
     if ko is None:
         return None
-    if ko.hour < 8 or (ko.hour == 8 and ko.minute == 0):
-        return (ko - timedelta(days=1)).replace(hour=23, minute=0, second=0, microsecond=0)
-    if ko.hour == 23:
-        return ko.replace(hour=23, minute=0, second=0, microsecond=0)
-    return ko
+    if ko.hour < 8 or (ko.hour == 8 and ko.minute <= 10):
+        return (ko - timedelta(days=1)).replace(hour=22, minute=0, second=0, microsecond=0)
+    if ko.hour > 22 or (ko.hour == 22 and ko.minute > 0):
+        return ko.replace(hour=22, minute=0, second=0, microsecond=0)
+    return ko - timedelta(minutes=10)
 
 
 def is_match_upcoming_or_inplay(
@@ -200,6 +200,7 @@ _AUX_LINE_SKIP_RE = re.compile(
 _ODD_EVEN_CELL_TOKEN_RE = re.compile(r"(?:^|\s)(?:홀|짝|SUM|홀짝)(?:\s|$)", re.IGNORECASE)
 _CANCELLED_STATUS_TAG_RE = re.compile(r"경기취소|발매취소|경기연기|적중특례|취소|연기", re.IGNORECASE)
 _BLOCKED_STATUS_TAG_RE = re.compile(r"발매차단|발매중지|판매중지|발매전", re.IGNORECASE)
+_CLOSED_OR_LIVE_STATUS_TAG_RE = re.compile(r"발매마감|마감|경기중|진행중|전반|후반|경기종료|종료|결과", re.IGNORECASE)
 
 
 def _extract_official_opening_odds(ul: str) -> Dict[str, float]:
@@ -333,7 +334,7 @@ def _dedupe_handicap_by_source_id(
         if len(group) == 1:
             chosen_line_for_sid[sid] = float(group[0]["line"])
             continue
-        if odd_h is not None and odd_a is not None and abs(odd_h - odd_a) > 0.05:
+        if odd_h is not None and odd_a is not None and abs(odd_h - odd_a) > 1e-6:
             want_positive_home_line = bool(odd_h > odd_a)
             aligned = [g for g in group if (float(g["line"]) > 0.0) == want_positive_home_line]
             pick = aligned[-1] if aligned else group[-1]
@@ -406,7 +407,16 @@ def _sync_primary_summary_fields(rec: Dict[str, Any]) -> Dict[str, Any]:
         ])
     rec["handicap_markets"] = h_list
     if h_list:
-        prim_h = h_list[0]
+        if rec.get("sport") == "basketball" and len(h_list) > 1:
+            prim_h = sorted(
+                h_list,
+                key=lambda hm: (
+                    abs((_valid_odd(hm.get("home")) or 9.9) - (_valid_odd(hm.get("away")) or 9.9)),
+                    abs(float(hm["line"])),
+                ),
+            )[0]
+        else:
+            prim_h = h_list[0]
         rec["handi_base"] = prim_h["line"]
         rec["handi_h"] = prim_h["home"]
         rec["handi_d"] = prim_h["draw"]
@@ -519,7 +529,7 @@ def parse_wisetoto_proto_html(
     all_uls = re.findall(r"<ul[^>]*>[\s\S]*?</ul>", html_text)
     sc_uls = [u for u in all_uls if re.search(r'class=["\'][^"\']*\ba3\s+sc\b', u)]
     round_has_live_rs = any("rs(" in u for u in sc_uls)
-    in_betman_daytime_sale = not (ref_now.hour >= 23 or ref_now.hour < 8)
+    in_betman_daytime_sale = bool(8 <= ref_now.hour < 22)
     raw_months = [
         int(m.group(1))
         for m in (re.search(r'"a2"[^>]*>\s*(\d{1,2})[.\-/]\d{1,2}', u) for u in all_uls)
@@ -589,11 +599,20 @@ def parse_wisetoto_proto_html(
         )
         status_tag_str = " ".join(html.unescape(x).strip() for x in tag_txts if x).strip()
         is_cancelled_row = bool(_CANCELLED_STATUS_TAG_RE.search(status_tag_str))
+        explicit_blocked_tag = bool(_BLOCKED_STATUS_TAG_RE.search(status_tag_str))
+        explicit_closed_or_live_tag = bool(_CLOSED_OR_LIVE_STATUS_TAG_RE.search(status_tag_str))
         is_blocked_row = bool(
-            _BLOCKED_STATUS_TAG_RE.search(status_tag_str)
-            or (not has_any_rs and round_has_live_rs and in_betman_daytime_sale and is_pre_deadline_row)
+            explicit_blocked_tag
+            or (
+                not has_any_rs
+                and not explicit_closed_or_live_tag
+                and round_has_live_rs
+                and in_betman_daytime_sale
+                and is_pre_deadline_row
+            )
         )
 
+        dl_label = (dl_dt.strftime("%H:%M") + " 마감") if dl_dt is not None else ((dt.split()[-1] + " 마감") if dt else "")
         gk = (hi[2], hn, an)
         if gk not in gm:
             gm[gk] = {
@@ -602,13 +621,14 @@ def parse_wisetoto_proto_html(
                 "league": lgs,
                 "time": dt,
                 "match_time": dt,
-                "deadline_time": (dt.split()[-1] + " 마감") if dt else "",
+                "deadline_time": dl_label,
                 "home": hn,
                 "away": an,
                 "handicap_markets": [],
                 "totals_markets": [],
                 "_blocked_market_ids": [],
                 "_sale_blocked_1x2": False,
+                "_explicit_blocked_1x2": False,
                 "_match_cancelled": False,
             }
             order_keys.append(gk)
@@ -630,6 +650,8 @@ def parse_wisetoto_proto_html(
                     rec["_match_cancelled"] = True
                 else:
                     rec["_sale_blocked_1x2"] = True
+                    if explicit_blocked_tag:
+                        rec["_explicit_blocked_1x2"] = True
             continue
 
         closed_cells: Dict[str, float] = {}
@@ -750,10 +772,10 @@ def parse_wisetoto_proto_html(
                         "over": uo,
                         "odds_source": "betman",
                     }
-                    if official_open.get("u"):
-                        tm_entry["opening_under"] = official_open["u"]
-                    if official_open.get("o"):
-                        tm_entry["opening_over"] = official_open["o"]
+                    if official_open.get("u") or official_open.get("w"):
+                        tm_entry["opening_under"] = official_open.get("u") or official_open.get("w")
+                    if official_open.get("o") or official_open.get("l"):
+                        tm_entry["opening_over"] = official_open.get("o") or official_open.get("l")
                     rec["totals_markets"].append(tm_entry)
 
     results: List[Dict[str, Any]] = []
@@ -941,7 +963,7 @@ def fetch_toto14(session: Optional[requests.Session] = None) -> Tuple[Optional[D
 # 3. Non-Destructive Market Merger (Preserves In-Play Odds, Drops Finished Matches)
 # ---------------------------------------------------------------------------
 def _strip_transient_scrape_keys(rec: Dict[str, Any]) -> Dict[str, Any]:
-    for tk in ("_blocked_market_ids", "_sale_blocked_1x2", "_match_cancelled"):
+    for tk in ("_blocked_market_ids", "_sale_blocked_1x2", "_explicit_blocked_1x2", "_match_cancelled"):
         rec.pop(tk, None)
     return rec
 
@@ -970,31 +992,41 @@ def _merge_single_proto_match(
     pre_deadline = bool(dl_dt is not None and ref_now < dl_dt - timedelta(minutes=5))
     blocked_ids = {str(x).strip() for x in (fresh.get("_blocked_market_ids") or []) if str(x).strip()}
     sale_blocked_1x2 = bool(fresh.get("_sale_blocked_1x2"))
+    explicit_blocked_1x2 = bool(fresh.get("_explicit_blocked_1x2"))
+    active_1x2_block = bool(sale_blocked_1x2 and (pre_deadline or explicit_blocked_1x2))
 
     if isinstance(fresh.get("w5l_market"), dict) and any(fresh["w5l_market"].get(k) for k in ("home", "five", "away")):
         prev_w5l = clean_prev.get("w5l_market") if isinstance(clean_prev.get("w5l_market"), dict) else {}
         w5l_merged = dict(prev_w5l)
         w5l_merged.update({k: v for k, v in fresh["w5l_market"].items() if v is not None})
         for sk, ok in (("home", "opening_home"), ("five", "opening_five"), ("away", "opening_away")):
-            op_v = _valid_odd(prev_w5l.get(ok)) or _valid_odd(prev_w5l.get(sk)) or _valid_odd(fresh["w5l_market"].get(sk))
+            op_v = (
+                _valid_odd(fresh["w5l_market"].get(ok))
+                or _valid_odd(prev_w5l.get(ok))
+                or _valid_odd(prev_w5l.get(sk))
+                or _valid_odd(fresh["w5l_market"].get(sk))
+            )
             if op_v is not None:
                 w5l_merged[ok] = op_v
         merged["w5l_market"] = w5l_merged
 
     for k_cur, k_open in (("odd_h", "opening_odd_h"), ("odd_d", "opening_odd_d"), ("odd_a", "opening_odd_a")):
         p_cur = _valid_odd(clean_prev.get(k_cur))
+        f_open = _valid_odd(fresh.get(k_open))
         p_open = _valid_odd(clean_prev.get(k_open)) or p_cur
         f_cur = _valid_odd(fresh.get(k_cur))
-        if p_open is not None:
+        if f_open is not None:
+            merged[k_open] = f_open
+        elif p_open is not None:
             merged[k_open] = p_open
         elif f_cur is not None:
             merged[k_open] = f_cur
-        if sale_blocked_1x2 and pre_deadline:
+        if active_1x2_block:
             merged[k_cur] = None
         else:
             merged[k_cur] = f_cur if f_cur is not None else p_cur
 
-    if sale_blocked_1x2 and pre_deadline:
+    if active_1x2_block:
         merged["sale_blocked"] = True
     else:
         merged.pop("sale_blocked", None)
@@ -1041,10 +1073,15 @@ def _merge_single_proto_match(
             "odds_source": str(fm.get("odds_source") or (pm.get("odds_source") if same_line else None) or "betman"),
         }
         for side_k, op_k in (("home", "opening_home"), ("draw", "opening_draw"), ("away", "opening_away")):
-            if same_line:
-                op_val = _valid_odd(pm.get(op_k)) or _valid_odd(pm.get(side_k)) or _valid_odd(fm.get(op_k)) or _valid_odd(fm.get(side_k))
+            fm_op = _valid_odd(fm.get(op_k))
+            fm_cur = _valid_odd(fm.get(side_k))
+            has_distinct_official_open = bool(fm_op is not None and fm_cur is not None and abs(fm_op - fm_cur) > 1e-6)
+            if has_distinct_official_open:
+                op_val = fm_op
+            elif same_line:
+                op_val = _valid_odd(pm.get(op_k)) or _valid_odd(pm.get(side_k)) or fm_op or fm_cur
             else:
-                op_val = _valid_odd(fm.get(op_k)) or _valid_odd(fm.get(side_k))
+                op_val = fm_op or fm_cur
             if op_val is not None and not (is_frac and side_k == "draw"):
                 hm_out[op_k] = op_val
         if hm_out["home"] or hm_out["away"]:
@@ -1092,10 +1129,15 @@ def _merge_single_proto_match(
             "odds_source": str(ft.get("odds_source") or (pt.get("odds_source") if same_line else None) or "betman"),
         }
         for side_k, op_k in (("under", "opening_under"), ("over", "opening_over")):
-            if same_line:
-                op_val = _valid_odd(pt.get(op_k)) or _valid_odd(pt.get(side_k)) or _valid_odd(ft.get(op_k)) or _valid_odd(ft.get(side_k))
+            ft_op = _valid_odd(ft.get(op_k))
+            ft_cur = _valid_odd(ft.get(side_k))
+            has_distinct_official_open = bool(ft_op is not None and ft_cur is not None and abs(ft_op - ft_cur) > 1e-6)
+            if has_distinct_official_open:
+                op_val = ft_op
+            elif same_line:
+                op_val = _valid_odd(pt.get(op_k)) or _valid_odd(pt.get(side_k)) or ft_op or ft_cur
             else:
-                op_val = _valid_odd(ft.get(op_k)) or _valid_odd(ft.get(side_k))
+                op_val = ft_op or ft_cur
             if op_val is not None:
                 tm_out[op_k] = op_val
         if tm_out["under"] or tm_out["over"]:
@@ -1174,10 +1216,27 @@ def merge_proto_preserving_odds(
         fid_s = str(fr.get("id") or "")
         if fr.get("_match_cancelled"):
             used_sigs.add(sig)
-            if fid_s:
-                used_ids.add(fid_s)
+            if fid_s and fid_s in prev_by_id:
+                pr_c = prev_by_id[fid_s]
+                if (
+                    normalize_alias_key(pr_c.get("home")) == normalize_alias_key(fr.get("home"))
+                    and normalize_alias_key(pr_c.get("away")) == normalize_alias_key(fr.get("away"))
+                ):
+                    used_ids.add(fid_s)
+                    used_sigs.add(canonical_match_signature(pr_c))
             continue
-        prev_match = prev_by_sig.get(sig) or (prev_by_id.get(fid_s) if fid_s else None)
+        prev_match = prev_by_sig.get(sig)
+        if prev_match is None and fid_s and fid_s in prev_by_id:
+            cand_prev = prev_by_id[fid_s]
+            # Strict Same-Fixture Guard: NEVER merge across different teams sharing the same 3-digit game number across rounds!
+            if (
+                normalize_alias_key(cand_prev.get("home")) == normalize_alias_key(fr.get("home"))
+                and normalize_alias_key(cand_prev.get("away")) == normalize_alias_key(fr.get("away"))
+            ):
+                ko_f = parse_kst_kickoff(fr.get("match_time") or fr.get("time"), now_dt=ref_now)
+                ko_p = parse_kst_kickoff(cand_prev.get("match_time") or cand_prev.get("time"), now_dt=ref_now)
+                if ko_f is None or ko_p is None or abs((ko_f - ko_p).total_seconds()) <= 36 * 3600:
+                    prev_match = cand_prev
         if prev_match is not None:
             item = _merge_single_proto_match(fr, prev_match, now_dt=ref_now)
         else:
@@ -1212,10 +1271,10 @@ def merge_proto_preserving_odds(
 
 
 # ---------------------------------------------------------------------------
-# 4. De-Vigging, Candidate Option Builder & Betman Board Design-Intent Decoder
+# 4. De-Vigging, Candidate Option Builder & Pure Structural Board Intent Decoder
 # ---------------------------------------------------------------------------
 def devig_probabilities(odds: Sequence[Optional[float]]) -> Tuple[List[float], float]:
-    """Remove Betman bookmaker vig to obtain true implied market shares + payout rate."""
+    """Remove Betman bookmaker vig to obtain relative market shares + payout rate."""
     valid_inv = [(1.0 / o) if (o is not None and o > 1.0) else 0.0 for o in odds]
     sum_inv = sum(valid_inv)
     if sum_inv <= 1e-9:
@@ -1232,8 +1291,26 @@ def _format_line_str(line_val: float, *, signed: bool) -> str:
     return f"{int(round(line_val))}" if is_int else f"{line_val:.1f}"
 
 
+def _detect_directional_move(
+    cur_odd: float,
+    open_odd: float,
+    cur_share: float,
+    open_share: float,
+) -> Tuple[bool, bool]:
+    """Detect genuine Betman price cut (`steam_drop`) vs upward drift (`reverse_rise`) structurally without magic % cutoffs."""
+    is_steam = bool(
+        cur_odd < open_odd - 1e-6
+        and (open_share <= 0.0 or cur_share >= open_share - 1e-6)
+    )
+    is_reverse = bool(
+        cur_odd > open_odd + 1e-6
+        and (open_share <= 0.0 or cur_share <= open_share + 1e-6)
+    )
+    return is_steam, is_reverse
+
+
 def build_offered_options(bm: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Convert ALL Betman markets (1X2, ±1/±2/±3.5 handicaps, multi-line U/O) into candidate options."""
+    """Convert ALL Betman markets (1X2, ±1/±2/±3.5 handicaps, multi-line U/O) into candidate options (ZERO market suppression)."""
     if isinstance(bm, dict) and bm.get("sale_blocked"):
         return []
     rec = _sync_primary_summary_fields(dict(bm or {}))
@@ -1241,17 +1318,23 @@ def build_offered_options(bm: Dict[str, Any]) -> List[Dict[str, Any]]:
     seen: set[Tuple[str, str, Optional[float]]] = set()
 
     oh, od, oa = _valid_odd(rec.get("odd_h")), _valid_odd(rec.get("odd_d")), _valid_odd(rec.get("odd_a"))
+    op_oh = _valid_odd(rec.get("opening_odd_h")) or oh
+    op_od = _valid_odd(rec.get("opening_odd_d")) or od
+    op_oa = _valid_odd(rec.get("opening_odd_a")) or oa
     p_1x2, pay_1x2 = devig_probabilities([oh, od, oa])
-    for idx, (side, lbl, cur_o, op_k) in enumerate((
-        ("home", "일반 승", oh, "opening_odd_h"),
-        ("draw", "일반 무", od, "opening_odd_d"),
-        ("away", "일반 패", oa, "opening_odd_a"),
+    p_1x2_open, _ = devig_probabilities([op_oh, op_od, op_oa])
+
+    for idx, (side, lbl, cur_o, op_o) in enumerate((
+        ("home", "일반 승", oh, op_oh),
+        ("draw", "일반 무", od, op_od),
+        ("away", "일반 패", oa, op_oa),
     )):
         if cur_o is None:
             continue
         seen.add(("1x2", side, None))
-        op_o = _valid_odd(rec.get(op_k)) or cur_o
-        drift = round(cur_o - op_o, 3)
+        eff_op = op_o or cur_o
+        drift = round(cur_o - eff_op, 3)
+        st_drop, rv_rise = _detect_directional_move(cur_o, eff_op, p_1x2[idx], p_1x2_open[idx])
         options.append({
             "option_id": f"1x2_{side}",
             "source_candidate_index": len(options),
@@ -1263,10 +1346,10 @@ def build_offered_options(bm: Dict[str, Any]) -> List[Dict[str, Any]]:
             "raw_pick": lbl,
             "decimal_odds": cur_o,
             "observed_decimal_price": cur_o,
-            "opening_odds": op_o,
+            "opening_odds": eff_op,
             "odds_drift": drift,
-            "betman_steam_drop": bool(drift <= -max(0.04, round(op_o * 0.025, 3))),
-            "betman_reverse_rise": bool(drift >= max(0.06, round(op_o * 0.035, 3))),
+            "betman_steam_drop": st_drop,
+            "betman_reverse_rise": rv_rise,
             "betman_fair_prob": p_1x2[idx],
             "payout_rate": pay_1x2,
             "source_product": {"market_key": "1x2", "selection_side": side, "raw_pick": lbl},
@@ -1276,23 +1359,30 @@ def build_offered_options(bm: Dict[str, Any]) -> List[Dict[str, Any]]:
         ln = float(hm["line"])
         l_str = _format_line_str(ln, signed=True)
         hh, hd, ha = _valid_odd(hm.get("home")), _valid_odd(hm.get("draw")), _valid_odd(hm.get("away"))
+        op_hh = _valid_odd(hm.get("opening_home")) or hh
+        op_hd = _valid_odd(hm.get("opening_draw")) or hd
+        op_ha = _valid_odd(hm.get("opening_away")) or ha
         is_2way = bool(hm.get("is_two_way") or abs(ln - round(ln)) > 1e-9 or hd is None)
         if is_2way:
             p_2w, pay_h = devig_probabilities([hh, ha])
+            p_2w_op, _ = devig_probabilities([op_hh, op_ha])
             probs_h = [p_2w[0], 0.0, p_2w[1]]
+            probs_h_op = [p_2w_op[0], 0.0, p_2w_op[1]]
         else:
             probs_h, pay_h = devig_probabilities([hh, hd, ha])
+            probs_h_op, _ = devig_probabilities([op_hh, op_hd, op_ha])
 
-        for idx, (side, stxt, cur_o, op_k) in enumerate((
-            ("home", "핸디승", hh, "opening_home"),
-            ("draw", "핸디무", None if is_2way else hd, "opening_draw"),
-            ("away", "핸디패", ha, "opening_away"),
+        for idx, (side, stxt, cur_o, op_o) in enumerate((
+            ("home", "핸디승", hh, op_hh),
+            ("draw", "핸디무", None if is_2way else hd, None if is_2way else op_hd),
+            ("away", "핸디패", ha, op_ha),
         )):
             if cur_o is None or ("handicap", side, ln) in seen:
                 continue
             seen.add(("handicap", side, ln))
-            op_o = _valid_odd(hm.get(op_k)) or cur_o
-            drift = round(cur_o - op_o, 3)
+            eff_op = op_o or cur_o
+            drift = round(cur_o - eff_op, 3)
+            st_drop, rv_rise = _detect_directional_move(cur_o, eff_op, probs_h[idx], probs_h_op[idx])
             lbl = f"홈 {l_str} {stxt}"
             options.append({
                 "option_id": f"hcap_{l_str}_{side}",
@@ -1305,10 +1395,10 @@ def build_offered_options(bm: Dict[str, Any]) -> List[Dict[str, Any]]:
                 "raw_pick": lbl,
                 "decimal_odds": cur_o,
                 "observed_decimal_price": cur_o,
-                "opening_odds": op_o,
+                "opening_odds": eff_op,
                 "odds_drift": drift,
-                "betman_steam_drop": bool(drift <= -max(0.04, round(op_o * 0.025, 3))),
-                "betman_reverse_rise": bool(drift >= max(0.06, round(op_o * 0.035, 3))),
+                "betman_steam_drop": st_drop,
+                "betman_reverse_rise": rv_rise,
                 "betman_fair_prob": probs_h[idx],
                 "payout_rate": pay_h,
                 "source_market_id": hm.get("source_market_id"),
@@ -1325,16 +1415,20 @@ def build_offered_options(bm: Dict[str, Any]) -> List[Dict[str, Any]]:
         ln = float(tm["line"])
         l_str = _format_line_str(ln, signed=False)
         uu, uo = _valid_odd(tm.get("under")), _valid_odd(tm.get("over"))
+        op_uu = _valid_odd(tm.get("opening_under")) or uu
+        op_uo = _valid_odd(tm.get("opening_over")) or uo
         probs_t, pay_t = devig_probabilities([uu, uo])
-        for idx, (side, stxt, cur_o, op_k) in enumerate((
-            ("under", "언더", uu, "opening_under"),
-            ("over", "오버", uo, "opening_over"),
+        probs_t_op, _ = devig_probabilities([op_uu, op_uo])
+        for idx, (side, stxt, cur_o, op_o) in enumerate((
+            ("under", "언더", uu, op_uu),
+            ("over", "오버", uo, op_uo),
         )):
             if cur_o is None or ("totals", side, ln) in seen:
                 continue
             seen.add(("totals", side, ln))
-            op_o = _valid_odd(tm.get(op_k)) or cur_o
-            drift = round(cur_o - op_o, 3)
+            eff_op = op_o or cur_o
+            drift = round(cur_o - eff_op, 3)
+            st_drop, rv_rise = _detect_directional_move(cur_o, eff_op, probs_t[idx], probs_t_op[idx])
             lbl = f"{l_str} {stxt}"
             options.append({
                 "option_id": f"tot_{l_str}_{side}",
@@ -1347,10 +1441,10 @@ def build_offered_options(bm: Dict[str, Any]) -> List[Dict[str, Any]]:
                 "raw_pick": lbl,
                 "decimal_odds": cur_o,
                 "observed_decimal_price": cur_o,
-                "opening_odds": op_o,
+                "opening_odds": eff_op,
                 "odds_drift": drift,
-                "betman_steam_drop": bool(drift <= -max(0.04, round(op_o * 0.025, 3))),
-                "betman_reverse_rise": bool(drift >= max(0.06, round(op_o * 0.035, 3))),
+                "betman_steam_drop": st_drop,
+                "betman_reverse_rise": rv_rise,
                 "betman_fair_prob": probs_t[idx],
                 "payout_rate": pay_t,
                 "source_market_id": tm.get("source_market_id"),
@@ -1366,7 +1460,7 @@ def build_offered_options(bm: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 
 def analyze_betman_board(bm: Dict[str, Any]) -> Dict[str, Any]:
-    """Decode WHY Betman opened specific handicap & totals lines (Market Structure Intelligence)."""
+    """Decode Betman's handicap & totals design intent purely from intra-board option polarity (ZERO magic odds constants)."""
     opts = build_offered_options(bm)
     odds_1x2: Dict[str, float] = {}
     fair_1x2: Dict[str, float] = {}
@@ -1408,66 +1502,125 @@ def analyze_betman_board(bm: Dict[str, Any]) -> Dict[str, Any]:
     has_fractional_hcap = any(abs(x - round(x)) > 1e-9 for x in h_lines)
 
     oh = odds_1x2.get("home", 0.0)
+    od_draw = odds_1x2.get("draw", 0.0)
     oa = odds_1x2.get("away", 0.0)
     oh_s = f"{oh:.2f}" if oh > 1.0 else "-"
     oa_s = f"{oa:.2f}" if oa > 1.0 else "-"
 
-    h1_slot = hcap_by_line.get(-1.0) or hcap_by_line.get(-1.5) or {}
-    h1_away_odd = h1_slot.get("odds", {}).get("away", 0.0)
-    h1_home_odd = h1_slot.get("odds", {}).get("home", 0.0)
-    h1_draw_odd = (hcap_by_line.get(-1.0) or {}).get("odds", {}).get("draw", 0.0)
-    h2_home_odd = (hcap_by_line.get(-2.0) or hcap_by_line.get(-2.5) or {}).get("odds", {}).get("home", 99.0)
+    fav_side_1x2 = "home" if (oh > 1.0 and oa > 1.0 and oh < oa) else ("away" if (oh > 1.0 and oa > 1.0 and oa < oh) else "neutral")
+    fav_odd_1x2 = min(oh, oa) if (oh > 1.0 and oa > 1.0) else (oh or oa or 0.0)
+    dog_odd_1x2 = max(oh, oa) if (oh > 1.0 and oa > 1.0) else 0.0
+    odds_gap_1x2 = round(abs(oa - oh), 3) if (oh > 1.0 and oa > 1.0) else 0.0
 
-    p1_slot = hcap_by_line.get(1.0) or hcap_by_line.get(1.5) or {}
+    # Pure 3-way 1X2 geometric toss-up check (ZERO arbitrary `0.55` / `2.05` cutoffs):
+    # Both teams cluster closer to each other (`dog - fav`) than the underdog sits from the Draw (`|draw - dog|`),
+    # AND the 1X2 leader does not outweigh Draw + Opponent combined (`1/fav <= 1/draw + 1/dog`)!
+    if oh > 1.0 and od_draw > 1.0 and oa > 1.0:
+        is_tight_1x2_balance = bool(
+            (1.0 / fav_odd_1x2) <= ((1.0 / od_draw) + (1.0 / dog_odd_1x2))
+            and (dog_odd_1x2 <= od_draw or od_draw <= fav_odd_1x2)
+            and (dog_odd_1x2 - fav_odd_1x2) <= abs(od_draw - dog_odd_1x2)
+        )
+    elif oh > 1.0 and oa > 1.0:
+        is_tight_1x2_balance = bool(abs(oh - oa) <= 1e-6)
+    else:
+        is_tight_1x2_balance = False
+
+    # Inspect `-0.5 / -1.0 / -1.5` and `+0.5 / +1.0 / +1.5` plus `-2 / +2` handicap polarities symmetrically
+    h1_slot = hcap_by_line.get(-1.0) or hcap_by_line.get(-0.5) or hcap_by_line.get(-1.5) or {}
+    h1_home_odd = h1_slot.get("odds", {}).get("home", 0.0)
+    h1_away_odd = h1_slot.get("odds", {}).get("away", 0.0)
+    h1_draw_odd = (hcap_by_line.get(-1.0) or {}).get("odds", {}).get("draw", 0.0)
+
+    h2_slot = hcap_by_line.get(-2.0) or hcap_by_line.get(-2.5) or {}
+    h2_home_odd = h2_slot.get("odds", {}).get("home", 0.0)
+    h2_away_odd = h2_slot.get("odds", {}).get("away", 0.0)
+
+    p1_slot = hcap_by_line.get(1.0) or hcap_by_line.get(0.5) or hcap_by_line.get(1.5) or {}
     p1_home_odd = p1_slot.get("odds", {}).get("home", 0.0)
     p1_away_odd = p1_slot.get("odds", {}).get("away", 0.0)
     p1_draw_odd = (hcap_by_line.get(1.0) or {}).get("odds", {}).get("draw", 0.0)
-    p2_away_odd = (hcap_by_line.get(2.0) or hcap_by_line.get(2.5) or {}).get("odds", {}).get("away", 99.0)
 
-    if deepest_minus <= -2.0 and (
-        deepest_minus <= -2.5 or (0.0 < oh <= 1.62) or h2_home_odd <= 4.50
-    ):
-        regime = "DEEP_HOME_MINUS_OPEN"
-        board_fav = "home"
-        intent_ko = (
-            f"베트맨 다중 마핸 개방(홈 {deepest_minus:g}까지 개설) — 압도적 체급차·다득점 대승 가능성을 "
-            f"열어둔 배당판(프로토 정석 일반승 + 주전·화력·상대붕괴 일치 시 깊은 마핸 검증)"
-        )
-    elif deepest_minus <= -2.0:
-        regime = "BALANCED_MULTI_HCAP_DOG_SHIELD" if (oh >= 1.85 and 0.0 < h1_away_odd <= 1.68) else "MODERATE_HOME_MULTI_MINUS"
-        board_fav = "neutral" if regime == "BALANCED_MULTI_HCAP_DOG_SHIELD" else "home"
-        if regime == "BALANCED_MULTI_HCAP_DOG_SHIELD":
+    p2_slot = hcap_by_line.get(2.0) or hcap_by_line.get(2.5) or {}
+    p2_home_odd = p2_slot.get("odds", {}).get("home", 0.0)
+    p2_away_odd = p2_slot.get("odds", {}).get("away", 0.0)
+
+    # Pure structural handicap polarity comparisons (ZERO `1.62`, `4.50`, `1.85`, `1.68` magic numbers!)
+    home_multi_goal_favored = bool(
+        (h1_home_odd > 1.0 and h1_away_odd > 1.0 and h1_home_odd <= h1_away_odd)
+        or (h2_home_odd > 1.0 and h2_away_odd > 1.0 and h2_home_odd <= h2_away_odd)
+        or (deepest_minus <= -2.5 and h1_home_odd <= 1.0)
+    )
+    away_plus1_shield_beats_home_win = bool(
+        (h1_away_odd > 1.0 and oh > 1.0 and h1_away_odd <= oh)
+        or (oh > 1.0 and oa > 1.0 and oh >= oa)
+        or is_tight_1x2_balance
+    )
+
+    away_multi_goal_favored = bool(
+        (p1_away_odd > 1.0 and p1_home_odd > 1.0 and p1_away_odd <= p1_home_odd)
+        or (p2_away_odd > 1.0 and p2_home_odd > 1.0 and p2_away_odd <= p2_home_odd)
+        or (deepest_plus >= 2.5 and p1_away_odd <= 1.0)
+    )
+    home_plus1_shield_beats_away_win = bool(
+        (p1_home_odd > 1.0 and oa > 1.0 and p1_home_odd <= oa)
+        or (oh > 1.0 and oa > 1.0 and oa >= oh)
+        or is_tight_1x2_balance
+    )
+
+    if deepest_minus <= -2.0 and not pos_lines:
+        if home_multi_goal_favored:
+            regime = "DEEP_HOME_MINUS_OPEN"
+            board_fav = "home"
             intent_ko = (
-                f"백중세 배당({oh_s} vs {oa_s})에 홈 {deepest_minus:g}까지 형식 개설(원정 플핸 {h1_away_odd:.2f} 정배) — "
+                f"베트맨 다중 마핸 개방(홈 {deepest_minus:g}까지 개설·마핸 정배 지지) — 압도적 체급차·다득점 대승 가능성을 "
+                f"열어둔 배당판(프로토 정석 일반승 + 주전·화력·상대붕괴 일치 시 깊은 마핸 검증)"
+            )
+        elif away_plus1_shield_beats_home_win:
+            regime = "BALANCED_MULTI_HCAP_DOG_SHIELD"
+            board_fav = "neutral"
+            a_sh_s = f"{h1_away_odd:.2f}" if h1_away_odd > 1.0 else "-"
+            intent_ko = (
+                f"경합 배당({oh_s} vs {oa_s})에 홈 {deepest_minus:g}까지 형식 개설(원정 플핸 {a_sh_s} 우위) — "
                 f"홈 대승 판이 아닌 접전·원정 저항 우위 배당판(원정 플핸 방어력 및 역배 검증)"
             )
         else:
+            regime = "MODERATE_HOME_MULTI_MINUS"
+            board_fav = "home"
             intent_ko = (
-                f"중배당 홈 우세({oh_s}) 속 -1/{deepest_minus:g} 개설 — 1골차 신승과 2골차 이상 완승 갈림길 스탯 검증 구간"
+                f"홈 우세({oh_s}) 속 -1/{deepest_minus:g} 개설 — 1골차 신승과 2골차 이상 완승 갈림길 스탯 검증 구간"
             )
-    elif deepest_plus >= 2.0 and (
-        deepest_plus >= 2.5 or (0.0 < oa <= 1.62) or p2_away_odd <= 4.50
-    ):
-        regime = "DEEP_AWAY_MINUS_OPEN"
-        board_fav = "away"
-        intent_ko = (
-            f"베트맨 원정 다중 마핸 개방(홈 +{deepest_plus:g}까지 개설) — 원정 강팀 대승 가능성을 "
-            f"열어둔 배당판(프로토 정석 일반패 + 원정 다득점 마핸 검증)"
-        )
-    elif deepest_plus >= 2.0:
-        regime = "BALANCED_PLUS_HCAP_HOME_SHIELD" if (oa >= 1.85 and 0.0 < p1_home_odd <= 1.68) else "MODERATE_AWAY_MULTI_MINUS"
-        board_fav = "neutral" if regime == "BALANCED_PLUS_HCAP_HOME_SHIELD" else "away"
-        p1_s = f"{p1_home_odd:.2f}" if p1_home_odd > 1.0 else "-"
-        intent_ko = (
-            f"원정 근소 우세({oa_s}) 속 홈 +1/+{deepest_plus:g} 개설 — 홈 플핸({p1_s}) 저항력 및 미끼 여부 검증 구간"
-        )
+    elif deepest_plus >= 2.0 and not neg_lines:
+        if away_multi_goal_favored:
+            regime = "DEEP_AWAY_MINUS_OPEN"
+            board_fav = "away"
+            intent_ko = (
+                f"베트맨 원정 다중 마핸 개방(홈 +{deepest_plus:g}까지 개설·원정 마핸 정배 지지) — 원정 강팀 대승 가능성을 "
+                f"열어둔 배당판(프로토 정석 일반패 + 원정 다득점 마핸 검증)"
+            )
+        elif home_plus1_shield_beats_away_win:
+            regime = "BALANCED_PLUS_HCAP_HOME_SHIELD"
+            board_fav = "neutral"
+            p1_s = f"{p1_home_odd:.2f}" if p1_home_odd > 1.0 else "-"
+            intent_ko = (
+                f"경합 배당({oh_s} vs {oa_s}) 속 홈 +1/+{deepest_plus:g} 개설(홈 플핸 {p1_s} 우위) — "
+                f"홈 플핸 저항력 및 역배 반격 검증 구간"
+            )
+        else:
+            regime = "MODERATE_AWAY_MULTI_MINUS"
+            board_fav = "away"
+            p1_s = f"{p1_home_odd:.2f}" if p1_home_odd > 1.0 else "-"
+            intent_ko = (
+                f"원정 우세({oa_s}) 속 홈 +1/+{deepest_plus:g} 개설 — 1골차 승부와 2골차 완승(홈 플핸 {p1_s}) 갈림길 스탯 검증 구간"
+            )
     elif neg_lines and not pos_lines:
         ln_desc = "/".join(_format_line_str(x, signed=True) for x in neg_lines)
-        if oh >= 1.85 and 0.0 < h1_away_odd <= 1.68:
+        if away_plus1_shield_beats_home_win:
             regime = "SINGLE_HOME_MINUS1_DOG_SHIELD"
             board_fav = "neutral"
+            a_sh_s = f"{h1_away_odd:.2f}" if h1_away_odd > 1.0 else "-"
             intent_ko = (
-                f"팽팽한 배당({oh_s} vs {oa_s})에 홈 {ln_desc} 개설(원정 플핸 {h1_away_odd:.2f}) — "
+                f"팽팽한 배당({oh_s} vs {oa_s})에 홈 {ln_desc} 개설(원정 플핸 {a_sh_s} 우위) — "
                 f"1골차 이내 접전·무승부·역배 가능성이 높아 원정 플핸 방어력이 돋보이는 배당판"
             )
         else:
@@ -1480,23 +1633,28 @@ def analyze_betman_board(bm: Dict[str, Any]) -> Dict[str, Any]:
     elif pos_lines and not neg_lines:
         ln_desc = "/".join(_format_line_str(x, signed=True) for x in pos_lines)
         regime = "HOME_PLUS1_BAIT_OR_RESIST"
-        board_fav = "away"
-        intent_ko = (
-            f"원정 우세({oa_s}) 속 홈 {ln_desc} 단독 개설 — 0:2 완패를 숨긴 플핸 유혹 미끼인지, "
-            f"홈 득점 저항·전술 저력으로 버티거나 뒤집는 실전 플핸/역배 판인지 스탯 교차검증 필수"
-        )
+        board_fav = "neutral" if home_plus1_shield_beats_away_win else "away"
+        p1_s = f"{p1_home_odd:.2f}" if p1_home_odd > 1.0 else "-"
+        if board_fav == "neutral":
+            intent_ko = (
+                f"경합 배당({oh_s} vs {oa_s}) 속 홈 {ln_desc} 개설(홈 플핸 {p1_s} 우위) — "
+                f"홈 득점 저항·전술 저력으로 버티거나 뒤집는 실전 플핸/역배 판 검증 구간"
+            )
+        else:
+            intent_ko = (
+                f"원정 우세({oa_s}) 속 홈 {ln_desc} 단독 개설 — 0:2 완패를 숨긴 플핸 유혹 미끼인지, "
+                f"홈 득점 저항·전술 저력으로 버티는 실전 저항 판인지 스탯 교차검증 필수"
+            )
     elif neg_lines and pos_lines:
         regime = "DUAL_SIGN_HANDICAP"
-        board_fav = "home" if (oh > 1.0 and oa > 1.0 and oh < oa) else "away"
+        board_fav = "neutral" if is_tight_1x2_balance else fav_side_1x2
         intent_ko = f"양방향 핸디캡 개설({h_lines}) — 스코어 편차 가능 구간"
     else:
         regime = "NO_HANDICAP_1X2_ONLY"
-        if oh > 1.0 and oa > 1.0:
-            board_fav = "home" if oh * 1.25 <= oa else ("away" if oa * 1.25 <= oh else "neutral")
-        else:
-            board_fav = "neutral"
+        board_fav = "neutral" if is_tight_1x2_balance else fav_side_1x2
         intent_ko = "핸디캡 미개설(승무패 단독 또는 오픈 대기 구간)"
 
+    # Pure Totals Polarity & Directional Drift (ZERO `+0.08`, `+0.15`, `-0.04` magic constants!)
     t_lines = sorted(tot_by_line.keys())
     max_tline = max(t_lines) if t_lines else 0.0
     main_tline = 2.5
@@ -1512,24 +1670,26 @@ def analyze_betman_board(bm: Dict[str, Any]) -> Dict[str, Any]:
         uo = main_tv["odds"].get("over", 0.0)
         ov_drift = main_tv["drift"].get("over", 0.0)
         un_drift = main_tv["drift"].get("under", 0.0)
-        if main_tline >= 3.5 and uo > 1.0 and uo <= uu + 0.08:
+
+        if uo > 1.0 and uu > 1.0 and uo < uu:
             tot_lean = "over"
-            tot_intent_ko = f"고기준점 {main_tline:g} 다득점 난타전 개방(오버 {uo:.2f})"
-        elif main_tline >= 3.5 and uu > 1.0 and uu + 0.15 < uo:
+            if main_tline >= 3.5:
+                tot_intent_ko = f"고기준점 {main_tline:g} 다득점 난타전 개방(오버 {uo:.2f} 우위)"
+            else:
+                tot_intent_ko = f"{main_tline:g} 오버({uo:.2f}) 우세 흐름"
+        elif uu > 1.0 and uo > 1.0 and uu < uo:
             tot_lean = "under"
-            tot_intent_ko = f"기준점 {main_tline:g} 상향 후 언더({uu:.2f}) 정배 방어(컵대회·관리 경기 체크)"
-        elif uo > 1.0 and uu > 1.0 and uo + 0.08 < uu:
-            tot_lean = "over"
-            tot_intent_ko = f"{main_tline:g} 오버({uo:.2f}) 우세 흐름"
-        elif uu > 1.0 and uo > 1.0 and uu + 0.08 < uo:
-            tot_lean = "under"
-            tot_intent_ko = f"{main_tline:g} 언더({uu:.2f}) 저득점 방어 흐름"
+            if main_tline >= 3.5:
+                tot_intent_ko = f"기준점 {main_tline:g} 상향 후 언더({uu:.2f}) 정배 방어(컵대회·관리 경기 체크)"
+            else:
+                tot_intent_ko = f"{main_tline:g} 언더({uu:.2f}) 저득점 방어 흐름"
         else:
             tot_intent_ko = f"{main_tline:g} 기준 언더({uu:.2f})·오버({uo:.2f}) 균형"
-        if ov_drift <= -0.04:
+
+        if ov_drift < -1e-6 and ov_drift < un_drift:
             tot_lean = "over"
             tot_intent_ko += f" · 베트맨 오버 배당하락({ov_drift:+.2f})"
-        elif un_drift <= -0.04:
+        elif un_drift < -1e-6 and un_drift < ov_drift:
             tot_lean = "under"
             tot_intent_ko += f" · 베트맨 언더 배당하락({un_drift:+.2f})"
 
@@ -1537,13 +1697,6 @@ def analyze_betman_board(bm: Dict[str, Any]) -> Dict[str, Any]:
     complete_1x2 = len(odds_1x2) == 3
     has_hcap = len(hcap_by_line) >= 1
     has_totals = len(tot_by_line) >= 1
-
-    od_draw = odds_1x2.get("draw", 0.0)
-    fav_side_1x2 = "home" if (oh > 1.0 and oa > 1.0 and oh < oa) else ("away" if (oh > 1.0 and oa > 1.0 and oa < oh) else "neutral")
-    fav_odd_1x2 = min(oh, oa) if (oh > 1.0 and oa > 1.0) else (oh or oa or 0.0)
-    dog_odd_1x2 = max(oh, oa) if (oh > 1.0 and oa > 1.0) else 0.0
-    odds_gap_1x2 = round(abs(oa - oh), 3) if (oh > 1.0 and oa > 1.0) else 0.0
-    is_tight_1x2_balance = bool(oh > 1.0 and oa > 1.0 and odds_gap_1x2 <= 0.55 and fav_odd_1x2 >= 2.05)
 
     margin_structure = {
         "home_minus1_win_odd": h1_home_odd or None,
@@ -1588,7 +1741,6 @@ def analyze_betman_board(bm: Dict[str, Any]) -> Dict[str, Any]:
         "has_totals": has_totals,
         "offered_options": opts,
     }
-
 
 # ---------------------------------------------------------------------------
 # 5. Master Collection Entrypoint (`betman_data.json` + `wisetoto_toto14_raw.json`)
@@ -1745,15 +1897,21 @@ _BK_AUX_SKIP_RE = re.compile(
 _BK_PROTO_W5L_RE = re.compile(r"승\s*[⑤5]\s*패|⑤", re.IGNORECASE)
 
 
-def parse_wisetoto_basketball_proto_html(html_text: str, game_year: str) -> List[Dict[str, Any]]:
+def parse_wisetoto_basketball_proto_html(
+    html_text: str,
+    game_year: str,
+    *,
+    now_dt: Optional[datetime] = None,
+) -> List[Dict[str, Any]]:
     """Parse Wisetoto Basketball Proto (`a3 bk`) HTML into lossless 2-way ML, Spread, Totals & isolated `w5l_market`.
 
     Verified against live Wisetoto `a3 bk` markup:
     - Isolates `<li class="d5"> SUM</li>` (`h == 'e'`) so Odd/Even `1.80 / 1.80` NEVER leaks into 2-way `일반 승·패`.
     - Isolates `<li class="d5">승⑤패</li>` 3-way sub-rows into `w5l_market` so 2-way `일반 승·패` (`odd_d=None`) stays pure.
     - Indexes `rs(..., 'bk', c, res_code, h, hf)` by `(c, h)` so pre-game (`'u'`/`''`), in-play, and graded rows all parse without loss.
-    - Excludes unpriced `[발매전]` scheduled fixtures (`- - -`, `H 0.0`, `U 0.0`) so only purchasable `[발매중]` / in-play games with real 2-way `일반 승·패` odds are collected.
+    - Excludes unpriced `[발매전]` / `[발매차단]` / `[경기취소]` fixtures so only purchasable `[발매중]` / in-play games with real 2-way `일반 승·패` odds are collected.
     """
+    ref_now = now_dt or datetime.now(KST)
     gm: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
     order_keys: List[Tuple[str, str, str]] = []
     base_nulls = (
@@ -1860,8 +2018,19 @@ def parse_wisetoto_basketball_proto_html(html_text: str, game_year: str) -> List
         if has_odd_even_text:
             continue
 
+        tag_txts_bk = re.findall(
+            r'<span[^>]*class=["\'][^"\']*\btag\b[^"\']*["\'][^>]*>([^<]*)<',
+            ul,
+            flags=re.IGNORECASE,
+        )
+        status_tag_bk = " ".join(html.unescape(x).strip() for x in tag_txts_bk if x).strip()
+        is_cancelled_bk = bool(_CANCELLED_STATUS_TAG_RE.search(status_tag_bk))
+        is_blocked_bk = bool(_BLOCKED_STATUS_TAG_RE.search(status_tag_bk))
+
         official_open = _extract_official_opening_odds(ul)
-        dt = _format_wisetoto_dt(tm[0], game_year, has_december_in_round=has_dec)
+        dt = _format_wisetoto_dt(tm[0], game_year, has_december_in_round=has_dec, now_dt=ref_now)
+        dl_dt_bk = parse_betman_sales_deadline(dt, now_dt=ref_now)
+        dl_label_bk = (dl_dt_bk.strftime("%H:%M") + " 마감") if dl_dt_bk is not None else ((dt.split()[-1] + " 마감") if dt else "")
         gk = (hi[2], hn, an)
         if gk not in gm:
             gm[gk] = {
@@ -1871,12 +2040,16 @@ def parse_wisetoto_basketball_proto_html(html_text: str, game_year: str) -> List
                 "league": lgs,
                 "time": dt,
                 "match_time": dt,
-                "deadline_time": (dt.split()[-1] + " 마감") if dt else "",
+                "deadline_time": dl_label_bk,
                 "home": hn,
                 "away": an,
                 "handicap_markets": [],
                 "totals_markets": [],
                 "w5l_market": None,
+                "_blocked_market_ids": [],
+                "_sale_blocked_1x2": False,
+                "_explicit_blocked_1x2": False,
+                "_match_cancelled": False,
             }
             order_keys.append(gk)
 
@@ -1915,6 +2088,17 @@ def parse_wisetoto_basketball_proto_html(html_text: str, game_year: str) -> List
 
         is_uo_row = bool(has_uo_rs or (((ln_cls == "un") or lt.upper().startswith("U")) and has_line_num))
         is_hcap_row = bool(not is_uo_row and (has_hcap_rs or (((ln_cls in ("hm", "hp")) or lt.upper().startswith("H")) and has_line_num)))
+
+        if is_cancelled_bk or is_blocked_bk:
+            rec["_blocked_market_ids"].append(no[0])
+            if not is_proto_w5l_row and not is_hcap_row and not is_uo_row and lt == "":
+                rec["id"] = no[0]
+                if is_cancelled_bk:
+                    rec["_match_cancelled"] = True
+                else:
+                    rec["_sale_blocked_1x2"] = True
+                    rec["_explicit_blocked_1x2"] = True
+            continue
 
         if not is_hcap_row and not is_uo_row and (has_ml_rs or lt == ""):
             if has_any_rs:
@@ -2011,6 +2195,8 @@ def parse_wisetoto_basketball_proto_html(html_text: str, game_year: str) -> List
         rec["odd_d"] = None
         if _valid_odd(rec.get("odd_h")) and _valid_odd(rec.get("odd_a")):
             rec["odds_pending"] = False
+            results.append(rec)
+        elif rec.get("_match_cancelled") or rec.get("_explicit_blocked_1x2"):
             results.append(rec)
     return results
 
@@ -2120,16 +2306,21 @@ def build_basketball_offered_options(bm: Dict[str, Any]) -> List[Dict[str, Any]]
     seen: set[Tuple[str, str, Optional[float]]] = set()
 
     oh, oa = _valid_odd(rec.get("odd_h")), _valid_odd(rec.get("odd_a"))
+    op_oh = _valid_odd(rec.get("opening_odd_h")) or oh
+    op_oa = _valid_odd(rec.get("opening_odd_a")) or oa
     p_ml, pay_ml = devig_probabilities([oh, oa])
-    for idx, (side, lbl, cur_o, op_k) in enumerate((
-        ("home", "일반 승", oh, "opening_odd_h"),
-        ("away", "일반 패", oa, "opening_odd_a"),
+    p_ml_op, _ = devig_probabilities([op_oh, op_oa])
+
+    for idx, (side, lbl, cur_o, op_o) in enumerate((
+        ("home", "일반 승", oh, op_oh),
+        ("away", "일반 패", oa, op_oa),
     )):
         if cur_o is None:
             continue
         seen.add(("1x2", side, None))
-        op_o = _valid_odd(rec.get(op_k)) or cur_o
-        drift = round(cur_o - op_o, 3)
+        eff_op = op_o or cur_o
+        drift = round(cur_o - eff_op, 3)
+        st_drop, rv_rise = _detect_directional_move(cur_o, eff_op, p_ml[idx], p_ml_op[idx])
         options.append({
             "option_id": f"ml_{side}",
             "source_candidate_index": len(options),
@@ -2141,10 +2332,10 @@ def build_basketball_offered_options(bm: Dict[str, Any]) -> List[Dict[str, Any]]
             "raw_pick": lbl,
             "decimal_odds": cur_o,
             "observed_decimal_price": cur_o,
-            "opening_odds": op_o,
+            "opening_odds": eff_op,
             "odds_drift": drift,
-            "betman_steam_drop": bool(drift <= -max(0.04, round(op_o * 0.025, 3))),
-            "betman_reverse_rise": bool(drift >= max(0.05, round(op_o * 0.032, 3))),
+            "betman_steam_drop": st_drop,
+            "betman_reverse_rise": rv_rise,
             "betman_fair_prob": p_ml[idx],
             "payout_rate": pay_ml,
             "source_product": {"market_key": "1x2", "selection_side": side, "raw_pick": lbl},
@@ -2154,16 +2345,20 @@ def build_basketball_offered_options(bm: Dict[str, Any]) -> List[Dict[str, Any]]
         ln = float(hm["line"])
         l_str = _format_line_str(ln, signed=True)
         hh, ha = _valid_odd(hm.get("home")), _valid_odd(hm.get("away"))
+        op_hh = _valid_odd(hm.get("opening_home")) or hh
+        op_ha = _valid_odd(hm.get("opening_away")) or ha
         probs_h, pay_h = devig_probabilities([hh, ha])
-        for idx, (side, stxt, cur_o, op_k) in enumerate((
-            ("home", "핸디승", hh, "opening_home"),
-            ("away", "핸디패", ha, "opening_away"),
+        probs_h_op, _ = devig_probabilities([op_hh, op_ha])
+        for idx, (side, stxt, cur_o, op_o) in enumerate((
+            ("home", "핸디승", hh, op_hh),
+            ("away", "핸디패", ha, op_ha),
         )):
             if cur_o is None or ("handicap", side, ln) in seen:
                 continue
             seen.add(("handicap", side, ln))
-            op_o = _valid_odd(hm.get(op_k)) or cur_o
-            drift = round(cur_o - op_o, 3)
+            eff_op = op_o or cur_o
+            drift = round(cur_o - eff_op, 3)
+            st_drop, rv_rise = _detect_directional_move(cur_o, eff_op, probs_h[idx], probs_h_op[idx])
             lbl = f"홈 {l_str} {stxt}"
             options.append({
                 "option_id": f"hcap_{l_str}_{side}",
@@ -2176,10 +2371,10 @@ def build_basketball_offered_options(bm: Dict[str, Any]) -> List[Dict[str, Any]]
                 "raw_pick": lbl,
                 "decimal_odds": cur_o,
                 "observed_decimal_price": cur_o,
-                "opening_odds": op_o,
+                "opening_odds": eff_op,
                 "odds_drift": drift,
-                "betman_steam_drop": bool(drift <= -max(0.04, round(op_o * 0.025, 3))),
-                "betman_reverse_rise": bool(drift >= max(0.05, round(op_o * 0.032, 3))),
+                "betman_steam_drop": st_drop,
+                "betman_reverse_rise": rv_rise,
                 "betman_fair_prob": probs_h[idx],
                 "payout_rate": pay_h,
                 "source_market_id": hm.get("source_market_id"),
@@ -2196,16 +2391,20 @@ def build_basketball_offered_options(bm: Dict[str, Any]) -> List[Dict[str, Any]]
         ln = float(tm["line"])
         l_str = _format_line_str(ln, signed=False)
         uu, uo = _valid_odd(tm.get("under")), _valid_odd(tm.get("over"))
+        op_uu = _valid_odd(tm.get("opening_under")) or uu
+        op_uo = _valid_odd(tm.get("opening_over")) or uo
         probs_t, pay_t = devig_probabilities([uu, uo])
-        for idx, (side, stxt, cur_o, op_k) in enumerate((
-            ("under", "언더", uu, "opening_under"),
-            ("over", "오버", uo, "opening_over"),
+        probs_t_op, _ = devig_probabilities([op_uu, op_uo])
+        for idx, (side, stxt, cur_o, op_o) in enumerate((
+            ("under", "언더", uu, op_uu),
+            ("over", "오버", uo, op_uo),
         )):
             if cur_o is None or ("totals", side, ln) in seen:
                 continue
             seen.add(("totals", side, ln))
-            op_o = _valid_odd(tm.get(op_k)) or cur_o
-            drift = round(cur_o - op_o, 3)
+            eff_op = op_o or cur_o
+            drift = round(cur_o - eff_op, 3)
+            st_drop, rv_rise = _detect_directional_move(cur_o, eff_op, probs_t[idx], probs_t_op[idx])
             lbl = f"{l_str} {stxt}"
             options.append({
                 "option_id": f"tot_{l_str}_{side}",
@@ -2218,10 +2417,10 @@ def build_basketball_offered_options(bm: Dict[str, Any]) -> List[Dict[str, Any]]
                 "raw_pick": lbl,
                 "decimal_odds": cur_o,
                 "observed_decimal_price": cur_o,
-                "opening_odds": op_o,
+                "opening_odds": eff_op,
                 "odds_drift": drift,
-                "betman_steam_drop": bool(drift <= -max(0.04, round(op_o * 0.025, 3))),
-                "betman_reverse_rise": bool(drift >= max(0.05, round(op_o * 0.032, 3))),
+                "betman_steam_drop": st_drop,
+                "betman_reverse_rise": rv_rise,
                 "betman_fair_prob": probs_t[idx],
                 "payout_rate": pay_t,
                 "source_market_id": tm.get("source_market_id"),
@@ -2237,9 +2436,10 @@ def build_basketball_offered_options(bm: Dict[str, Any]) -> List[Dict[str, Any]]
 
 
 def analyze_basketball_board(bm: Dict[str, Any]) -> Dict[str, Any]:
-    """Decode Betman Basketball 2-way Moneyline, Point-Spread & Total-Points board structure."""
+    """Decode Betman Basketball 2-way Moneyline, Point-Spread (possession units) & Total-Points structure (ZERO magic odds constants)."""
     opts = build_basketball_offered_options(bm)
     odds_1x2: Dict[str, float] = {}
+    open_1x2: Dict[str, float] = {}
     fair_1x2: Dict[str, float] = {}
     drift_1x2: Dict[str, float] = {}
     hcap_by_line: Dict[float, Dict[str, Any]] = {}
@@ -2258,6 +2458,7 @@ def analyze_basketball_board(bm: Dict[str, Any]) -> Dict[str, Any]:
             reverse_options.append(o["raw_pick"])
         if mk == "1x2":
             odds_1x2[sd] = od
+            open_1x2[sd] = o["opening_odds"]
             fair_1x2[sd] = o["betman_fair_prob"]
             drift_1x2[sd] = o["odds_drift"]
         elif mk == "handicap" and ln is not None:
@@ -2273,6 +2474,8 @@ def analyze_basketball_board(bm: Dict[str, Any]) -> Dict[str, Any]:
 
     oh = odds_1x2.get("home", 0.0)
     oa = odds_1x2.get("away", 0.0)
+    op_oh = open_1x2.get("home", oh)
+    op_oa = open_1x2.get("away", oa)
     has_1x2 = bool(oh > 1.0 and oa > 1.0)
     complete_1x2 = has_1x2
     has_hcap = len(hcap_by_line) >= 1
@@ -2287,31 +2490,35 @@ def analyze_basketball_board(bm: Dict[str, Any]) -> Dict[str, Any]:
         )
         main_spread_line = float(ranked_h[0][0])
 
+    ml_fav_flipped = bool(has_1x2 and (op_oh - op_oa) * (oh - oa) < -1e-6)
+    ml_exact_tie = bool(has_1x2 and abs(oh - oa) <= 1e-6)
+
+    # Physical basketball possession units: 1 possession <= 3.5 pts, 2~3 possessions = 4.0~8.0 pts, 3+ possessions >= 8.5 pts
     if main_spread_line is not None:
         if main_spread_line <= -8.5:
             regime = "DEEP_HOME_SPREAD_OPEN"
             board_fav = "home"
-            intent_ko = f"홈 대형 마핸({main_spread_line:+.1f}점) 개설 — 두 자릿수 체급·화력 압도 우세 배당판"
+            intent_ko = f"홈 대형 마핸({main_spread_line:+.1f}점·3포제션 이상) 개설 — 두 자릿수 체급·화력 압도 우세 배당판"
         elif main_spread_line >= 8.5:
             regime = "DEEP_AWAY_SPREAD_OPEN"
             board_fav = "away"
-            intent_ko = f"원정 대형 마핸(홈 {main_spread_line:+.1f}점) 개설 — 원정 강팀 두 자릿수 우세 배당판"
-        elif main_spread_line <= -4.5:
+            intent_ko = f"원정 대형 마핸(홈 {main_spread_line:+.1f}점·3포제션 이상) 개설 — 원정 강팀 두 자릿수 우세 배당판"
+        elif main_spread_line <= -4.0:
             regime = "SOLID_HOME_SPREAD"
             board_fav = "home"
-            intent_ko = f"홈 중형 기준점({main_spread_line:+.1f}점) 개설 — 홈 2~3포제션 주도권 우세 배당판"
-        elif main_spread_line >= 4.5:
+            intent_ko = f"홈 중형 기준점({main_spread_line:+.1f}점·2~3포제션) 개설 — 홈 주도권 우세 배당판"
+        elif main_spread_line >= 4.0:
             regime = "SOLID_AWAY_SPREAD"
             board_fav = "away"
-            intent_ko = f"원정 중형 기준점(홈 {main_spread_line:+.1f}점) 개설 — 원정 2~3포제션 주도권 우세 배당판"
+            intent_ko = f"원정 중형 기준점(홈 {main_spread_line:+.1f}점·2~3포제션) 개설 — 원정 주도권 우세 배당판"
         else:
             regime = "TIGHT_CLUTCH_SPREAD"
             board_fav = "home" if main_spread_line < 0 else ("away" if main_spread_line > 0 else "neutral")
-            intent_ko = f"초박빙 클러치 기준점(홈 {main_spread_line:+.1f}점) 개설 — 4쿼터 원포제션 접전 및 플핸 저항 우위 배당판"
+            intent_ko = f"원포제션 클러치 기준점(홈 {main_spread_line:+.1f}점) 개설 — 4쿼터 막판 접전 및 플핸 저항 우위 배당판"
     else:
         regime = "NO_HANDICAP_ML_ONLY"
-        if has_1x2:
-            board_fav = "home" if oh + 0.18 < oa else ("away" if oa + 0.18 < oh else "neutral")
+        if has_1x2 and not ml_exact_tie and not ml_fav_flipped:
+            board_fav = "home" if oh < oa else "away"
         else:
             board_fav = "neutral"
         intent_ko = "핸디캡 미개설(일반 승·패 단독 또는 기준점 오픈 대기 구간)"
@@ -2330,26 +2537,24 @@ def analyze_basketball_board(bm: Dict[str, Any]) -> Dict[str, Any]:
         uo = main_tv["odds"].get("over", 0.0)
         ov_drift = main_tv["drift"].get("over", 0.0)
         un_drift = main_tv["drift"].get("under", 0.0)
-        if uo > 1.0 and uu > 1.0 and uo + 0.05 < uu:
+        if uo > 1.0 and uu > 1.0 and uo < uu:
             tot_lean = "over"
             tot_intent_ko = f"총점 {main_tline:.1f} 오버({uo:.2f}) 우세 흐름"
-        elif uu > 1.0 and uo > 1.0 and uu + 0.05 < uo:
+        elif uu > 1.0 and uo > 1.0 and uu < uo:
             tot_lean = "under"
             tot_intent_ko = f"총점 {main_tline:.1f} 언더({uu:.2f}) 저득점 수비 흐름"
         else:
             tot_intent_ko = f"총점 {main_tline:.1f} 기준 언더({uu:.2f})·오버({uo:.2f}) 균형"
-        if ov_drift <= -0.04:
+        if ov_drift < -1e-6 and ov_drift < un_drift:
             tot_lean = "over"
             tot_intent_ko += f" · 베트맨 오버 배당하락({ov_drift:+.2f})"
-        elif un_drift <= -0.04:
+        elif un_drift < -1e-6 and un_drift < ov_drift:
             tot_lean = "under"
             tot_intent_ko += f" · 베트맨 언더 배당하락({un_drift:+.2f})"
 
-    odds_gap = round(abs(oa - oh), 3) if has_1x2 else 0.0
-    fav_odd = min(oh, oa) if has_1x2 else 0.0
     is_tight_balance = bool(
-        (has_1x2 and odds_gap <= 0.35 and fav_odd >= 1.65)
-        or (main_spread_line is not None and abs(main_spread_line) <= 3.5)
+        (main_spread_line is not None and abs(main_spread_line) <= 3.5)
+        or (main_spread_line is None and (ml_exact_tie or ml_fav_flipped))
     )
 
     return {
@@ -2382,7 +2587,6 @@ def analyze_basketball_board(bm: Dict[str, Any]) -> Dict[str, Any]:
         "has_totals": has_totals,
         "offered_options": opts,
     }
-
 
 def collect_and_save_basketball_betman_data(
     out_path: Optional[Path | str] = None,

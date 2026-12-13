@@ -23,7 +23,7 @@ import re
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import streamlit as st
 
@@ -46,7 +46,7 @@ from config import (
     KST,
     WORK_DIR,
     connect_sqlite,
-    ensure_clean_version_slate,
+    normalize_alias_key,
 )
 from logic_brain import ENGINE_VERSION
 from market_collector import parse_kst_kickoff, parse_kst_timestamp, read_json_safe
@@ -150,13 +150,13 @@ BASKETBALL_DASHBOARD_JSON_PATH: Path = _resolve_module_path(
     ("BASKETBALL_DASHBOARD_JSON_PATH", "BK_DASHBOARD_JSON_PATH"),
     ("DASHBOARD",),
     ".json",
-    ("basketball_dashboard_data.json",),
+    ("basketball_dashboard.json", "basketball_dashboard_data.json"),
 )
 BASKETBALL_MANAGER_JSON_PATH: Path = _resolve_module_path(
     ("BASKETBALL_MANAGER_JSON_PATH", "BK_MANAGER_JSON_PATH"),
     ("MANAGER",),
     ".json",
-    ("basketball_manager_investment_picks.json", "basketball_manager_picks.json"),
+    ("basketball_manager_picks.json", "basketball_manager_investment_picks.json"),
 )
 BASKETBALL_LIVE_SCORES_PATH: Path = _resolve_module_path(
     ("BASKETBALL_LIVE_SCORES_PATH", "BK_LIVE_SCORES_PATH"),
@@ -168,13 +168,19 @@ BASKETBALL_LOCKED_PICKS_PATH: Path = _resolve_module_path(
     ("BASKETBALL_LOCKED_PICKS_PATH", "BK_LOCKED_PICKS_PATH"),
     ("LOCK",),
     ".json",
-    ("basketball_locked_initial_picks.json", "basketball_locked_picks.json"),
+    ("basketball_locks.json", "basketball_locked_initial_picks.json", "basketball_locked_picks.json"),
 )
 BASKETBALL_PREDICTIONS_DB: Path = _resolve_module_path(
-    ("BASKETBALL_PREDICTIONS_DB", "BASKETBALL_AI_PREDICTIONS_DB", "BASKETBALL_DB_PATH", "BK_PREDICTIONS_DB"),
+    (
+        "BASKETBALL_PREDICTIONS_DB_PATH",
+        "BASKETBALL_PREDICTIONS_DB",
+        "BASKETBALL_AI_PREDICTIONS_DB",
+        "BASKETBALL_DB_PATH",
+        "BK_PREDICTIONS_DB",
+    ),
     ("DB",),
     ".db",
-    ("dj_v22_basketball_predictions.db", "basketball_predictions.db"),
+    ("basketball_predictions.db", "dj_v22_basketball_predictions.db"),
 )
 BASKETBALL_ACTIVE_PLAY_WINDOW_HOURS: float = float(
     getattr(_col, "BASKETBALL_ACTIVE_PLAY_WINDOW_HOURS", 3.5) or 3.5
@@ -246,6 +252,7 @@ _FEED_MEM_CACHE: Dict[str, Tuple[int, int, Any]] = {}
 _SQLITE_LEDGER_CACHE: Dict[str, Tuple[Tuple[int, ...], Any]] = {}
 _MONOGRAM_URI_CACHE: Dict[Tuple[str, str], str] = {}
 _BRAND_LOGO_CACHE: Dict[str, Tuple[int, str]] = {}
+_TOP3_SEEN_SNAPSHOTS: Dict[str, Dict[str, Dict[str, Any]]] = {"soccer": {}, "basketball": {}}
 
 
 def _file_mtime_sig(path: Path) -> Tuple[int, int]:
@@ -425,23 +432,20 @@ def _sport_paths(sport_mode: str) -> Dict[str, Any]:
 
 
 def _load_sport_live_scores(sport_mode: str) -> Dict[str, Any]:
-    base_live = load_cached_json(LIVE_SCORES_PATH, {}) or {}
-    if sport_mode != "basketball":
-        return base_live if isinstance(base_live, dict) else {}
-    bk_live = load_cached_json(BASKETBALL_LIVE_SCORES_PATH, {}) or {}
-    merged: Dict[str, Any] = {}
-    if isinstance(base_live, dict):
-        merged.update(base_live)
-    if isinstance(bk_live, dict):
-        merged.update(bk_live)
-    return merged
+    """Load strictly isolated per-sport live score map so Soccer & Basketball 3-digit game numbers never collide."""
+    target_path = BASKETBALL_LIVE_SCORES_PATH if sport_mode == "basketball" else LIVE_SCORES_PATH
+    live_doc = load_cached_json(target_path, {}) or {}
+    return live_doc if isinstance(live_doc, dict) else {}
 
 
 def _run_sport_cycles(sport_mode: str, *, run_master: bool = False) -> Dict[str, Any]:
     res_out: Dict[str, Any] = {}
     if sport_mode == "basketball":
         fn_master = getattr(_col, "run_basketball_master_cycle", None)
-        fn_live = getattr(_col, "run_basketball_live_cycle", None)
+        fn_live = (
+            getattr(_col, "run_basketball_live_score_tick", None)
+            or getattr(_col, "run_basketball_live_cycle", None)
+        )
         fn_score = getattr(_col, "run_basketball_score_cycle", None)
         if run_master and callable(fn_master):
             res_out["master"] = fn_master(allow_network=True)
@@ -460,64 +464,43 @@ def _run_sport_cycles(sport_mode: str, *, run_master: bool = False) -> Dict[str,
     return res_out
 
 
-def _grade_pick_any_sport(raw_pick: Any, hg: int, ag: int, sport_mode: str = "soccer") -> Optional[int]:
+def _grade_pick_any_sport(
+    raw_pick: Any,
+    hg: int,
+    ag: int,
+    sport_mode: str = "soccer",
+    *,
+    is_w5l14: bool = False,
+) -> Optional[int]:
+    """Grade Soccer (90m regulation) & Basketball (OT-inclusive Proto + `승5패 14` 5pt margin) preserving `None` on push/void."""
     p = str(raw_pick or "").strip()
-    if not p:
+    if not p or p.upper() in ("PASS", "PENDING", "NONE", "-", "VOID", "CANCELLED"):
         return None
     if sport_mode == "basketball":
         fn_bk = getattr(_col, "grade_basketball_pick_label", None)
         if callable(fn_bk):
             try:
-                res_b = fn_bk(p, hg, ag)
-                if res_b is not None:
-                    return int(res_b)
+                res_b = fn_bk(p, hg, ag, is_w5l14=is_w5l14)
+                return int(res_b) if res_b is not None else None
+            except TypeError:
+                if not is_w5l14:
+                    res_b = fn_bk(p, hg, ag)
+                    return int(res_b) if res_b is not None else None
             except Exception:
                 pass
-        norm_p = p.replace("⑤", "5").replace(" ", "")
-        if re.fullmatch(r"[승5패](?:[+/][승5패])*", norm_p):
+        norm_p = p.replace("⑤", "5").replace("단통", "").replace("복수", "").replace("일반", "").replace(" ", "")
+        if is_w5l14 or "5" in norm_p or ("+" in norm_p and "핸" not in norm_p):
             diff = hg - ag
-            actual_mk = "승" if diff >= 6 else ("패" if diff <= -6 else "5")
-            parts = [x for x in re.split(r"[+/]", norm_p) if x]
-            return 1 if actual_mk in parts else 0
+            actual_mk = "5" if abs(diff) <= 5 else ("승" if diff >= 6 else "패")
+            parts = [mk for mk in ("승", "5", "패") if mk in norm_p]
+            if parts:
+                return 1 if actual_mk in parts else 0
 
     try:
         res_s = grade_pick_label(p, hg, ag)
-        if res_s is not None:
-            return int(res_s)
+        return int(res_s) if res_s is not None else None
     except Exception:
-        pass
-
-    if p == "일반 승":
-        return 1 if hg > ag else 0
-    if p == "일반 패":
-        return 1 if ag > hg else 0
-    if p == "일반 무":
-        return 1 if hg == ag else 0
-    m_hc = re.search(r"([+-]?\d+(?:\.\d+)?)\s*핸디(승|무|패)", p)
-    if m_hc:
-        ln = float(m_hc.group(1))
-        side = m_hc.group(2)
-        adj = hg + ln - ag
-        if abs(ln - round(ln)) > 1e-9:
-            if side == "승":
-                return 1 if adj > 0 else 0
-            if side == "패":
-                return 1 if adj < 0 else 0
-        else:
-            if side == "승":
-                return 1 if adj > 1e-9 else 0
-            if side == "무":
-                return 1 if abs(adj) <= 1e-9 else 0
-            if side == "패":
-                return 1 if adj < -1e-9 else 0
-    m_uo = re.search(r"(\d+(?:\.\d+)?)\s*(언더|오버)", p)
-    if m_uo:
-        ln = float(m_uo.group(1))
-        tot = hg + ag
-        if abs(tot - ln) <= 1e-9:
-            return None
-        return (1 if tot < ln else 0) if m_uo.group(2) == "언더" else (1 if tot > ln else 0)
-    return None
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -554,35 +537,6 @@ def image_data_uri(path: Path) -> str:
     uri = f"data:{mime};base64,{encoded}"
     _BRAND_LOGO_CACHE[key] = (sig[0], uri)
     return uri
-
-
-def render_on_demand_tabs(
-    options: Sequence[str],
-    *,
-    key: str,
-    format_func: Optional[Callable[[str], str]] = None,
-    sub_level: bool = False,
-) -> str:
-    """Render an executive horizontal tab bar that executes ONLY the active tab in Python."""
-    opts = list(options)
-    if not opts:
-        return ""
-    cur = st.session_state.get(key)
-    if cur not in opts:
-        st.session_state[key] = opts[0]
-    marker_cls = "dj-sub-tabbar-anchor" if sub_level else "dj-main-tabbar-anchor"
-    st.markdown(f"<div class='{marker_cls}'></div>", unsafe_allow_html=True)
-    kwargs: Dict[str, Any] = {
-        "label": key,
-        "options": opts,
-        "horizontal": True,
-        "label_visibility": "collapsed",
-        "key": key,
-    }
-    if format_func is not None:
-        kwargs["format_func"] = format_func
-    chosen = st.radio(**kwargs)
-    return str(chosen if chosen in opts else opts[0])
 
 
 def inject_vip_lounge_css() -> None:
@@ -1142,17 +1096,89 @@ def _format_kickoff_short(card: Dict[str, Any]) -> str:
     return str(raw_t)[:16]
 
 
-def _resolve_live_info(card: Dict[str, Any], live_scores: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    mid = str(card.get("id") or card.get("match_id") or "")
-    fid = str(card.get("api_fixture_id") or card.get("fixture_id") or card.get("api_game_id") or "")
-    if mid and isinstance(live_scores.get(mid), dict):
-        return live_scores[mid]
-    if fid and fid != "0" and isinstance(live_scores.get(fid), dict):
-        return live_scores[fid]
-    if fid and fid != "0" and isinstance(live_scores.get(f"bk_{fid}"), dict):
-        return live_scores[f"bk_{fid}"]
-    if isinstance(card.get("live"), dict):
-        return card["live"]
+_LEDGER_KEY_PREFIXES: Tuple[str, ...] = ("G101_", "BK101_", "G011_", "TOTO14_", "T14_", "BK_W5L_", "W5L_")
+_VOID_LIVE_STATUSES: set[str] = {"CANC", "ABD", "PST", "POST", "SUSP", "WO", "AWD", "VOID", "CANCELLED"}
+
+
+def _is_prefixed_ledger_id(val: Any) -> bool:
+    s = str(val or "").strip()
+    return bool(s and s.startswith(_LEDGER_KEY_PREFIXES))
+
+
+def _display_game_no(mid: Any, ledger_id: Any = "") -> str:
+    m_s = str(mid or "").strip()
+    if m_s and not _is_prefixed_ledger_id(m_s):
+        return m_s
+    src_s = m_s or str(ledger_id or "").strip()
+    m_tail = re.search(r"_(\d{2,4})$", src_s)
+    if m_tail:
+        return m_tail.group(1)
+    return src_s
+
+
+def _positive_int_or_zero(val: Any) -> int:
+    if val is None or val == "":
+        return 0
+    s = str(val).strip()
+    if s.isdigit():
+        iv = int(s)
+        return iv if iv > 0 else 0
+    return 0
+
+
+def _resolve_live_info(
+    card: Dict[str, Any],
+    live_scores: Dict[str, Any],
+    *,
+    now_ts: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    """Resolve live score entry safely (`ledger_id` -> `fixture_id` -> guarded bare 3-digit `mid`) to prevent cross-round collisions."""
+    lkey = str(card.get("ledger_id") or "").strip()
+    mid = str(card.get("id") or card.get("match_id") or "").strip()
+    fid_int = _positive_int_or_zero(
+        card.get("api_fixture_id") or card.get("fixture_id") or card.get("api_game_id")
+    )
+    kts = card.get("kickoff_ts") or card.get("kickoff_timestamp") or parse_kst_timestamp(
+        card.get("match_time") or card.get("time") or card.get("kickoff_at")
+    )
+    ref_now = now_ts if now_ts is not None else time.time()
+
+    if lkey and isinstance(live_scores.get(lkey), dict):
+        return live_scores[lkey]
+    if mid and _is_prefixed_ledger_id(mid):
+        if isinstance(live_scores.get(mid), dict):
+            return live_scores[mid]
+        if mid.startswith("TOTO14_") and isinstance(live_scores.get(mid[7:]), dict):
+            return live_scores[mid[7:]]
+        if mid.startswith("BK_W5L_") and isinstance(live_scores.get(mid[7:]), dict):
+            return live_scores[mid[7:]]
+
+    if fid_int > 0:
+        fs = str(fid_int)
+        if isinstance(live_scores.get(fs), dict):
+            return live_scores[fs]
+        if isinstance(live_scores.get(f"bk_{fs}"), dict):
+            return live_scores[f"bk_{fs}"]
+
+    def _is_compatible_fallback(lv_cand: Dict[str, Any]) -> bool:
+        lv_fid = _positive_int_or_zero(lv_cand.get("fixture_id") or lv_cand.get("game_id"))
+        if fid_int > 0 and lv_fid > 0 and fid_int != lv_fid:
+            return False
+        if kts is not None and float(kts) > ref_now + 600.0 and (
+            lv_cand.get("final") or lv_cand.get("is_live") or lv_cand.get("cancelled")
+        ):
+            if fid_int <= 0 or lv_fid != fid_int:
+                return False
+        return True
+
+    if mid and not _is_prefixed_ledger_id(mid) and isinstance(live_scores.get(mid), dict):
+        cand_lv = live_scores[mid]
+        if _is_compatible_fallback(cand_lv):
+            return cand_lv
+
+    emb = card.get("live")
+    if isinstance(emb, dict) and _is_compatible_fallback(emb):
+        return emb
     return None
 
 
@@ -1163,9 +1189,13 @@ def _is_card_finished(
     *,
     sport_mode: str = "soccer",
 ) -> bool:
-    lv = _resolve_live_info(card, live_scores)
-    if isinstance(lv, dict) and lv.get("final") is True:
+    if card.get("sale_blocked") or str(card.get("pick_gate_state") or card.get("status") or "").upper() == "SALE_BLOCKED":
         return True
+    lv = _resolve_live_info(card, live_scores, now_ts=now_ts)
+    if isinstance(lv, dict):
+        st_u = str(lv.get("status") or "").strip().upper()
+        if lv.get("final") is True or lv.get("cancelled") is True or st_u in _VOID_LIVE_STATUSES:
+            return True
     win_hrs = BASKETBALL_ACTIVE_PLAY_WINDOW_HOURS if sport_mode == "basketball" else ACTIVE_PLAY_WINDOW_HOURS
     kts = card.get("kickoff_ts") or card.get("kickoff_timestamp") or parse_kst_timestamp(
         card.get("match_time") or card.get("time") or card.get("kickoff_at")
@@ -1276,6 +1306,10 @@ def _build_all_markets_table_html(card: Dict[str, Any], *, sport_mode: str = "so
 
 
 def _format_live_state_label(lv: Dict[str, Any], *, sport_mode: str = "soccer") -> Tuple[str, str, str]:
+    st_sh = str(lv.get("status") or "").strip().upper()
+    if lv.get("cancelled") or st_sh in _VOID_LIVE_STATUSES:
+        return (st_sh or "CANC"), "일정 취소·연기", "#94A3B8"
+
     raw_sc = str(
         lv.get("regulation_score")
         if (lv.get("final") and lv.get("regulation_score") and sport_mode != "basketball")
@@ -1284,9 +1318,9 @@ def _format_live_state_label(lv: Dict[str, Any], *, sport_mode: str = "soccer") 
     if ":" in raw_sc and " : " not in raw_sc:
         raw_sc = raw_sc.replace(":", " : ")
     if lv.get("final"):
-        return raw_sc, "경기 종료", "#94A3B8"
+        fin_lbl = "연장 종료" if (sport_mode == "basketball" and (st_sh == "AOT" or lv.get("overtime"))) else "경기 종료"
+        return raw_sc, fin_lbl, "#94A3B8"
 
-    st_sh = str(lv.get("status") or "").upper()
     timer_txt = str(lv.get("timer") or lv.get("clock") or "").strip()
     el = lv.get("elapsed")
 
@@ -1301,7 +1335,11 @@ def _format_live_state_label(lv: Dict[str, Any], *, sport_mode: str = "soccer") 
             "BT": "쿼터 휴식",
         }
         if st_sh in q_map:
-            t_suf = f" {timer_txt}" if timer_txt else (f" {el}분" if el and st_sh not in ("HT", "BT") else "")
+            clk = timer_txt or (str(el).strip() if el not in (None, "") else "")
+            if clk and st_sh not in ("HT", "BT"):
+                t_suf = f" {clk}" if (":" in clk or not clk.isdigit()) else f" {clk}분"
+            else:
+                t_suf = ""
             return raw_sc, f"LIVE · {q_map[st_sh]}{t_suf}", "#F87171"
         ev_raw = str(lv.get("event") or "").strip()
         if ev_raw:
@@ -1322,27 +1360,78 @@ def _format_live_state_label(lv: Dict[str, Any], *, sport_mode: str = "soccer") 
 
 
 def _build_tactical_drawer_html(card: Dict[str, Any], hm: str, aw: str, exp_sc: str, sport_mode: str) -> str:
-    """Build zero-latency native HTML5 `<details>` tactical drawer instead of slow `st.expander` widgets."""
+    """Build zero-latency native HTML5 `<details>` tactical drawer synced with `collector.py` soccer & basketball keys."""
     tsum = card.get("tactical_summary") or {}
     board_intent = str(card.get("board_intent_ko") or "").strip()
 
     if sport_mode == "basketball":
-        h_ppg = tsum.get("home_ppg") if tsum.get("home_ppg") is not None else (tsum.get("home_pts") or card.get("home_ppg"))
-        a_ppg = tsum.get("away_ppg") if tsum.get("away_ppg") is not None else (tsum.get("away_pts") or card.get("away_ppg"))
-        h_opp = tsum.get("home_opp_ppg") if tsum.get("home_opp_ppg") is not None else (tsum.get("home_pts_against") or card.get("home_opp_ppg"))
-        a_opp = tsum.get("away_opp_ppg") if tsum.get("away_opp_ppg") is not None else (tsum.get("away_pts_against") or card.get("away_opp_ppg"))
+        h_pf = (
+            tsum.get("home_pf5")
+            if tsum.get("home_pf5") is not None
+            else (tsum.get("home_ppg") if tsum.get("home_ppg") is not None else (tsum.get("home_pts") or card.get("home_ppg")))
+        )
+        a_pf = (
+            tsum.get("away_pf5")
+            if tsum.get("away_pf5") is not None
+            else (tsum.get("away_ppg") if tsum.get("away_ppg") is not None else (tsum.get("away_pts") or card.get("away_ppg")))
+        )
+        h_pa = (
+            tsum.get("home_pa5")
+            if tsum.get("home_pa5") is not None
+            else (tsum.get("home_opp_ppg") if tsum.get("home_opp_ppg") is not None else (tsum.get("home_pts_against") or card.get("home_opp_ppg")))
+        )
+        a_pa = (
+            tsum.get("away_pa5")
+            if tsum.get("away_pa5") is not None
+            else (tsum.get("away_opp_ppg") if tsum.get("away_opp_ppg") is not None else (tsum.get("away_pts_against") or card.get("away_opp_ppg")))
+        )
+        h_pace = tsum.get("home_pace")
+        a_pace = tsum.get("away_pace")
         pace_v = tsum.get("expected_pace") or tsum.get("pace") or card.get("expected_pace")
         exp_tot = tsum.get("expected_total") or card.get("expected_total")
-        if not any(x is not None and x != "" for x in (h_ppg, a_ppg, h_opp, a_opp, pace_v, exp_tot, board_intent)):
+        exp_fh = str(card.get("expected_fh_score") or "").strip()
+
+        if not any(
+            x is not None and x != ""
+            for x in (h_pf, a_pf, h_pa, a_pa, h_pace, a_pace, pace_v, exp_tot, exp_fh, board_intent)
+        ):
             return ""
-        hp_s = f"{float(h_ppg):.1f}" if h_ppg is not None else "-"
-        ap_s = f"{float(a_ppg):.1f}" if a_ppg is not None else "-"
-        ho_s = f"{float(h_opp):.1f}" if h_opp is not None else "-"
-        ao_s = f"{float(a_opp):.1f}" if a_opp is not None else "-"
-        if exp_tot is not None:
+
+        hp_s = f"{float(h_pf):.1f}" if h_pf is not None else "-"
+        ap_s = f"{float(a_pf):.1f}" if a_pf is not None else "-"
+        ho_s = f"{float(h_pa):.1f}" if h_pa is not None else "-"
+        ao_s = f"{float(a_pa):.1f}" if a_pa is not None else "-"
+
+        fh_sub = ""
+        if tsum.get("home_fh_pf") is not None or tsum.get("away_fh_pf") is not None:
+            h_fh_s = f"{float(tsum['home_fh_pf']):.1f}" if tsum.get("home_fh_pf") is not None else "-"
+            a_fh_s = f"{float(tsum['away_fh_pf']):.1f}" if tsum.get("away_fh_pf") is not None else "-"
+            fh_sub = f"<span>전반 평균득점 {h_fh_s} : {a_fh_s}</span>"
+
+        q4_sub = ""
+        if tsum.get("home_q4_net") is not None or tsum.get("away_q4_net") is not None:
+            hq4 = f"{float(tsum['home_q4_net']):+.1f}" if tsum.get("home_q4_net") is not None else "-"
+            aq4 = f"{float(tsum['away_q4_net']):+.1f}" if tsum.get("away_q4_net") is not None else "-"
+            q4_sub = f"<span>4Q 클러치 마진 {hq4} : {aq4}</span>"
+
+        fg3_sub = ""
+        if tsum.get("home_fg3") is not None or tsum.get("away_fg3") is not None:
+            h3 = f"{float(tsum['home_fg3']):.1f}" if tsum.get("home_fg3") is not None else "-"
+            a3 = f"{float(tsum['away_fg3']):.1f}" if tsum.get("away_fg3") is not None else "-"
+            fg3_sub = f"<span>3점슛 성공 {h3}개 : {a3}개</span>"
+        elif exp_fh and ":" in exp_fh:
+            fg3_sub = f"<span>전반 유력결 {html.escape(exp_fh)}</span>"
+
+        if h_pace is not None or a_pace is not None:
+            hpc = f"{float(h_pace):.1f}" if h_pace is not None else "-"
+            apc = f"{float(a_pace):.1f}" if a_pace is not None else "-"
+            c3_lbl, c3_val = "경기 템포 · 포제션", f"{hpc} : {apc}"
+        elif exp_tot is not None:
             c3_lbl, c3_val = "예상 총점 합계", f"{float(exp_tot):.1f}점"
         elif pace_v is not None:
             c3_lbl, c3_val = "예상 경기 페이스", html.escape(str(pace_v))
+        elif exp_fh and ":" in exp_fh:
+            c3_lbl, c3_val = "전반전 예상 스코어", html.escape(exp_fh)
         else:
             c3_lbl, c3_val = "예상 스코어 결", html.escape(exp_sc or "-")
 
@@ -1351,20 +1440,37 @@ def _build_tactical_drawer_html(card: Dict[str, Any], hm: str, aw: str, exp_sc: 
             notes.append(f"<div class='dj-drawer-note'><b>기준점 해독:</b> {html.escape(board_intent)}</div>")
         bk_ctx: List[str] = []
         if tsum.get("home_rest_days") is not None or tsum.get("away_rest_days") is not None:
-            bk_ctx.append(f"휴식일 {tsum.get('home_rest_days') or '-'}일 vs {tsum.get('away_rest_days') or '-'}일")
+            hb2b = " (B2B)" if tsum.get("home_b2b") else ""
+            ab2b = " (B2B)" if tsum.get("away_b2b") else ""
+            bk_ctx.append(
+                f"휴식일 {tsum.get('home_rest_days') if tsum.get('home_rest_days') is not None else '-'}일{hb2b} vs "
+                f"{tsum.get('away_rest_days') if tsum.get('away_rest_days') is not None else '-'}일{ab2b}"
+            )
         if tsum.get("home_reb") is not None or tsum.get("away_reb") is not None:
-            bk_ctx.append(f"리바운드 {tsum.get('home_reb') or '-'} vs {tsum.get('away_reb') or '-'}")
+            h_rb = f"{float(tsum['home_reb']):.1f}" if tsum.get("home_reb") is not None else "-"
+            a_rb = f"{float(tsum['away_reb']):.1f}" if tsum.get("away_reb") is not None else "-"
+            bk_ctx.append(f"리바운드 {h_rb} vs {a_rb}")
         if bk_ctx:
             notes.append(f"<div class='dj-drawer-note'><b>일정 · 리바운드:</b> {html.escape(' · '.join(bk_ctx))}</div>")
 
+        aces: List[str] = []
+        if tsum.get("home_ace"):
+            appg = f" ({float(tsum['home_ace_ppg']):.1f}점)" if tsum.get("home_ace_ppg") is not None else ""
+            aces.append(f"{hm} {tsum['home_ace']}{appg}")
+        if tsum.get("away_ace"):
+            appg = f" ({float(tsum['away_ace_ppg']):.1f}점)" if tsum.get("away_ace_ppg") is not None else ""
+            aces.append(f"{aw} {tsum['away_ace']}{appg}")
+        if aces:
+            notes.append(f"<div class='dj-drawer-note'><b>주포 매치업:</b> {html.escape(' vs '.join(aces))}</div>")
+
         return (
             f"<details class='dj-tactical-drawer'>"
-            f"<summary>{html.escape(hm)} vs {html.escape(aw)} · 세부 공수 지표 및 기준점 분석</summary>"
+            f"<summary>{html.escape(hm)} vs {html.escape(aw)} · 세부 공수 지표 및 쿼터 템포 분석</summary>"
             f"<div class='dj-drawer-body'>"
             f"<div class='dj-metric-grid'>"
-            f"<div class='dj-metric-cell'><small>평균 득점 (홈 : 원정)</small><strong>{hp_s} : {ap_s}</strong></div>"
-            f"<div class='dj-metric-cell'><small>평균 실점 (홈 : 원정)</small><strong>{ho_s} : {ao_s}</strong></div>"
-            f"<div class='dj-metric-cell'><small>{c3_lbl}</small><strong>{c3_val}</strong></div>"
+            f"<div class='dj-metric-cell'><small>최근 평균 득점 (홈 : 원정)</small><strong>{hp_s} : {ap_s}</strong>{fh_sub}</div>"
+            f"<div class='dj-metric-cell'><small>최근 평균 실점 (홈 : 원정)</small><strong>{ho_s} : {ao_s}</strong>{q4_sub}</div>"
+            f"<div class='dj-metric-cell'><small>{c3_lbl}</small><strong>{c3_val}</strong>{fg3_sub}</div>"
             f"</div>{''.join(notes)}</div></details>"
         )
 
@@ -1434,23 +1540,24 @@ def build_proto_match_card_html(
     hm = str(card.get("home") or "")
     aw = str(card.get("away") or "")
     lg = str(card.get("league") or sp["label_ko"])
-    mid = str(card.get("id") or card.get("match_id") or "")
+    mid = _display_game_no(card.get("id") or card.get("match_id"), card.get("ledger_id"))
     ko_txt = _format_kickoff_short(card)
     ref_ts = now_ts if now_ts is not None else time.time()
     kts = card.get("kickoff_ts") or parse_kst_timestamp(card.get("match_time") or card.get("time"))
     has_started = bool(kts is not None and float(kts) <= ref_ts)
 
-    lv = _resolve_live_info(card, live_scores)
+    lv = _resolve_live_info(card, live_scores, now_ts=ref_ts)
     if lv and (lv.get("is_live") or lv.get("final") or has_started) and (lv.get("score") or lv.get("regulation_score") or lv.get("final_score")):
         sc_disp, st_lbl, st_color = _format_live_state_label(lv, sport_mode=sport_mode)
         center_html = (
             f"<div class='live-score-txt'>{html.escape(sc_disp)}</div>"
             f"<span style='color:{st_color};font-size:11px;font-weight:800;'>● {html.escape(st_lbl)}</span>"
         )
-        if sport_mode == "basketball" and lv.get("quarters"):
+        q_sum = str(lv.get("quarter_summary_ko") or lv.get("quarters") or "").strip()
+        if sport_mode == "basketball" and q_sum:
             center_html += (
                 f"<div style='color:#64748B;font-size:10.5px;font-weight:600;margin-top:2px;'>"
-                f"{html.escape(str(lv['quarters']))}</div>"
+                f"{html.escape(q_sum)}</div>"
             )
     else:
         dl_badge = (
@@ -1466,6 +1573,15 @@ def build_proto_match_card_html(
     exp_sc = str(card.get("expected_score") or "").strip()
     exp_label = f"유력결 {exp_sc}" if (exp_sc and exp_sc != "-" and ":" in exp_sc) else ""
 
+    gate_state_u = str(card.get("pick_gate_state") or card.get("status") or "").strip().upper()
+    status_u = str(card.get("status") or "").strip().upper()
+    pick_txt = card.get("prob_pick") or card.get("pick")
+    is_preview_1x2 = bool(
+        pick_txt
+        and not card.get("locked_initial_pick")
+        and (status_u == "PREVIEW_1X2" or gate_state_u == "T3H_1X2_ONLY")
+    )
+
     top_cls = "match-card top3-glow" if highlight_top_rank else "match-card"
     header_pills: List[str] = []
     seen_pill_texts: set[str] = set()
@@ -1475,6 +1591,9 @@ def build_proto_match_card_html(
     if card.get("locked_initial_pick"):
         header_pills.append("<span class='vip-subtle-tag'>초기픽 고정</span>")
         seen_pill_texts.add("초기픽 고정")
+    elif is_preview_1x2:
+        header_pills.append("<span class='vip-ice-tag'>기준점 오픈 전 사전분석</span>")
+        seen_pill_texts.add("기준점 오픈 전 사전분석")
 
     st_b_clean = _clean_badge_text(card.get("stat_badge"))
     if st_b_clean and st_b_clean != exp_label and st_b_clean not in seen_pill_texts:
@@ -1498,12 +1617,24 @@ def build_proto_match_card_html(
     mkt_tbl = _build_all_markets_table_html(card, sport_mode=sport_mode)
     dom_row_html = _render_domain_chips_html(card.get("domain_badges"), limit=5)
 
-    pick_txt = card.get("prob_pick") or card.get("pick")
     odd_v = float(card.get("prob_odd") or card.get("odd") or 0.0)
     rsn_txt = str(card.get("reason") or card.get("pick_gate_reason") or "").strip()
     grain_lbl = _humanize_score_grain(card.get("score_grain"))
 
-    if pick_txt:
+    if pick_txt and is_preview_1x2:
+        odd_tag = f" · {odd_v:.2f}배" if odd_v > 1.0 else ""
+        right_parts = [p for p in (grain_lbl, exp_label) if p]
+        right_tag = html.escape(" · ".join(right_parts)) if right_parts else "기준점 오픈 후 확정"
+        pick_box_html = (
+            f"<div class='pick-callout' style='border-left:3px solid #38BDF8;background:linear-gradient(90deg, rgba(56,189,248,0.09) 0%, rgba(12,18,32,0.85) 100%);'>"
+            f"<div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;'>"
+            f"<div><span style='color:#7DD3FC;font-size:11.3px;font-weight:800;letter-spacing:0.3px;'>핸디 · 언오버 오픈 전 일반 승무패 사전 분석</span>"
+            f"<div style='color:#F8FAFC;font-size:18px;font-weight:800;margin-top:2px;'>{html.escape(str(pick_txt))}<span style='color:#BAE6FD;'>{odd_tag}</span></div></div>"
+            f"<span class='vip-ice-tag'>{right_tag}</span></div>"
+            f"<div style='color:#CBD5E1;font-size:12.5px;margin-top:8px;line-height:1.6;'>{html.escape(rsn_txt)}</div>"
+            f"</div>"
+        )
+    elif pick_txt:
         odd_tag = f" · {odd_v:.2f}배" if odd_v > 1.0 else ""
         right_parts = [p for p in (grain_lbl, exp_label) if p]
         right_tag = html.escape(" · ".join(right_parts)) if right_parts else "정석 타점"
@@ -1517,8 +1648,12 @@ def build_proto_match_card_html(
             f"</div>"
         )
     else:
-        gate_state = str(card.get("pick_gate_state") or card.get("status") or "").upper()
-        gate_ko = "실전 스탯 확인 대기" if gate_state == "DATA_PENDING" else "기준점 오픈 대기"
+        if card.get("sale_blocked") or gate_state_u == "SALE_BLOCKED":
+            gate_ko = "베트맨 발매차단 · 제외"
+        elif gate_state_u == "DATA_PENDING":
+            gate_ko = "실전 스탯 확인 대기"
+        else:
+            gate_ko = "기준점 오픈 대기"
         pick_box_html = (
             f"<div style='background:#090E1A;border:1px dashed rgba(148,163,184,0.25);border-radius:10px;padding:12px 16px;margin-top:8px;'>"
             f"<b style='color:#94A3B8;font-size:13px;'>공식픽 산출 보류 ({html.escape(gate_ko)})</b>"
@@ -1565,38 +1700,52 @@ def _collect_active_manager_slate(
     *,
     sport_mode: str = "soccer",
 ) -> List[Dict[str, Any]]:
+    """Collect active upcoming & LIVE Manager TOP 10 keyed by `ledger_id` without resurrecting withdrawn/archived locks."""
     sp = _sport_paths(sport_mode)
-    merged_by_mid: Dict[str, Dict[str, Any]] = {}
+    expected_eng = sp["engine_version"]
+    merged_by_key: Dict[str, Dict[str, Any]] = {}
 
-    for p in _extract_manager_list(manager_data):
+    has_authoritative_slate = bool(
+        isinstance(manager_data, dict)
+        and isinstance(manager_data.get("owner_private_slate"), list)
+        and (not manager_data.get("engine_version") or manager_data.get("engine_version") == expected_eng)
+    )
+
+    for p in _extract_manager_list(manager_data if isinstance(manager_data, dict) else {}):
         if not isinstance(p, dict) or _is_card_finished(p, live_scores, now_ts, sport_mode=sport_mode):
             continue
+        if p.get("engine_version") and p.get("engine_version") != expected_eng:
+            continue
+        lkey = str(p.get("ledger_id") or "").strip()
         mid = str(p.get("match_id") or p.get("id") or "").strip()
         pk_val = p.get("raw_pick") or p.get("pick") or p.get("label")
-        if mid and pk_val:
+        ukey = lkey or mid
+        if ukey and pk_val:
             item = dict(p)
             item.setdefault("raw_pick", pk_val)
-            merged_by_mid[mid] = item
+            merged_by_key[ukey] = item
 
-    locks_doc = load_cached_json(sp["locks_path"], {}) or {}
-    mgr_locks = locks_doc.get("manager_locks") if isinstance(locks_doc.get("manager_locks"), dict) else {}
-    expected_eng = sp["engine_version"]
-    for mid_lk, v_lk in mgr_locks.items():
-        if not isinstance(v_lk, dict):
-            continue
-        pk_val = v_lk.get("raw_pick") or v_lk.get("pick") or v_lk.get("label")
-        if not pk_val:
-            continue
-        if sport_mode == "soccer" and v_lk.get("engine_version") and v_lk.get("engine_version") != expected_eng:
-            continue
-        mid = str(v_lk.get("match_id") or mid_lk or "").strip()
-        if not mid or mid in merged_by_mid or _is_card_finished(v_lk, live_scores, now_ts, sport_mode=sport_mode):
-            continue
-        item = dict(v_lk)
-        item.setdefault("raw_pick", pk_val)
-        merged_by_mid[mid] = item
+    if not has_authoritative_slate and not merged_by_key:
+        locks_doc = load_cached_json(sp["locks_path"], {}) or {}
+        mgr_locks = locks_doc.get("manager_locks") if isinstance(locks_doc.get("manager_locks"), dict) else {}
+        for k_lk, v_lk in mgr_locks.items():
+            if not isinstance(v_lk, dict):
+                continue
+            pk_val = v_lk.get("raw_pick") or v_lk.get("pick") or v_lk.get("label")
+            if not pk_val:
+                continue
+            if v_lk.get("engine_version") and v_lk.get("engine_version") != expected_eng:
+                continue
+            lkey = str(v_lk.get("ledger_id") or (k_lk if _is_prefixed_ledger_id(k_lk) else "") or "").strip()
+            mid = str(v_lk.get("match_id") or k_lk or "").strip()
+            ukey = lkey or mid
+            if not ukey or ukey in merged_by_key or _is_card_finished(v_lk, live_scores, now_ts, sport_mode=sport_mode):
+                continue
+            item = dict(v_lk)
+            item.setdefault("raw_pick", pk_val)
+            merged_by_key[ukey] = item
 
-    out_list = list(merged_by_mid.values())
+    out_list = list(merged_by_key.values())
     out_list.sort(
         key=lambda x: (
             int(x.get("owner_rank") or x.get("rank") or 99),
@@ -1620,17 +1769,26 @@ def render_manager_section(
     now_ts = time.time()
     slate = _collect_active_manager_slate(manager_data, ls_map, now_ts, sport_mode=sport_mode)
 
+    proto_by_lkey: Dict[str, Dict[str, Any]] = {}
+    proto_by_fid: Dict[int, Dict[str, Any]] = {}
+    proto_by_pair: Dict[Tuple[str, str], Dict[str, Any]] = {}
     proto_by_id: Dict[str, Dict[str, Any]] = {}
-    proto_by_teams: Dict[str, Dict[str, Any]] = {}
     for pc in (proto_cards or []):
         if not isinstance(pc, dict):
             continue
+        p_lkey = str(pc.get("ledger_id") or "").strip()
+        if p_lkey:
+            proto_by_lkey[p_lkey] = pc
+        p_fid = _positive_int_or_zero(pc.get("api_fixture_id") or pc.get("fixture_id"))
+        if p_fid > 0:
+            proto_by_fid[p_fid] = pc
+        p_hm = normalize_alias_key(pc.get("home"))
+        p_aw = normalize_alias_key(pc.get("away"))
+        if p_hm and p_aw:
+            proto_by_pair[(p_hm, p_aw)] = pc
         pid = str(pc.get("id") or pc.get("match_id") or "").strip()
         if pid:
             proto_by_id[pid] = pc
-        tk = f"{str(pc.get('home') or '').strip()}|{str(pc.get('away') or '').strip()}"
-        if tk != "|":
-            proto_by_teams[tk] = pc
 
     if role == ROLE_ADMIN:
         c_head, c_btn = st.columns([3.2, 1])
@@ -1655,10 +1813,29 @@ def render_manager_section(
     html_blocks: List[str] = []
 
     for idx, p in enumerate(visible, start=1):
-        mid = str(p.get("match_id") or p.get("id") or "").strip()
+        lkey_m = str(p.get("ledger_id") or "").strip()
+        raw_mid = str(p.get("match_id") or p.get("id") or "").strip()
+        mid = _display_game_no(raw_mid, lkey_m)
         hm_raw = str(p.get("home") or "")
         aw_raw = str(p.get("away") or "")
-        pc_ref = proto_by_id.get(mid) or proto_by_teams.get(f"{hm_raw.strip()}|{aw_raw.strip()}") or {}
+        fid_m = _positive_int_or_zero(p.get("fixture_id") or p.get("api_fixture_id"))
+        hm_nk, aw_nk = normalize_alias_key(hm_raw), normalize_alias_key(aw_raw)
+
+        pc_ref: Dict[str, Any] = {}
+        if lkey_m and lkey_m in proto_by_lkey:
+            pc_ref = proto_by_lkey[lkey_m]
+        elif fid_m > 0 and fid_m in proto_by_fid:
+            pc_ref = proto_by_fid[fid_m]
+        elif (hm_nk, aw_nk) in proto_by_pair:
+            pc_ref = proto_by_pair[(hm_nk, aw_nk)]
+        elif raw_mid in proto_by_id:
+            cand_pc = proto_by_id[raw_mid]
+            if (
+                normalize_alias_key(cand_pc.get("home")) == hm_nk
+                and normalize_alias_key(cand_pc.get("away")) == aw_nk
+            ):
+                pc_ref = cand_pc
+
         enriched: Dict[str, Any] = {**pc_ref, **{k: v for k, v in p.items() if v not in (None, "", [], {})}}
         um = enriched.get("ui_display_meta") or pc_ref.get("ui_display_meta") or {}
 
@@ -1707,17 +1884,18 @@ def render_manager_section(
         )
         has_started_m = bool(kts_m is not None and float(kts_m) <= now_ts)
 
-        lv_m = _resolve_live_info(enriched, ls_map)
+        lv_m = _resolve_live_info(enriched, ls_map, now_ts=now_ts)
         if lv_m and (lv_m.get("is_live") or has_started_m) and not lv_m.get("final") and (lv_m.get("score") or lv_m.get("regulation_score") or lv_m.get("final_score")):
             sc_m, st_m, col_m = _format_live_state_label(lv_m, sport_mode=sport_mode)
             center_m_html = (
                 f"<div class='live-score-txt'>{html.escape(sc_m)}</div>"
                 f"<span style='color:{col_m};font-size:11px;font-weight:800;'>● {html.escape(st_m)}</span>"
             )
-            if sport_mode == "basketball" and lv_m.get("quarters"):
+            q_sum_m = str(lv_m.get("quarter_summary_ko") or lv_m.get("quarters") or "").strip()
+            if sport_mode == "basketball" and q_sum_m:
                 center_m_html += (
                     f"<div style='color:#64748B;font-size:10.5px;font-weight:600;margin-top:2px;'>"
-                    f"{html.escape(str(lv_m['quarters']))}</div>"
+                    f"{html.escape(q_sum_m)}</div>"
                 )
         elif has_started_m:
             center_m_html = (
@@ -1794,10 +1972,128 @@ def render_manager_section(
             unsafe_allow_html=True,
         )
 
-
 # ---------------------------------------------------------------------------
 # 5. Mtime-Cached Scorecard Ledgers (Public 3-Way + Admin-Exclusive 4-Way with Manager Picks)
 # ---------------------------------------------------------------------------
+def _pair_day_sig_for_app(home: Any, away: Any, raw_time: Any, ts_hint: Any = None) -> str:
+    hm_k = normalize_alias_key(home)
+    aw_k = normalize_alias_key(away)
+    if not hm_k or not aw_k:
+        return ""
+    kts: Optional[float] = None
+    if ts_hint not in (None, "", 0, 0.0):
+        try:
+            fv = float(ts_hint)
+            if fv > 1_000_000_000:
+                kts = fv
+        except (TypeError, ValueError):
+            kts = None
+    if kts is None:
+        kts = parse_kst_timestamp(raw_time)
+    if kts is not None:
+        day_s = datetime.fromtimestamp(float(kts), tz=KST).strftime("%Y-%m-%d")
+    else:
+        raw_s = str(raw_time or "").strip()
+        m_ymd = re.search(r"(\d{2,4})[.\-/](\d{1,2})[.\-/](\d{1,2})", raw_s)
+        if m_ymd:
+            yr = int(m_ymd.group(1))
+            yr_full = yr + 2000 if yr < 100 else yr
+            day_s = f"{yr_full:04d}-{int(m_ymd.group(2)):02d}-{int(m_ymd.group(3)):02d}"
+        else:
+            day_s = raw_s[:10]
+    return f"{hm_k}__{aw_k}__{day_s}"
+
+
+def _is_valid_sport_engine_row(obj: Dict[str, Any], expected_ver: str) -> bool:
+    ver = str(obj.get("engine_version") or obj.get("analysis_version") or "").strip()
+    return (not ver) or (ver == expected_ver)
+
+
+def _clean_toto_mark_str(raw_mk: Any) -> str:
+    s = str(raw_mk or "").strip().replace("⑤", "5")
+    for pfx in ("단통 ", "복수 ", "일반 ", "단통", "복수", "일반"):
+        if s.startswith(pfx):
+            s = s[len(pfx):].strip()
+    return s
+
+
+def _extract_toto_round_and_no(mid: Any, round_hint: Any = None, game_hint: Any = None) -> Tuple[str, int]:
+    r_str = str(round_hint or "").strip()
+    g_no = _positive_int_or_zero(game_hint)
+    s = str(mid or "").strip()
+    for pfx in ("TOTO14_", "BK_W5L_"):
+        if s.startswith(pfx):
+            s = s[len(pfx):]
+    m_g = re.match(r"^(?:G011|T14|W5L|BK101)_([A-Za-z0-9]+)_(\d{1,2})$", s)
+    if m_g:
+        if not r_str:
+            r_str = m_g.group(1)
+        if g_no <= 0:
+            g_no = int(m_g.group(2))
+    elif g_no <= 0:
+        m_tail = re.search(r"_(\d{1,2})$", s)
+        if m_tail:
+            g_no = int(m_tail.group(1))
+    return r_str, g_no
+
+
+def _format_toto_slip_label(round_s: str, game_no: int, fallback_mid: str) -> str:
+    if round_s and game_no > 0:
+        return f"{round_s}회차 · {game_no:02d}경기"
+    if game_no > 0:
+        return f"제 {game_no:02d}경기"
+    if round_s:
+        return f"{round_s}회차"
+    return _display_game_no(fallback_mid, fallback_mid)
+
+
+def _remember_top3_snapshots(
+    sport_mode: str,
+    dash_doc: Dict[str, Any],
+    locks_doc: Dict[str, Any],
+    expected_ver: str,
+) -> Dict[str, Dict[str, Any]]:
+    """Capture active & archived TOP 3 metadata so settled TOP 3 games remain visible after `top3_locks.pop()`."""
+    snap_bucket = _TOP3_SEEN_SNAPSHOTS.setdefault(sport_mode, {})
+    top3_locks = locks_doc.get("top3_locks") if isinstance(locks_doc.get("top3_locks"), dict) else {}
+    top3_arch = locks_doc.get("top3_archive") if isinstance(locks_doc.get("top3_archive"), dict) else {}
+
+    sources: List[Tuple[str, Dict[str, Any]]] = []
+    for k_a, v_a in top3_arch.items():
+        if isinstance(v_a, dict):
+            sources.append((str(k_a or ""), v_a))
+    for k_l, v_l in top3_locks.items():
+        if isinstance(v_l, dict):
+            sources.append((str(k_l or ""), v_l))
+    for idx_d, c_d in enumerate((dash_doc.get("top3") or []), start=1):
+        if isinstance(c_d, dict):
+            c_copy = dict(c_d)
+            c_copy.setdefault("top3_rank", idx_d)
+            sources.append((str(c_d.get("ledger_id") or ""), c_copy))
+
+    for k_hint, item in sources:
+        if not _is_valid_sport_engine_row(item, expected_ver):
+            continue
+        lkey = str(item.get("ledger_id") or (k_hint if _is_prefixed_ledger_id(k_hint) else "") or "").strip()
+        psig = _pair_day_sig_for_app(
+            item.get("home"),
+            item.get("away"),
+            item.get("match_time") or item.get("time"),
+            item.get("kickoff_ts") or item.get("kickoff_timestamp"),
+        )
+        info = {
+            "top3_rank": int(item.get("top3_rank") or item.get("top_rank") or 1),
+            "expected_score": str(item.get("expected_score") or "").strip(),
+            "decimal_odds": float(item.get("decimal_odds") or item.get("prob_odd") or item.get("odd") or 0.0),
+            "reason": str(item.get("reason") or "").strip(),
+        }
+        if lkey:
+            snap_bucket[f"LKEY:{lkey}"] = info
+        if psig:
+            snap_bucket[f"PAIR:{psig}"] = info
+    return snap_bucket
+
+
 def _load_settled_public_ledger(
     sport_mode: str,
     live_scores: Dict[str, Any],
@@ -1806,33 +2102,62 @@ def _load_settled_public_ledger(
     db_path: Path = sp["db_path"]
     wal_path = Path(f"{db_path}-wal")
     locks_path: Path = sp["locks_path"]
+    dash_path: Path = sp["dashboard_path"]
     live_path: Path = sp["live_path"]
+    expected_ver: str = sp["engine_version"]
+
+    dash_doc = load_cached_json(dash_path, {}) or {}
+    locks_doc = load_cached_json(locks_path, {}) or {}
+    top3_snaps = _remember_top3_snapshots(
+        sport_mode,
+        dash_doc if isinstance(dash_doc, dict) else {},
+        locks_doc if isinstance(locks_doc, dict) else {},
+        expected_ver,
+    )
 
     cache_key = f"pub_ledger_{sport_mode}"
     sig = (
         _file_mtime_sig(db_path)[0],
         _file_mtime_sig(wal_path)[0],
         _file_mtime_sig(locks_path)[0],
-        _file_mtime_sig(LIVE_SCORES_PATH)[0],
+        _file_mtime_sig(dash_path)[0],
         _file_mtime_sig(live_path)[0],
+        len(top3_snaps),
     )
     cached = _SQLITE_LEDGER_CACHE.get(cache_key)
     if cached is not None and cached[0] == sig:
         return cached[1]
 
-    locks_doc = load_cached_json(locks_path, {}) or {}
     proto_locks = locks_doc.get("proto_locks") if isinstance(locks_doc.get("proto_locks"), dict) else {}
-    top3_locks = locks_doc.get("top3_locks") if isinstance(locks_doc.get("top3_locks"), dict) else {}
     toto_locks = (
         locks_doc.get("w5l14_locks")
         if (sport_mode == "basketball" and isinstance(locks_doc.get("w5l14_locks"), dict))
         else (locks_doc.get("toto14_locks") if isinstance(locks_doc.get("toto14_locks"), dict) else {})
     )
 
+    proto_lock_by_pair: Dict[str, Dict[str, Any]] = {}
+    for v_pl in proto_locks.values():
+        if isinstance(v_pl, dict) and _is_valid_sport_engine_row(v_pl, expected_ver):
+            ps_pl = _pair_day_sig_for_app(
+                v_pl.get("home"), v_pl.get("away"), v_pl.get("match_time"), v_pl.get("kickoff_ts")
+            )
+            if ps_pl:
+                proto_lock_by_pair.setdefault(ps_pl, v_pl)
+
+    toto_lock_by_pair: Dict[str, Dict[str, Any]] = {}
+    for v_tl in toto_locks.values():
+        if isinstance(v_tl, dict) and _is_valid_sport_engine_row(v_tl, expected_ver):
+            ps_tl = _pair_day_sig_for_app(
+                v_tl.get("home"), v_tl.get("away"), v_tl.get("match_time") or v_tl.get("time")
+            )
+            if ps_tl:
+                toto_lock_by_pair.setdefault(ps_tl, v_tl)
+
     proto_settled: List[Dict[str, Any]] = []
     top3_settled: List[Dict[str, Any]] = []
     toto_settled: List[Dict[str, Any]] = []
-    seen_mids: set[str] = set()
+    seen_proto_tokens: set[str] = set()
+    seen_toto_tokens: set[str] = set()
 
     raw_rows: List[Dict[str, Any]] = []
     if db_path.is_file():
@@ -1843,26 +2168,52 @@ def _load_settled_public_ledger(
                     for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
                 }
                 if "predictions" in tables:
-                    for row in conn.execute("SELECT * FROM predictions ORDER BY id DESC LIMIT 500").fetchall():
+                    for row in conn.execute("SELECT * FROM predictions ORDER BY id DESC LIMIT 600").fetchall():
                         raw_rows.append(dict(row))
         except Exception:
             pass
 
+    now_ep = time.time()
     for r in raw_rows:
+        if not _is_valid_sport_engine_row(r, expected_ver):
+            continue
         mid = str(r.get("match_id") or "").strip()
-        if not mid or mid in seen_mids:
+        if not mid:
             continue
         is_toto = bool(int(r.get("is_toto14") or 0) == 1)
-        act_res = str(r.get("actual_result") or "").upper()
+        hm_nm = str(r.get("home_team") or "").strip()
+        aw_nm = str(r.get("away_team") or "").strip()
+        mtime = str(r.get("match_time") or "").strip()
+        kts = r.get("kickoff_ts") or parse_kst_timestamp(mtime) or 0.0
+        psig = _pair_day_sig_for_app(hm_nm, aw_nm, mtime, kts)
+
+        act_res = str(r.get("actual_result") or "").strip().upper()
         act_sc = str(r.get("actual_score") or "").replace(" ", "").strip()
         if act_sc == "-:-":
             act_sc = ""
 
         lv = _resolve_live_info(
-            {"id": mid, "api_fixture_id": r.get("api_fixture_id")},
+            {
+                "id": mid,
+                "ledger_id": mid if _is_prefixed_ledger_id(mid) else "",
+                "api_fixture_id": r.get("api_fixture_id"),
+                "match_time": mtime,
+                "kickoff_ts": kts if kts else None,
+            },
             live_scores,
+            now_ts=now_ep,
         )
-        if (act_res != "FINISHED" or not act_sc) and isinstance(lv, dict) and lv.get("final") is True:
+
+        is_void_cancelled = bool(
+            act_res in ("CANCELLED", "VOID")
+            or act_sc.upper() in _VOID_LIVE_STATUSES
+            or (
+                isinstance(lv, dict)
+                and (lv.get("cancelled") or str(lv.get("status") or "").strip().upper() in _VOID_LIVE_STATUSES)
+            )
+        )
+
+        if not is_void_cancelled and (act_res != "FINISHED" or not act_sc) and isinstance(lv, dict) and lv.get("final") is True:
             cand_sc = str(
                 lv.get("final_score")
                 if sport_mode == "basketball"
@@ -1872,80 +2223,133 @@ def _load_settled_public_ledger(
                 act_sc = cand_sc
                 act_res = "FINISHED"
 
-        m_sc = re.match(r"^(\d+):(\d+)$", act_sc) if (act_res == "FINISHED" and act_sc) else None
-        if not m_sc:
+        m_sc = re.match(r"^(\d+):(\d+)$", act_sc) if (not is_void_cancelled and act_res == "FINISHED" and act_sc) else None
+        if not m_sc and not is_void_cancelled:
             continue
 
-        seen_mids.add(mid)
-        hg, ag = int(m_sc.group(1)), int(m_sc.group(2))
-        kts = r.get("kickoff_ts") or parse_kst_timestamp(r.get("match_time")) or 0.0
+        dedup_toks = [f"MID:{mid}"]
+        if psig:
+            dedup_toks.append(f"PAIR:{psig}")
+        target_seen = seen_toto_tokens if is_toto else seen_proto_tokens
+        if any(t in target_seen for t in dedup_toks):
+            continue
+        target_seen.update(dedup_toks)
+
+        hg = int(m_sc.group(1)) if m_sc else 0
+        ag = int(m_sc.group(2)) if m_sc else 0
 
         if is_toto:
-            tlk = toto_locks.get(mid) if isinstance(toto_locks.get(mid), dict) else {}
-            single_mk = str(r.get("prob_pick") or tlk.get("primary_mark") or "").strip()
-            ticket_mk = str(r.get("ev_pick") or tlk.get("ticket_pick") or single_mk).strip()
-            hit_single = r.get("is_correct_prob")
-            if hit_single is None:
-                hit_single = _grade_pick_any_sport(single_mk, hg, ag, sport_mode=sport_mode)
-            hit_ticket = r.get("is_correct_ev")
-            if hit_ticket is None:
-                hit_ticket = _grade_pick_any_sport(ticket_mk, hg, ag, sport_mode=sport_mode)
+            stripped_t = mid[7:] if mid.startswith(("TOTO14_", "BK_W5L_")) else mid
+            tlk = (
+                toto_locks.get(mid)
+                if isinstance(toto_locks.get(mid), dict)
+                else (
+                    toto_locks.get(stripped_t)
+                    if isinstance(toto_locks.get(stripped_t), dict)
+                    else (toto_lock_by_pair.get(psig) or {})
+                )
+            )
+            single_mk = _clean_toto_mark_str(tlk.get("primary_mark") or r.get("prob_pick"))
+            ticket_mk = _clean_toto_mark_str(
+                r.get("ev_pick") or tlk.get("multi_pick_label") or tlk.get("ticket_pick") or single_mk
+            )
+            if is_void_cancelled:
+                hit_single = None
+                hit_ticket = None
+                f_score_str = "취소·연기"
+            else:
+                is_bk_w5l = bool(sport_mode == "basketball")
+                hit_single = r.get("is_correct_prob")
+                if hit_single is None:
+                    hit_single = _grade_pick_any_sport(single_mk, hg, ag, sport_mode=sport_mode, is_w5l14=is_bk_w5l)
+                hit_ticket = r.get("is_correct_ev")
+                if hit_ticket is None:
+                    hit_ticket = _grade_pick_any_sport(ticket_mk, hg, ag, sport_mode=sport_mode, is_w5l14=is_bk_w5l)
+                f_score_str = f"{hg}:{ag}"
+
+            r_id_t, g_no_t = _extract_toto_round_and_no(mid, tlk.get("round_id"), tlk.get("game_no"))
             exp_sc = str(tlk.get("expected_score") or r.get("expected_score") or "").strip()
             toto_settled.append({
                 "id": int(r.get("id") or 0),
-                "match_id": mid,
+                "match_id": _format_toto_slip_label(r_id_t, g_no_t, mid),
+                "ledger_id": mid,
+                "is_toto_row": True,
+                "_toto_round": int(r_id_t) if r_id_t.isdigit() else 0,
+                "_toto_game_no": g_no_t,
                 "league": str(r.get("league") or sp["label_ko"]),
-                "home": str(r.get("home_team") or ""),
-                "away": str(r.get("away_team") or ""),
-                "match_time": str(r.get("match_time") or ""),
+                "home": hm_nm,
+                "away": aw_nm,
+                "match_time": mtime,
                 "kickoff_ts": float(kts or 0.0),
-                "single_pick": single_mk,
-                "ticket_pick": ticket_mk,
+                "single_pick": single_mk or "-",
+                "ticket_pick": ticket_mk or single_mk or "-",
                 "expected_score": exp_sc,
-                "final_score": f"{hg}:{ag}",
+                "final_score": f_score_str,
+                "void_cancelled": is_void_cancelled,
                 "hit_single": int(hit_single) if hit_single is not None else None,
-                "hit": int(hit_ticket) if hit_ticket is not None else (int(hit_single) if hit_single is not None else None),
+                "hit": (
+                    int(hit_ticket)
+                    if hit_ticket is not None
+                    else (int(hit_single) if hit_single is not None else None)
+                ),
                 "reason": str(r.get("ai_note") or tlk.get("reason_ko") or "").strip(),
             })
         else:
-            plk = proto_locks.get(mid) if isinstance(proto_locks.get(mid), dict) else {}
-            t3_info = top3_locks.get(mid) if isinstance(top3_locks.get(mid), dict) else None
+            plk = (
+                proto_locks.get(mid)
+                if isinstance(proto_locks.get(mid), dict)
+                else (proto_lock_by_pair.get(psig) or {})
+            )
+            t3_info = top3_snaps.get(f"LKEY:{mid}") or (top3_snaps.get(f"PAIR:{psig}") if psig else None)
             pk = str(r.get("prob_pick") or plk.get("raw_pick") or "").strip()
             if not pk:
                 continue
-            odd_v = float(plk.get("decimal_odds") or plk.get("odd") or r.get("decimal_odds") or 0.0)
+            odd_v = float(
+                plk.get("decimal_odds")
+                or plk.get("odd")
+                or ((t3_info or {}).get("decimal_odds") if t3_info else 0.0)
+                or 0.0
+            )
             if odd_v <= 1.0:
-                if pk == "일반 승" and r.get("odd_h"):
+                if pk in ("일반 승", "단통 승", "승") and r.get("odd_h"):
                     odd_v = float(r.get("odd_h") or 0.0)
-                elif pk == "일반 무" and r.get("odd_d"):
+                elif pk in ("일반 무", "단통 무", "무", "일반 무승부", "무승부") and r.get("odd_d"):
                     odd_v = float(r.get("odd_d") or 0.0)
-                elif pk == "일반 패" and r.get("odd_a"):
+                elif pk in ("일반 패", "단통 패", "패") and r.get("odd_a"):
                     odd_v = float(r.get("odd_a") or 0.0)
-            hit_p = r.get("is_correct_prob")
-            if hit_p is None:
-                hit_p = _grade_pick_any_sport(pk, hg, ag, sport_mode=sport_mode)
+
+            if is_void_cancelled:
+                hit_p = None
+                f_score_str = "취소·연기"
+            else:
+                hit_p = r.get("is_correct_prob")
+                if hit_p is None:
+                    hit_p = _grade_pick_any_sport(pk, hg, ag, sport_mode=sport_mode)
+                f_score_str = f"{hg}:{ag}"
+
             exp_sc = str(
                 plk.get("expected_score")
                 or ((t3_info or {}).get("expected_score") if t3_info else "")
-                or r.get("expected_score")
                 or ""
             ).strip()
             top3_rk = int((t3_info or {}).get("top3_rank") or 0) if t3_info is not None else 0
             entry = {
                 "id": int(r.get("id") or 0),
-                "match_id": mid,
+                "match_id": _display_game_no(plk.get("match_id") or mid, mid),
+                "ledger_id": mid,
                 "league": str(r.get("league") or sp["label_ko"]),
-                "home": str(r.get("home_team") or ""),
-                "away": str(r.get("away_team") or ""),
-                "match_time": str(r.get("match_time") or ""),
+                "home": hm_nm,
+                "away": aw_nm,
+                "match_time": mtime,
                 "kickoff_ts": float(kts or 0.0),
                 "raw_pick": pk,
                 "decimal_odds": odd_v,
                 "expected_score": exp_sc,
-                "final_score": f"{hg}:{ag}",
+                "final_score": f_score_str,
+                "void_cancelled": is_void_cancelled,
                 "hit": int(hit_p) if hit_p is not None else None,
                 "top3_rank": top3_rk,
-                "reason": str(r.get("ai_note") or plk.get("reason") or "").strip(),
+                "reason": str(r.get("ai_note") or plk.get("reason_ko") or plk.get("reason") or "").strip(),
             }
             proto_settled.append(entry)
             if t3_info is not None:
@@ -1954,7 +2358,13 @@ def _load_settled_public_ledger(
     sort_fn = lambda x: (float(x.get("kickoff_ts") or 0.0), int(x.get("id") or 0))
     proto_settled.sort(key=sort_fn, reverse=True)
     top3_settled.sort(key=sort_fn, reverse=True)
-    toto_settled.sort(key=sort_fn, reverse=True)
+    toto_settled.sort(
+        key=lambda x: (
+            -int(x.get("_toto_round") or 0),
+            int(x.get("_toto_game_no") or 99) if int(x.get("_toto_game_no") or 0) > 0 else 99,
+            -float(x.get("kickoff_ts") or 0.0),
+        )
+    )
     result = {
         "top3": top3_settled,
         "proto": proto_settled,
@@ -1976,6 +2386,7 @@ def _load_manager_scorecard_entries(
     locks_path: Path = sp["locks_path"]
     mgr_path: Path = sp["manager_path"]
     live_path: Path = sp["live_path"]
+    expected_ver: str = sp["engine_version"]
 
     cache_key = f"mgr_ledger_{sport_mode}"
     sig = (
@@ -1983,15 +2394,17 @@ def _load_manager_scorecard_entries(
         _file_mtime_sig(wal_path)[0],
         _file_mtime_sig(locks_path)[0],
         _file_mtime_sig(mgr_path)[0],
-        _file_mtime_sig(LIVE_SCORES_PATH)[0],
         _file_mtime_sig(live_path)[0],
     )
     cached = _SQLITE_LEDGER_CACHE.get(cache_key)
     if cached is not None and cached[0] == sig:
         return cached[1]
 
-    entries_by_mid: Dict[str, Dict[str, Any]] = {}
+    entries_by_key: Dict[str, Dict[str, Any]] = {}
+    key_by_pair: Dict[str, str] = {}
+    key_by_fid: Dict[int, str] = {}
     proto_settled_scores: Dict[str, str] = {}
+    proto_void_keys: set[str] = set()
 
     if db_path.is_file():
         try:
@@ -2002,32 +2415,47 @@ def _load_manager_scorecard_entries(
                 }
                 if "predictions" in tables:
                     for rp in conn.execute(
-                        "SELECT * FROM predictions WHERE COALESCE(is_toto14, 0) = 0 ORDER BY id DESC LIMIT 300"
+                        "SELECT * FROM predictions WHERE COALESCE(is_toto14, 0) = 0 ORDER BY id DESC LIMIT 400"
                     ).fetchall():
                         rp_d = dict(rp)
+                        if not _is_valid_sport_engine_row(rp_d, expected_ver):
+                            continue
                         mid_p = str(rp_d.get("match_id") or "").strip()
-                        sc_p = str(rp_d.get("actual_score") or "").strip()
-                        if (
-                            mid_p
-                            and str(rp_d.get("actual_result") or "").upper() == "FINISHED"
-                            and sc_p
-                            and sc_p != "-:-"
-                        ):
-                            proto_settled_scores[mid_p] = sc_p
+                        res_p = str(rp_d.get("actual_result") or "").strip().upper()
+                        sc_p = str(rp_d.get("actual_score") or "").replace(" ", "").strip()
+                        ps_p = _pair_day_sig_for_app(rp_d.get("home_team"), rp_d.get("away_team"), rp_d.get("match_time"))
+                        if res_p in ("CANCELLED", "VOID") or sc_p.upper() in _VOID_LIVE_STATUSES:
+                            if mid_p:
+                                proto_void_keys.add(mid_p)
+                            if ps_p:
+                                proto_void_keys.add(f"PAIR:{ps_p}")
+                        elif res_p == "FINISHED" and sc_p and sc_p != "-:-":
+                            if mid_p:
+                                proto_settled_scores[mid_p] = sc_p
+                            if ps_p:
+                                proto_settled_scores[f"PAIR:{ps_p}"] = sc_p
 
                 if "manager_predictions" in tables:
                     for rm in conn.execute(
-                        "SELECT * FROM manager_predictions ORDER BY id DESC LIMIT 200"
+                        "SELECT * FROM manager_predictions ORDER BY id DESC LIMIT 300"
                     ).fetchall():
                         rm_d = dict(rm)
-                        mid_m = str(rm_d.get("match_id") or "").strip()
-                        if not mid_m:
+                        if not _is_valid_sport_engine_row(rm_d, expected_ver):
                             continue
-                        act_sc_m = str(rm_d.get("actual_score") or "").strip()
+                        lkey_m = str(rm_d.get("match_id") or "").strip()
+                        if not lkey_m:
+                            continue
+                        act_sc_m = str(rm_d.get("actual_score") or "").replace(" ", "").strip()
                         if act_sc_m == "-:-":
                             act_sc_m = ""
-                        entries_by_mid[mid_m] = {
-                            "match_id": mid_m,
+                        fid_m = _positive_int_or_zero(rm_d.get("api_fixture_id"))
+                        kts_m = rm_d.get("kickoff_ts") or parse_kst_timestamp(rm_d.get("match_time"))
+                        ps_m = _pair_day_sig_for_app(
+                            rm_d.get("home_team"), rm_d.get("away_team"), rm_d.get("match_time"), kts_m
+                        )
+                        entries_by_key[lkey_m] = {
+                            "match_id": _display_game_no(lkey_m, lkey_m),
+                            "ledger_id": lkey_m,
                             "owner_rank": int(rm_d.get("owner_rank") or 0),
                             "league": str(rm_d.get("league") or sp["label_ko"]),
                             "home": str(rm_d.get("home_team") or ""),
@@ -2039,37 +2467,102 @@ def _load_manager_scorecard_entries(
                             "role_ko": str(rm_d.get("role_ko") or ""),
                             "stat_badge": str(rm_d.get("stat_badge") or ""),
                             "reason": str(rm_d.get("ai_note") or ""),
-                            "fixture_id": int(rm_d.get("api_fixture_id") or 0),
+                            "fixture_id": fid_m,
                             "match_time": str(rm_d.get("match_time") or ""),
-                            "kickoff_ts": rm_d.get("kickoff_ts"),
+                            "kickoff_ts": kts_m,
                             "actual_score": act_sc_m,
-                            "actual_result": str(rm_d.get("actual_result") or "PENDING").upper(),
+                            "actual_result": str(rm_d.get("actual_result") or "PENDING").strip().upper(),
                             "is_correct": rm_d.get("is_correct"),
                         }
+                        if ps_m:
+                            key_by_pair[ps_m] = lkey_m
+                        if fid_m > 0:
+                            key_by_fid[fid_m] = lkey_m
         except Exception:
             pass
 
+    now_ts = time.time()
+    active_list = [
+        x for x in _extract_manager_list(manager_data if isinstance(manager_data, dict) else {})
+        if isinstance(x, dict) and _is_valid_sport_engine_row(x, expected_ver)
+    ]
+    active_pair_tokens: set[str] = set()
+    active_lkeys: set[str] = set()
+    for ax in active_list:
+        alk = str(ax.get("ledger_id") or "").strip()
+        if alk:
+            active_lkeys.add(alk)
+        aps = _pair_day_sig_for_app(
+            ax.get("home"),
+            ax.get("away"),
+            ax.get("match_time") or ax.get("kickoff_at"),
+            ax.get("kickoff_timestamp") or ax.get("kickoff_ts"),
+        )
+        if aps:
+            active_pair_tokens.add(aps)
+
     locks_doc = load_cached_json(locks_path, {}) or {}
     mgr_locks = locks_doc.get("manager_locks") if isinstance(locks_doc.get("manager_locks"), dict) else {}
-    combined_live_sources: List[Dict[str, Any]] = list(mgr_locks.values()) + _extract_manager_list(manager_data)
-    for mp in combined_live_sources:
-        if not isinstance(mp, dict):
-            continue
-        mid = str(mp.get("match_id") or mp.get("id") or "").strip()
+    combined_sources: List[Tuple[bool, str, Dict[str, Any]]] = [
+        (True, str(x.get("ledger_id") or ""), x) for x in active_list
+    ] + [
+        (False, str(k_lk or ""), v_lk)
+        for k_lk, v_lk in mgr_locks.items()
+        if isinstance(v_lk, dict) and _is_valid_sport_engine_row(v_lk, expected_ver)
+    ]
+
+    for from_active, k_hint, mp in combined_sources:
         raw_pk = str(mp.get("raw_pick") or mp.get("pick") or mp.get("label") or "").strip()
-        if not mid or not raw_pk:
+        hm_s = str(mp.get("home") or "").strip()
+        aw_s = str(mp.get("away") or "").strip()
+        if not raw_pk or not hm_s or not aw_s:
             continue
-        cur = entries_by_mid.get(mid)
+
+        lkey_cand = str(mp.get("ledger_id") or (k_hint if _is_prefixed_ledger_id(k_hint) else "") or "").strip()
+        raw_mid = str(mp.get("match_id") or mp.get("id") or k_hint or "").strip()
+        fid_c = _positive_int_or_zero(mp.get("fixture_id") or mp.get("api_fixture_id"))
         kts_val = mp.get("kickoff_timestamp") or mp.get("kickoff_ts") or parse_kst_timestamp(
             mp.get("match_time") or mp.get("kickoff_at")
         )
+        ps_c = _pair_day_sig_for_app(hm_s, aw_s, mp.get("match_time") or mp.get("kickoff_at"), kts_val)
+
+        canon_key = ""
+        if lkey_cand and lkey_cand in entries_by_key:
+            canon_key = lkey_cand
+        elif fid_c > 0 and fid_c in key_by_fid:
+            canon_key = key_by_fid[fid_c]
+        elif ps_c and ps_c in key_by_pair:
+            canon_key = key_by_pair[ps_c]
+        else:
+            canon_key = lkey_cand or (f"PAIR:{ps_c}" if ps_c else raw_mid)
+        if not canon_key:
+            continue
+
+        cur = entries_by_key.get(canon_key)
         if cur is None:
-            entries_by_mid[mid] = {
-                "match_id": mid,
+            is_settled_already = bool(
+                canon_key in proto_settled_scores
+                or (ps_c and f"PAIR:{ps_c}" in proto_settled_scores)
+                or canon_key in proto_void_keys
+                or (ps_c and f"PAIR:{ps_c}" in proto_void_keys)
+            )
+            has_started_c = bool(kts_val is not None and float(kts_val) <= now_ts)
+            if (
+                not from_active
+                and canon_key not in active_lkeys
+                and (not ps_c or ps_c not in active_pair_tokens)
+                and not has_started_c
+                and not is_settled_already
+            ):
+                continue
+
+            entries_by_key[canon_key] = {
+                "match_id": _display_game_no(raw_mid, canon_key),
+                "ledger_id": lkey_cand or canon_key,
                 "owner_rank": int(mp.get("owner_rank") or mp.get("rank") or 0),
                 "league": str(mp.get("league") or mp.get("competition") or sp["label_ko"]),
-                "home": str(mp.get("home") or ""),
-                "away": str(mp.get("away") or ""),
+                "home": hm_s,
+                "away": aw_s,
                 "home_logo": mp.get("home_logo"),
                 "away_logo": mp.get("away_logo"),
                 "raw_pick": raw_pk,
@@ -2079,33 +2572,74 @@ def _load_manager_scorecard_entries(
                 "role_ko": str(mp.get("role_ko") or ""),
                 "stat_badge": str(mp.get("stat_badge") or ""),
                 "reason": str(mp.get("reason") or mp.get("precision_reason_ko") or mp.get("ai_note") or ""),
-                "fixture_id": int(mp.get("fixture_id") or mp.get("api_fixture_id") or 0),
+                "fixture_id": fid_c,
                 "match_time": str(mp.get("match_time") or mp.get("kickoff_at") or ""),
                 "kickoff_ts": kts_val,
                 "actual_score": "",
                 "actual_result": "PENDING",
                 "is_correct": None,
             }
+            if ps_c:
+                key_by_pair.setdefault(ps_c, canon_key)
+            if fid_c > 0:
+                key_by_fid.setdefault(fid_c, canon_key)
         else:
+            disp_no = _display_game_no(raw_mid, canon_key)
+            if disp_no and _is_prefixed_ledger_id(cur.get("match_id")):
+                cur["match_id"] = disp_no
+            if lkey_cand and not _is_prefixed_ledger_id(cur.get("ledger_id")):
+                cur["ledger_id"] = lkey_cand
             if not cur.get("home_logo") and mp.get("home_logo"):
                 cur["home_logo"] = mp.get("home_logo")
             if not cur.get("away_logo") and mp.get("away_logo"):
                 cur["away_logo"] = mp.get("away_logo")
             if not cur.get("kickoff_ts") and kts_val is not None:
                 cur["kickoff_ts"] = kts_val
-            if not cur.get("fixture_id") and (mp.get("fixture_id") or mp.get("api_fixture_id")):
-                cur["fixture_id"] = int(mp.get("fixture_id") or mp.get("api_fixture_id") or 0)
+            if not cur.get("fixture_id") and fid_c > 0:
+                cur["fixture_id"] = fid_c
+            if from_active and cur.get("actual_result") == "PENDING" and (kts_val is None or float(kts_val) > now_ts):
+                cur["owner_rank"] = int(mp.get("owner_rank") or mp.get("rank") or cur.get("owner_rank") or 0)
+                cur["raw_pick"] = raw_pk
+                cur["decimal_odds"] = float(mp.get("decimal_odds") or mp.get("odd") or cur.get("decimal_odds") or 0.0)
 
-    now_ts = time.time()
     win_hrs = sp["active_window_hours"]
     resolved_list: List[Dict[str, Any]] = []
-    for mid, item in entries_by_mid.items():
+    for ckey, item in entries_by_key.items():
         kts = item.get("kickoff_ts") or parse_kst_timestamp(item.get("match_time"))
         item["kickoff_ts"] = kts
-        lv = _resolve_live_info(item, live_scores)
+        ps_i = _pair_day_sig_for_app(item.get("home"), item.get("away"), item.get("match_time"), kts)
+        lv = _resolve_live_info(item, live_scores, now_ts=now_ts)
         item["live"] = lv
 
-        sc_final = item.get("actual_score") or proto_settled_scores.get(mid) or ""
+        act_res_u = str(item.get("actual_result") or "").strip().upper()
+        act_sc_raw = str(item.get("actual_score") or "").replace(" ", "").strip()
+        lkey_i = str(item.get("ledger_id") or ckey).strip()
+
+        is_void_c = bool(
+            act_res_u in ("CANCELLED", "VOID")
+            or act_sc_raw.upper() in _VOID_LIVE_STATUSES
+            or lkey_i in proto_void_keys
+            or (ps_i and f"PAIR:{ps_i}" in proto_void_keys)
+            or (
+                isinstance(lv, dict)
+                and (lv.get("cancelled") or str(lv.get("status") or "").strip().upper() in _VOID_LIVE_STATUSES)
+            )
+        )
+
+        if is_void_c:
+            item["state"] = "FINISHED"
+            item["void_cancelled"] = True
+            item["final_score"] = "취소·연기"
+            item["hit"] = None
+            resolved_list.append(item)
+            continue
+
+        sc_final = (
+            act_sc_raw
+            or proto_settled_scores.get(lkey_i)
+            or (proto_settled_scores.get(f"PAIR:{ps_i}") if ps_i else "")
+            or ""
+        )
         if not sc_final and isinstance(lv, dict) and lv.get("final"):
             sc_final = str(
                 lv.get("final_score")
@@ -2117,9 +2651,10 @@ def _load_manager_scorecard_entries(
         if m_sc:
             hg, ag = int(m_sc.group(1)), int(m_sc.group(2))
             hit_val = item.get("is_correct")
-            if hit_val is None or item.get("actual_result") != "FINISHED":
+            if hit_val is None or act_res_u != "FINISHED":
                 hit_val = _grade_pick_any_sport(item.get("raw_pick"), hg, ag, sport_mode=sport_mode)
             item["state"] = "FINISHED"
+            item["void_cancelled"] = False
             item["final_score"] = f"{hg}:{ag}"
             item["hit"] = int(hit_val) if hit_val is not None else None
         else:
@@ -2127,15 +2662,19 @@ def _load_manager_scorecard_entries(
                 (isinstance(lv, dict) and lv.get("is_live") and not lv.get("final"))
                 or (kts is not None and 0 <= (now_ts - float(kts)) <= win_hrs * 3600.0)
             )
-            item["state"] = "LIVE" if is_live_now else "UPCOMING"
+            is_past_awaiting = bool(kts is not None and (now_ts - float(kts)) > win_hrs * 3600.0)
+            item["state"] = "LIVE" if is_live_now else ("AWAITING_SETTLE" if is_past_awaiting else "UPCOMING")
+            item["void_cancelled"] = False
             item["final_score"] = ""
             item["hit"] = None
         resolved_list.append(item)
 
     def _sort_key(x: Dict[str, Any]) -> Tuple[int, float]:
-        st_order = {"FINISHED": 0, "LIVE": 1, "UPCOMING": 2}.get(x.get("state") or "UPCOMING", 2)
+        st_order = {"FINISHED": 0, "AWAITING_SETTLE": 1, "LIVE": 2, "UPCOMING": 3}.get(
+            x.get("state") or "UPCOMING", 3
+        )
         kts_v = float(x.get("kickoff_ts") or 0.0)
-        return (st_order, -kts_v if st_order != 2 else kts_v)
+        return (st_order, -kts_v if st_order <= 2 else kts_v)
 
     resolved_list.sort(key=_sort_key)
     _SQLITE_LEDGER_CACHE[cache_key] = (sig, resolved_list)
@@ -2186,22 +2725,27 @@ def render_unified_public_scorecard(
             )
             st.rerun()
 
-    def _calc_stats(rows: List[Dict[str, Any]]) -> Tuple[int, int, int, str]:
+    def _calc_stats(rows: List[Dict[str, Any]]) -> Tuple[int, int, int, int, str]:
         graded = [x for x in rows if x.get("hit") in (0, 1)]
         hits = [x for x in graded if x.get("hit") == 1]
         misses = [x for x in graded if x.get("hit") == 0]
+        pushes = sum(1 for x in rows if x.get("hit") is None)
         hit_odds = [float(x["decimal_odds"]) for x in hits if float(x.get("decimal_odds") or 0.0) > 1.0]
         avg_str = f"{(sum(hit_odds) / len(hit_odds)):.2f}배" if hit_odds else "-"
-        return len(hits), len(graded), len(misses), avg_str
+        return len(hits), len(graded), len(misses), pushes, avg_str
 
-    t3_hit, t3_tot, t3_miss, t3_avg = _calc_stats(top3_list)
-    pr_hit, pr_tot, pr_miss, pr_avg = _calc_stats(proto_list)
+    t3_hit, t3_tot, t3_miss, t3_push, t3_avg = _calc_stats(top3_list)
+    pr_hit, pr_tot, pr_miss, pr_push, pr_avg = _calc_stats(proto_list)
     to_graded = [x for x in toto_list if x.get("hit") in (0, 1)]
     to_hit = sum(1 for x in to_graded if x.get("hit") == 1)
     to_single_hit = sum(1 for x in to_graded if x.get("hit_single") == 1)
     to_miss = sum(1 for x in to_graded if x.get("hit") == 0)
+    to_push = sum(1 for x in toto_list if x.get("hit") is None)
 
-    mg_hit, mg_tot, mg_miss, mg_avg = _calc_stats(mgr_settled) if show_admin_mgr else (0, 0, 0, "-")
+    mg_hit, mg_tot, mg_miss, mg_push, mg_avg = _calc_stats(mgr_settled) if show_admin_mgr else (0, 0, 0, 0, "-")
+
+    def _push_span(cnt: int) -> str:
+        return f"<span>·</span><span>적특 {cnt}건</span>" if cnt > 0 else ""
 
     mgr_summary_html = ""
     grid_cls = "ledger-summary-grid"
@@ -2211,7 +2755,7 @@ def render_unified_public_scorecard(
             f"<div class='ledger-summary-box admin-mgr'>"
             f"<div class='ls-kicker'>관리자픽 (관리자 전용)</div>"
             f"<div class='ls-main'>적중 {mg_hit} / {mg_tot}경기</div>"
-            f"<div class='ls-meta'><span>미적중 {mg_miss}건</span><span>·</span><span>적중평균 {mg_avg}</span></div>"
+            f"<div class='ls-meta'><span>미적중 {mg_miss}건</span>{_push_span(mg_push)}<span>·</span><span>적중평균 {mg_avg}</span></div>"
             f"</div>"
         )
 
@@ -2221,17 +2765,17 @@ def render_unified_public_scorecard(
         f"<div class='ledger-summary-box'>"
         f"<div class='ls-kicker'>오늘의 TOP3</div>"
         f"<div class='ls-main'>적중 {t3_hit} / {t3_tot}경기</div>"
-        f"<div class='ls-meta'><span>미적중 {t3_miss}건</span><span>·</span><span>적중평균 {t3_avg}</span></div>"
+        f"<div class='ls-meta'><span>미적중 {t3_miss}건</span>{_push_span(t3_push)}<span>·</span><span>적중평균 {t3_avg}</span></div>"
         f"</div>"
         f"<div class='ledger-summary-box'>"
         f"<div class='ls-kicker'>프로토 LIVE</div>"
         f"<div class='ls-main'>적중 {pr_hit} / {pr_tot}경기</div>"
-        f"<div class='ls-meta'><span>미적중 {pr_miss}건</span><span>·</span><span>적중평균 {pr_avg}</span></div>"
+        f"<div class='ls-meta'><span>미적중 {pr_miss}건</span>{_push_span(pr_push)}<span>·</span><span>적중평균 {pr_avg}</span></div>"
         f"</div>"
         f"<div class='ledger-summary-box'>"
         f"<div class='ls-kicker'>{html.escape(sp['toto_tab_label'])}</div>"
         f"<div class='ls-main'>적중 {to_hit} / {len(to_graded)}경기</div>"
-        f"<div class='ls-meta'><span>단통 적중 {to_single_hit}건</span><span>·</span><span>미적중 {to_miss}건</span></div>"
+        f"<div class='ls-meta'><span>단통 적중 {to_single_hit}건</span><span>·</span><span>미적중 {to_miss}건</span>{_push_span(to_push)}</div>"
         f"</div>"
         f"</div>",
         unsafe_allow_html=True,
@@ -2243,10 +2787,10 @@ def render_unified_public_scorecard(
         st.session_state[cat_key] = cat_options[0]
 
     cat_labels = {
-        "manager": f"관리자픽 ({mg_tot})",
-        "proto": f"프로토 LIVE ({pr_tot})",
-        "top3": f"오늘의 TOP3 ({t3_tot})",
-        "toto14": f"{sp['toto_tab_label']} ({len(to_graded)})",
+        "manager": f"관리자픽 ({len(mgr_settled)})",
+        "proto": f"프로토 LIVE ({len(proto_list)})",
+        "top3": f"오늘의 TOP3 ({len(top3_list)})",
+        "toto14": f"{sp['toto_tab_label']} ({len(toto_list)})",
     }
 
     fc1, fc2 = st.columns([2.25, 1.35])
@@ -2328,10 +2872,18 @@ def render_unified_public_scorecard(
                     sc_badge = "<span class='vip-gold-tag'>LIVE 진행중</span>"
                 res_badge = "<span class='vip-ice-tag'>자동채점 대기</span>"
                 border_col = "rgba(212, 175, 55, 0.42)"
+            elif st_mode == "AWAITING_SETTLE":
+                sc_badge = "<span class='vip-subtle-tag'>종료 스코어 확인중</span>"
+                res_badge = "<span class='vip-ice-tag'>정산 대기</span>"
+                border_col = "rgba(56, 189, 248, 0.28)"
             else:
                 sc_badge = f"<span class='vip-subtle-tag'>{tm} 예정</span>"
                 res_badge = "<span class='vip-subtle-tag'>경기 대기</span>"
                 border_col = "rgba(148, 163, 184, 0.16)"
+        elif e.get("void_cancelled"):
+            sc_badge = "<span class='vip-subtle-tag'>일정 취소·연기</span>"
+            res_badge = "<span class='vip-subtle-tag'>취소·적특</span>"
+            border_col = "rgba(148, 163, 184, 0.22)"
         else:
             f_sc = html.escape(str(e.get("final_score") or "-"))
             sc_badge = (
@@ -2345,12 +2897,12 @@ def render_unified_public_scorecard(
                 res_badge = "<span class='vip-red-tag'>미적중</span>"
                 border_col = "rgba(239, 68, 68, 0.35)"
             else:
-                res_badge = "<span class='vip-subtle-tag'>적특·보류</span>"
-                border_col = "rgba(148, 163, 184, 0.16)"
+                res_badge = "<span class='vip-ice-tag'>적특·환급</span>"
+                border_col = "rgba(56, 189, 248, 0.32)"
 
         if cat_choice == "toto14":
-            s_mk = html.escape(str(e.get("single_pick") or "-"))
-            t_mk = html.escape(str(e.get("ticket_pick") or s_mk))
+            s_mk = html.escape(_clean_toto_mark_str(e.get("single_pick")) or "-")
+            t_mk = html.escape(_clean_toto_mark_str(e.get("ticket_pick")) or s_mk)
             pk_line = f"공식 마킹: 단통 {s_mk}" + (f" · 복수표 {t_mk}" if t_mk != s_mk else "")
             pk_color = "#EFE2B2"
         elif cat_choice == "manager":
@@ -2367,11 +2919,18 @@ def render_unified_public_scorecard(
             pk_color = "#EFE2B2"
 
         rsn = html.escape(str(e.get("reason") or "").strip())
-        mid_lbl = html.escape(str(e.get("match_id") or ""))
+        raw_mid_lbl = str(e.get("match_id") or "").strip()
+        if cat_choice == "toto14" or e.get("is_toto_row"):
+            head_id_txt = html.escape(raw_mid_lbl)
+        else:
+            clean_no = _display_game_no(raw_mid_lbl, e.get("ledger_id"))
+            head_id_txt = f"#{html.escape(clean_no)}" if clean_no else ""
+        id_sep = f"{head_id_txt} · " if head_id_txt else ""
+
         card_blocks.append(
             f"<div class='match-card' style='border:1px solid {border_col};padding:15px 20px;'>"
             f"<div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;'>"
-            f"<span style='color:#64748B;font-size:12px;font-weight:700;'>#{mid_lbl} · <span style='color:#94A3B8;'>{lg}</span> · {tm}</span>"
+            f"<span style='color:#64748B;font-size:12px;font-weight:700;'>{id_sep}<span style='color:#94A3B8;'>{lg}</span> · {tm}</span>"
             f"<div style='display:flex;gap:6px;flex-wrap:wrap;'>{rank_tag}{exp_tag}{sc_badge}{res_badge}</div></div>"
             f"<div style='font-size:17px;font-weight:800;color:#F8FAFC;margin:7px 0 6px 0;'>{hm} vs {aw}</div>"
             f"<div style='color:{pk_color};font-size:14.5px;font-weight:800;margin-bottom:5px;'>{pk_line}</div>"
@@ -2399,7 +2958,8 @@ def render_admin_private_manager_ledger() -> None:
     fin_entries = [e for e in all_entries if e.get("state") == "FINISHED"]
     hit_cnt = sum(1 for e in fin_entries if e.get("hit") == 1)
     miss_cnt = sum(1 for e in fin_entries if e.get("hit") == 0)
-    live_cnt = sum(1 for e in all_entries if e.get("state") == "LIVE")
+    push_cnt = sum(1 for e in fin_entries if e.get("hit") is None)
+    live_cnt = sum(1 for e in all_entries if e.get("state") in ("LIVE", "AWAITING_SETTLE"))
     up_cnt = sum(1 for e in all_entries if e.get("state") == "UPCOMING")
 
     ch1, ch2 = st.columns([3.2, 1])
@@ -2413,10 +2973,11 @@ def render_admin_private_manager_ledger() -> None:
         )
         st.rerun()
 
+    push_sub = f" · 적특 {push_cnt}" if push_cnt > 0 else ""
     st.markdown(
         f"<div class='admin-stat-grid'>"
         f"<div class='admin-stat-box'><div style='color:#94A3B8;font-size:11.5px;'>종료 채점</div>"
-        f"<div style='font-size:19px;font-weight:800;color:#F8FAFC;'>{len(fin_entries)}경기</div></div>"
+        f"<div style='font-size:19px;font-weight:800;color:#F8FAFC;'>{len(fin_entries)}경기{push_sub}</div></div>"
         f"<div class='admin-stat-box'><div style='color:#94A3B8;font-size:11.5px;'>적중</div>"
         f"<div style='font-size:19px;font-weight:800;color:#34D399;'>{hit_cnt}경기</div></div>"
         f"<div class='admin-stat-box'><div style='color:#94A3B8;font-size:11.5px;'>미적중</div>"
@@ -2466,17 +3027,22 @@ def render_admin_private_manager_ledger() -> None:
 
         st_mode = e.get("state")
         if st_mode == "FINISHED":
-            f_sc = html.escape(str(e.get("final_score") or "-"))
-            sc_badge = f"<span class='vip-subtle-tag' style='color:#F8FAFC;font-weight:800;'>{html.escape(sp['final_period_label'])} {f_sc}</span>"
-            if e.get("hit") == 1:
-                res_badge = "<span class='vip-green-tag'>적중</span>"
-                border_col = "rgba(16, 185, 129, 0.42)"
-            elif e.get("hit") == 0:
-                res_badge = "<span class='vip-red-tag'>미적중</span>"
-                border_col = "rgba(239, 68, 68, 0.35)"
+            if e.get("void_cancelled"):
+                sc_badge = "<span class='vip-subtle-tag'>일정 취소·연기</span>"
+                res_badge = "<span class='vip-subtle-tag'>취소·적특</span>"
+                border_col = "rgba(148, 163, 184, 0.22)"
             else:
-                res_badge = "<span class='vip-subtle-tag'>적특·보류</span>"
-                border_col = "rgba(148, 163, 184, 0.16)"
+                f_sc = html.escape(str(e.get("final_score") or "-"))
+                sc_badge = f"<span class='vip-subtle-tag' style='color:#F8FAFC;font-weight:800;'>{html.escape(sp['final_period_label'])} {f_sc}</span>"
+                if e.get("hit") == 1:
+                    res_badge = "<span class='vip-green-tag'>적중</span>"
+                    border_col = "rgba(16, 185, 129, 0.42)"
+                elif e.get("hit") == 0:
+                    res_badge = "<span class='vip-red-tag'>미적중</span>"
+                    border_col = "rgba(239, 68, 68, 0.35)"
+                else:
+                    res_badge = "<span class='vip-ice-tag'>적특·환급</span>"
+                    border_col = "rgba(56, 189, 248, 0.32)"
         elif st_mode == "LIVE":
             lv = e.get("live") if isinstance(e.get("live"), dict) else {}
             if lv and (lv.get("score") or lv.get("regulation_score") or lv.get("final_score")):
@@ -2486,16 +3052,22 @@ def render_admin_private_manager_ledger() -> None:
                 sc_badge = "<span class='vip-gold-tag'>LIVE 진행중</span>"
             res_badge = "<span class='vip-ice-tag'>자동채점 대기</span>"
             border_col = "rgba(212, 175, 55, 0.42)"
+        elif st_mode == "AWAITING_SETTLE":
+            sc_badge = "<span class='vip-subtle-tag'>종료 스코어 확인중</span>"
+            res_badge = "<span class='vip-ice-tag'>정산 대기</span>"
+            border_col = "rgba(56, 189, 248, 0.28)"
         else:
             sc_badge = f"<span class='vip-subtle-tag'>{tm} 예정</span>"
             res_badge = "<span class='vip-subtle-tag'>경기 대기</span>"
             border_col = "rgba(148, 163, 184, 0.16)"
 
         rsn = html.escape(str(e.get("reason") or "").strip())
+        clean_no = _display_game_no(e.get("match_id"), e.get("ledger_id"))
+        no_pfx = f"#{html.escape(clean_no)} · " if clean_no else ""
         blocks.append(
             f"<div class='match-card' style='border:1px solid {border_col};padding:15px 20px;'>"
             f"<div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;'>"
-            f"<span style='color:#94A3B8;font-size:12px;font-weight:700;'>{lg} · {tm}</span>"
+            f"<span style='color:#94A3B8;font-size:12px;font-weight:700;'>{no_pfx}{lg} · {tm}</span>"
             f"<div style='display:flex;gap:6px;flex-wrap:wrap;'>{rk_tag}{exp_tag}{sc_badge}{res_badge}</div></div>"
             f"<div style='font-size:17px;font-weight:800;color:#F8FAFC;margin:7px 0 6px 0;'>{hm} vs {aw}</div>"
             f"<div style='color:#BAE6FD;font-size:14.5px;font-weight:800;margin-bottom:5px;'>관리자 공식픽: {pk}{od_txt}</div>"
@@ -2520,6 +3092,7 @@ def render_toto14_section(
     mid_mark_name = "주력 5(5점차 이내)" if is_bk else "주력 무승부"
 
     ls_map = live_scores if isinstance(live_scores, dict) else {}
+    now_ep = time.time()
     rnds = [str(x.get("round_id") or "") for x in toto_rows if isinstance(x, dict) and x.get("round_id")]
     r_txt = f"제 {rnds[0]}회차 · " if rnds else ""
     is_vip = active_role in {ROLE_PREMIUM, ROLE_ADMIN}
@@ -2555,15 +3128,24 @@ def render_toto14_section(
             key=f"dj_toto14_plan_radio_{sport_mode}",
         )
 
-    def _norm_mk(m_val: Any) -> str:
-        return str(m_val or "").strip().replace("⑤", "5")
+    def _is_toto_row_pending(row_it: Dict[str, Any]) -> bool:
+        raw_m = _clean_toto_mark_str(row_it.get("primary_mark") or row_it.get("prob_pick") or row_it.get("pick"))
+        if raw_m not in mark_choices:
+            return True
+        if row_it.get("locked_initial_pick") is False and str(row_it.get("expected_score") or "").strip() in ("", "-"):
+            return True
+        return False
 
     max_swings = 0 if (not is_vip or plan_mode == "1k") else (2 if plan_mode == "4k" else 3)
-    swing_games = [x for x in vis_list if 1 <= int(x.get("swing_rank") or 0) <= max_swings]
+    swing_games = [
+        x for x in vis_list
+        if not _is_toto_row_pending(x) and 1 <= int(x.get("swing_rank") or 0) <= max_swings
+    ]
     comb_cnt = 2 ** len(swing_games)
     mid_cnt = sum(
         1 for x in vis_list
-        if _norm_mk(x.get("primary_mark") or x.get("prob_pick") or x.get("pick")) == mark_choices[1]
+        if not _is_toto_row_pending(x)
+        and _clean_toto_mark_str(x.get("primary_mark") or x.get("prob_pick") or x.get("pick")) == mark_choices[1]
     )
     plan_title = {
         "1k": "1,000원 순수 논리 14단통 기본표",
@@ -2598,27 +3180,38 @@ def render_toto14_section(
         aw = html.escape(aw_raw)
         lg = html.escape(str(it.get("league") or sp["label_ko"]))
         tm = html.escape(_format_kickoff_short(it))
-        pmk = _norm_mk(it.get("primary_mark") or it.get("prob_pick") or it.get("pick") or "승")
+        row_pending = _is_toto_row_pending(it)
 
-        srk = int(it.get("swing_rank") or 0)
-        use_multi = is_vip and (1 <= srk <= max_swings)
-        raw_multi = it.get("candidate_multi_marks") or it.get("multi_marks")
-        if not raw_multi and it.get("ev_pick"):
-            raw_multi = [x for x in re.split(r"[+/]", str(it["ev_pick"])) if x.strip()]
-        marks = [_norm_mk(m) for m in (raw_multi or [pmk])] if use_multi else [pmk]
+        if row_pending:
+            pmk = ""
+            marks: List[str] = []
+            chip = "<span class='vip-subtle-tag'>실전 스탯 확인 대기</span>"
+        else:
+            pmk = _clean_toto_mark_str(it.get("primary_mark") or it.get("prob_pick") or it.get("pick"))
+            srk = int(it.get("swing_rank") or 0)
+            use_multi = is_vip and (1 <= srk <= max_swings)
+            raw_multi = it.get("candidate_multi_marks") or it.get("multi_marks")
+            if not raw_multi and it.get("ev_pick"):
+                raw_multi = [x for x in re.split(r"[+/]", str(it["ev_pick"])) if x.strip()]
+            marks = [_clean_toto_mark_str(m) for m in (raw_multi or [pmk]) if _clean_toto_mark_str(m)] if use_multi else [pmk]
+            chip = (
+                "<span class='vip-subtle-tag'>주력 축 단통</span>"
+                if it.get("is_pillar")
+                else (
+                    f"<span class='vip-gold-tag'>스윙 복수 #{srk} ({'+'.join(marks)})</span>"
+                    if use_multi else "<span class='vip-ice-tag'>단통 추천</span>"
+                )
+            )
 
-        chip = (
-            "<span class='vip-subtle-tag'>주력 축 단통</span>"
-            if it.get("is_pillar")
-            else (f"<span class='vip-gold-tag'>스윙 복수 #{srk} ({'+'.join(marks)})</span>" if use_multi else "<span class='vip-ice-tag'>단통 추천</span>")
-        )
-        lv_t = _resolve_live_info(it, ls_map)
+        lv_t = _resolve_live_info(it, ls_map, now_ts=now_ep)
         live_tag_html = ""
         if lv_t and (lv_t.get("is_live") or lv_t.get("final")) and (lv_t.get("score") or lv_t.get("regulation_score") or lv_t.get("final_score")):
             sc_t, st_t, col_t = _format_live_state_label(lv_t, sport_mode=sport_mode)
             live_tag_html = f"<span style='color:{col_t};font-size:11.8px;font-weight:800;margin-left:8px;'>[{html.escape(st_t)} {html.escape(sc_t)}]</span>"
 
         def _box_caption(mk_sym: str) -> str:
+            if row_pending:
+                return "5점차 · 대기" if (is_bk and mk_sym == "5") else "수집 대기"
             if mk_sym == pmk:
                 return "주력 (5점차 이내)" if (is_bk and mk_sym == "5") else "주력 마킹"
             if mk_sym in marks:
@@ -2626,12 +3219,15 @@ def render_toto14_section(
             return "5점차 이내" if (is_bk and mk_sym == "5") else "-"
 
         boxes_html = "".join(
-            f"<div class='vip-wdl-box {'primary' if mk == pmk else ('secondary' if mk in marks else '')}'>"
+            f"<div class='vip-wdl-box {'primary' if (pmk and mk == pmk) else ('secondary' if mk in marks else '')}'>"
             f"<div style='font-size:15px;font-weight:800;'>{mk}</div>"
             f"<div style='font-size:11px;margin-top:2px;font-weight:600;'>{_box_caption(mk)}</div></div>"
             for mk in mark_choices
         )
-        rsn_t = html.escape(str(it.get("reason_ko") or it.get("reason") or it.get("ai_note") or "").strip())
+        rsn_raw = str(it.get("reason_ko") or it.get("reason") or it.get("ai_note") or "").strip()
+        if row_pending and not rsn_raw:
+            rsn_raw = "실전 경기 데이터 수집 완료 후 5단계 논리 마킹이 확정됩니다."
+        rsn_t = html.escape(rsn_raw)
         toto_blocks.append(
             f"<div class='vip-toto-card'>"
             f"<div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;'>"
@@ -2684,7 +3280,7 @@ def render_proto_live_sport_pane(
         if kw and kw not in f"{c.get('home','')} {c.get('away','')} {c.get('league','')}".lower():
             continue
         kts = c.get("kickoff_ts") or parse_kst_timestamp(c.get("match_time") or c.get("time"))
-        lv_c = _resolve_live_info(c, live_scores)
+        lv_c = _resolve_live_info(c, live_scores, now_ts=now_epoch)
         is_inplay_now = bool((lv_c and lv_c.get("is_live") and not lv_c.get("final")) or (kts is not None and float(kts) <= now_epoch))
         if st_flt == "upcoming" and is_inplay_now:
             continue
@@ -2714,7 +3310,6 @@ def render_proto_live_sport_pane(
             f"<p style='color:#94A3B8;font-size:12.5px;margin:0;'>좌측 사이드바에서 멤버십 전환을 신청하시면 즉시 전 경기가 공개됩니다.</p></div>",
             unsafe_allow_html=True,
         )
-
 
 # ---------------------------------------------------------------------------
 # 6. Sidebar Lounge (Login / Signup / Membership Upgrade / 1:1 Secret Inquiry)
@@ -2992,8 +3587,11 @@ def render_admin_management_tab() -> None:
         dp = "-"
         if ex_r and ur in {ROLE_PAID, ROLE_TIER3, ROLE_PREMIUM}:
             try:
-                rem_d = max(0, (datetime.fromisoformat(ex_r.replace("Z", "+00:00")) - now_u).days + 1)
-                dp = f"D-{rem_d}일"
+                dt_ex = datetime.fromisoformat(ex_r.replace("Z", "+00:00"))
+                if dt_ex.tzinfo is None:
+                    dt_ex = dt_ex.replace(tzinfo=timezone.utc)
+                rem_sec = (dt_ex.astimezone(timezone.utc) - now_u).total_seconds()
+                dp = "만료" if rem_sec <= 0 else f"D-{max(1, int((rem_sec + 86399) // 86400))}일"
             except Exception:
                 dp = "이용중"
         st_lbl = "정상" if u.get("status") == "active" else "정지"
@@ -3081,7 +3679,6 @@ def render_admin_management_tab() -> None:
 # 8. Main App Execution Flow (On-Demand Active Tab Rendering for Instant Load)
 # ---------------------------------------------------------------------------
 def main() -> None:
-    ensure_clean_version_slate()
     init_member_db()
     inject_vip_lounge_css()
     restore_or_refresh_session()
@@ -3120,15 +3717,32 @@ def main() -> None:
 
     live_seen_keys: set[str] = set()
     for c_it in sc_proto + sc_toto + sc_mgr:
-        lv_it = _resolve_live_info(c_it, sc_live)
+        lv_it = _resolve_live_info(c_it, sc_live, now_ts=now_epoch)
         if lv_it and lv_it.get("is_live") and not lv_it.get("final"):
-            uk = str(lv_it.get("fixture_id") or c_it.get("id") or c_it.get("match_id") or "")
+            uk = str(
+                lv_it.get("fixture_id")
+                or c_it.get("api_fixture_id")
+                or c_it.get("fixture_id")
+                or c_it.get("ledger_id")
+                or c_it.get("id")
+                or c_it.get("match_id")
+                or ""
+            )
             if uk:
                 live_seen_keys.add(f"sc_{uk}")
     for c_it in bk_proto + bk_w5l + bk_mgr:
-        lv_it = _resolve_live_info(c_it, bk_live)
+        lv_it = _resolve_live_info(c_it, bk_live, now_ts=now_epoch)
         if lv_it and lv_it.get("is_live") and not lv_it.get("final"):
-            uk = str(lv_it.get("fixture_id") or lv_it.get("game_id") or c_it.get("id") or c_it.get("match_id") or "")
+            uk = str(
+                lv_it.get("fixture_id")
+                or lv_it.get("game_id")
+                or c_it.get("api_fixture_id")
+                or c_it.get("fixture_id")
+                or c_it.get("ledger_id")
+                or c_it.get("id")
+                or c_it.get("match_id")
+                or ""
+            )
             if uk:
                 live_seen_keys.add(f"bk_{uk}")
     total_live_cnt = len(live_seen_keys)

@@ -334,7 +334,7 @@ def _diagnose_genuine_rotation_reason(
             "연전체력분배",
         )
 
-    if motivation == "MIDTABLE":
+    if motivation in ("MIDTABLE", "LOW", "DEAD_RUBBER"):
         return (
             "LOW_STAKES_EXPERIMENT",
             "순위 동기부여 약화 구간 백업·전술 점검 로테이션",
@@ -571,9 +571,9 @@ class ApiSportsClient:
         if path == "/fixtures" and "live" in params:
             return 14
         is_empty = isinstance(rows, list) and not rows
-        if path in ("/fixtures/statistics", "/players/squads", "/teams", "/leagues"):
+        if path in ("/fixtures/statistics", "/fixtures/events", "/players/squads", "/teams", "/leagues"):
             return 86400
-        if path == "/coachs":
+        if path in ("/coachs", "/players/topscorers"):
             return 43200 if is_empty else 86400
         if path == "/standings" or path == "/fixtures/headtohead":
             return 43200 if is_empty else 43200
@@ -719,11 +719,45 @@ def _median(vals: Sequence[float]) -> Optional[float]:
     return round(clean[mid] if n % 2 == 1 else 0.5 * (clean[mid - 1] + clean[mid]), 3)
 
 
+def _parse_handicap_or_total_line(raw_label: Any) -> Optional[float]:
+    """Parse single (`-0.5`, `+1.25`, `2.5`) AND split quarter-lines (`0/-0.5`->`-0.25`, `-0.5/1`->`-0.75`, `2.5/3`->`2.75`)."""
+    txt = str(raw_label or "").strip()
+    m_split = re.search(r"([+-]?\d+(?:\.\d+)?)\s*[/,]\s*([+-]?\d+(?:\.\d+)?)", txt)
+    if m_split:
+        s1, s2 = m_split.group(1), m_split.group(2)
+        v1 = float(s1)
+        v2 = float(s2)
+        if v1 < 0.0 and not s2.startswith(("+", "-")) and v2 > 0.0:
+            v2 = -v2
+        elif s1.startswith("-") and v1 == 0.0 and not s2.startswith(("+", "-")) and v2 > 0.0:
+            v2 = -v2
+        return round(0.5 * (v1 + v2), 2)
+    m_single = re.search(r"([+-]?\d+(?:\.\d+)?)", txt)
+    return round(float(m_single.group(1)), 2) if m_single else None
+
+
+def _is_valid_2way_overround(o1: Optional[float], o2: Optional[float]) -> bool:
+    if not o1 or not o2 or o1 <= 1.0 or o2 <= 1.0:
+        return False
+    inv_sum = (1.0 / o1) + (1.0 / o2)
+    return 0.96 <= inv_sum <= 1.24
+
+
+def _is_valid_3way_overround(o1: Optional[float], od: Optional[float], o2: Optional[float]) -> bool:
+    if not o1 or not od or not o2 or o1 <= 1.0 or od <= 1.0 or o2 <= 1.0:
+        return False
+    inv_sum = (1.0 / o1) + (1.0 / od) + (1.0 / o2)
+    return 0.96 <= inv_sum <= 1.30
+
+
 def parse_overseas_odds_response(odds_rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     """Extract median overseas 1X2, Asian 2-way Handicap, European 3-way Handicap, and U/O lines.
 
-    Strictly skips half-time, corner, card, Odd/Even, and single-team markets, and resolves both
-    `Draw -1` and `Draw +1` notations on 3-way European handicaps so zero handicap lines are lost.
+    - Supports split quarter-ball lines (`0/-0.5` -> `-0.25`, `-0.5/-1` -> `-0.75`, `2.5/3` -> `2.75`).
+    - Auto-detects per-bookmaker sign convention (Team-Relative `Home -0.5 / Away +0.5` vs
+      Home-Reference `Home -0.5 / Away -0.5`) via exact 2-way/3-way overround & monotonicity verification,
+      preventing false `+1.5 / +2.5` tail-line collisions (`1.04` vs `1.04`).
+    - Strictly skips half-time, corner, card, Odd/Even, and single-team markets.
     """
     wdl: Dict[str, List[float]] = {"home": [], "draw": [], "away": []}
     ah_by_line: Dict[float, Dict[str, List[float]]] = {}
@@ -735,10 +769,6 @@ def parse_overseas_odds_response(odds_rows: Sequence[Dict[str, Any]]) -> Dict[st
         "first half", "1st half", "second half", "2nd half", "halftime", "half time",
         "corner", "card", "team", "odd/even", "odd even",
     )
-
-    def _num(s: Any) -> Optional[float]:
-        m = re.search(r"([+-]?\d+(?:\.\d+)?)", str(s or ""))
-        return float(m.group(1)) if m else None
 
     for row in (odds_rows or []):
         if not isinstance(row, dict):
@@ -760,7 +790,7 @@ def parse_overseas_odds_response(odds_rows: Sequence[Dict[str, Any]]) -> Dict[st
                         od = _sf(v.get("odd"), 0.0) or 0.0
                         if sd and od > 1.0:
                             found[sd] = od
-                    if len(found) == 3:
+                    if len(found) == 3 and _is_valid_3way_overround(found["home"], found["draw"], found["away"]):
                         for sd, od in found.items():
                             wdl[sd].append(od)
 
@@ -769,80 +799,140 @@ def parse_overseas_odds_response(odds_rows: Sequence[Dict[str, Any]]) -> Dict[st
                     for v in values:
                         lbl = str(v.get("value") or "").strip().casefold()
                         sd = "under" if "under" in lbl else ("over" if "over" in lbl else "")
-                        ln = _num(lbl)
+                        ln = _parse_handicap_or_total_line(lbl)
                         od = _sf(v.get("odd"), 0.0) or 0.0
-                        if sd and ln is not None and od > 1.0:
-                            by_l.setdefault(round(ln, 2), {})[sd] = od
+                        if sd and ln is not None and ln > 0.0 and od > 1.0:
+                            by_l.setdefault(ln, {})[sd] = od
                     for ln, pair in by_l.items():
-                        if "under" in pair and "over" in pair:
+                        if _is_valid_2way_overround(pair.get("under"), pair.get("over")):
                             slot = tot_by_line.setdefault(ln, {"under": [], "over": []})
                             slot["under"].append(pair["under"])
                             slot["over"].append(pair["over"])
 
                 elif "asian handicap" in bname:
-                    by_ah: Dict[float, Dict[str, float]] = {}
+                    raw_h: Dict[float, float] = {}
+                    raw_a: Dict[float, float] = {}
                     for v in values:
                         lbl = str(v.get("value") or "").strip()
                         low = lbl.casefold()
-                        ln = _num(lbl)
+                        ln = _parse_handicap_or_total_line(lbl)
                         od = _sf(v.get("odd"), 0.0) or 0.0
                         if ln is None or od <= 1.0:
                             continue
-                        if low.startswith("home"):
-                            by_ah.setdefault(round(ln, 2), {})["home"] = od
-                        elif low.startswith("away"):
-                            by_ah.setdefault(round(-ln, 2), {})["away"] = od
-                    for ln, pair in by_ah.items():
-                        if "home" in pair and "away" in pair:
-                            slot = ah_by_line.setdefault(ln, {"home": [], "away": []})
-                            slot["home"].append(pair["home"])
-                            slot["away"].append(pair["away"])
+                        if low.startswith("home") or low.startswith("1 "):
+                            raw_h[ln] = od
+                        elif low.startswith("away") or low.startswith("2 "):
+                            raw_a[ln] = od
+
+                    if not raw_h or not raw_a:
+                        continue
+
+                    # Compare Team-Relative (`Home L` <-> `Away -L`) vs Home-Reference (`Home L` <-> `Away L`)
+                    opp_sign_pairs: Dict[float, Tuple[float, float]] = {}
+                    same_sign_pairs: Dict[float, Tuple[float, float]] = {}
+                    opp_err = 0.0
+                    same_err = 0.0
+                    for h_ln, h_od in raw_h.items():
+                        if abs(h_ln) < 1e-9:
+                            a0 = raw_a.get(0.0)
+                            if _is_valid_2way_overround(h_od, a0):
+                                opp_sign_pairs[0.0] = (h_od, float(a0))
+                                same_sign_pairs[0.0] = (h_od, float(a0))
+                            continue
+                        a_opp = raw_a.get(round(-h_ln, 2))
+                        if _is_valid_2way_overround(h_od, a_opp):
+                            opp_sign_pairs[h_ln] = (h_od, float(a_opp))
+                            opp_err += abs(((1.0 / h_od) + (1.0 / float(a_opp))) - 1.06)
+                        a_same = raw_a.get(h_ln)
+                        if _is_valid_2way_overround(h_od, a_same):
+                            same_sign_pairs[h_ln] = (h_od, float(a_same))
+                            same_err += abs(((1.0 / h_od) + (1.0 / float(a_same))) - 1.06)
+
+                    def _monotonic_ok(pairs_map: Dict[float, Tuple[float, float]]) -> bool:
+                        s_lns = sorted(pairs_map.keys())
+                        if len(s_lns) < 2:
+                            return True
+                        lo_ln, hi_ln = s_lns[0], s_lns[-1]
+                        return (
+                            pairs_map[lo_ln][0] > pairs_map[hi_ln][0]
+                            and pairs_map[lo_ln][1] < pairs_map[hi_ln][1]
+                        )
+
+                    opp_mono = _monotonic_ok(opp_sign_pairs)
+                    same_mono = _monotonic_ok(same_sign_pairs)
+                    opp_n = sum(1 for k in opp_sign_pairs if abs(k) > 1e-9)
+                    same_n = sum(1 for k in same_sign_pairs if abs(k) > 1e-9)
+
+                    if opp_mono and not same_mono and opp_sign_pairs:
+                        chosen_ah = opp_sign_pairs
+                    elif same_mono and not opp_mono and same_sign_pairs:
+                        chosen_ah = same_sign_pairs
+                    elif opp_n > same_n:
+                        chosen_ah = opp_sign_pairs
+                    elif same_n > opp_n:
+                        chosen_ah = same_sign_pairs
+                    elif opp_n > 0 and same_n > 0:
+                        chosen_ah = opp_sign_pairs if opp_err <= same_err else same_sign_pairs
+                    else:
+                        chosen_ah = opp_sign_pairs or same_sign_pairs
+
+                    for ln, (h_od, a_od) in chosen_ah.items():
+                        slot = ah_by_line.setdefault(ln, {"home": [], "away": []})
+                        slot["home"].append(h_od)
+                        slot["away"].append(a_od)
 
                 elif any(bname.startswith(p) for p in ("handicap result", "3 way handicap", "3-way handicap", "european handicap")):
-                    eh_home: Dict[float, float] = {}
-                    eh_away: Dict[float, float] = {}
-                    eh_draw_raw: Dict[float, float] = {}
+                    raw_eh_h: Dict[float, float] = {}
+                    raw_eh_d: Dict[float, float] = {}
+                    raw_eh_a: Dict[float, float] = {}
                     for v in values:
                         lbl = str(v.get("value") or "").strip()
                         low = lbl.casefold()
-                        ln = _num(lbl)
+                        ln = _parse_handicap_or_total_line(lbl)
                         od = _sf(v.get("odd"), 0.0) or 0.0
                         if ln is None or od <= 1.0 or abs(ln) < 1e-9:
                             continue
-                        r_ln = round(ln, 2)
                         if low.startswith("home"):
-                            eh_home[r_ln] = od
+                            raw_eh_h[ln] = od
                         elif low.startswith("away"):
-                            eh_away[round(-r_ln, 2)] = od
+                            raw_eh_a[ln] = od
                         elif low.startswith(("draw", "tie")):
-                            eh_draw_raw[r_ln] = od
-                    common_lines = sorted(set(eh_home.keys()) & set(eh_away.keys()))
-                    for ln in common_lines:
-                        d_odd = eh_draw_raw.get(ln)
-                        if d_odd is None and round(-ln, 2) not in common_lines:
-                            d_odd = eh_draw_raw.get(round(-ln, 2))
-                        if d_odd is not None:
-                            slot = eh_by_line.setdefault(ln, {"home": [], "draw": [], "away": []})
-                            slot["home"].append(eh_home[ln])
-                            slot["draw"].append(d_odd)
-                            slot["away"].append(eh_away[ln])
+                            raw_eh_d[ln] = od
+
+                    opp_eh: Dict[float, Tuple[float, float, float]] = {}
+                    same_eh: Dict[float, Tuple[float, float, float]] = {}
+                    for h_ln, h_od in raw_eh_h.items():
+                        d_od = raw_eh_d.get(h_ln) or raw_eh_d.get(round(-h_ln, 2))
+                        a_opp = raw_eh_a.get(round(-h_ln, 2))
+                        if _is_valid_3way_overround(h_od, d_od, a_opp):
+                            opp_eh[h_ln] = (h_od, float(d_od), float(a_opp))
+                        a_same = raw_eh_a.get(h_ln)
+                        if _is_valid_3way_overround(h_od, d_od, a_same):
+                            same_eh[h_ln] = (h_od, float(d_od), float(a_same))
+
+                    chosen_eh = opp_eh if len(opp_eh) >= len(same_eh) else same_eh
+                    for ln, (h_od, d_od, a_od) in chosen_eh.items():
+                        slot = eh_by_line.setdefault(ln, {"home": [], "draw": [], "away": []})
+                        slot["home"].append(h_od)
+                        slot["draw"].append(d_od)
+                        slot["away"].append(a_od)
 
     out_1x2 = {sd: _median(wdl[sd]) for sd in ("home", "draw", "away")}
     has_1x2 = all(out_1x2[sd] is not None for sd in ("home", "draw", "away"))
     out_tot = {
-        str(ln): {"line": ln, "under": _median(v["under"]), "over": _median(v["over"])}
+        str(ln): {"line": ln, "under": mu, "over": mo}
         for ln, v in sorted(tot_by_line.items())
-        if _median(v["under"]) and _median(v["over"])
+        if (mu := _median(v["under"])) and (mo := _median(v["over"])) and _is_valid_2way_overround(mu, mo)
     }
     out_ah = {
-        str(ln): {"line": ln, "home": _median(v["home"]), "away": _median(v["away"])}
+        str(ln): {"line": ln, "home": mh, "away": ma}
         for ln, v in sorted(ah_by_line.items())
-        if _median(v["home"]) and _median(v["away"])
+        if (mh := _median(v["home"])) and (ma := _median(v["away"])) and _is_valid_2way_overround(mh, ma)
     }
     out_eh = {
-        str(ln): {"line": ln, "home": _median(v["home"]), "draw": _median(v["draw"]), "away": _median(v["away"])}
+        str(ln): {"line": ln, "home": mh, "draw": md, "away": ma}
         for ln, v in sorted(eh_by_line.items())
-        if _median(v["home"]) and _median(v["draw"]) and _median(v["away"])
+        if (mh := _median(v["home"])) and (md := _median(v["draw"])) and (ma := _median(v["away"])) and _is_valid_3way_overround(mh, md, ma)
     }
     return {
         "bookmaker_count": len(bookmakers_seen),
@@ -862,30 +952,32 @@ def _normalize_overseas_snapshot(snap: Any) -> Dict[str, Any]:
         for sd in ("home", "draw", "away")
         if (ov := _sf(w1.get(sd))) is not None and ov > 1.0
     }
+    if len(clean_1x2) == 3 and not _is_valid_3way_overround(clean_1x2["home"], clean_1x2["draw"], clean_1x2["away"]):
+        clean_1x2 = {}
 
     tot_map: Dict[float, Dict[str, float]] = {}
     for k, v in (snap.get("totals_by_line") or {}).items():
         if isinstance(v, dict):
             ln = _sf(v.get("line") if v.get("line") is not None else k)
             uu, uo = _sf(v.get("under")), _sf(v.get("over"))
-            if ln and uu and uo and uu > 1.0 and uo > 1.0:
-                tot_map[round(ln, 2)] = {"under": round(uu, 3), "over": round(uo, 3)}
+            if ln and _is_valid_2way_overround(uu, uo):
+                tot_map[round(ln, 2)] = {"under": round(float(uu), 3), "over": round(float(uo), 3)}
 
     eh_map: Dict[float, Dict[str, float]] = {}
     for k, v in (snap.get("euro_handicap_by_line") or {}).items():
         if isinstance(v, dict):
             ln = _sf(v.get("line") if v.get("line") is not None else k)
             hh, hd, ha = _sf(v.get("home")), _sf(v.get("draw")), _sf(v.get("away"))
-            if ln is not None and hh and hd and ha and hh > 1.0 and hd > 1.0 and ha > 1.0:
-                eh_map[round(ln, 2)] = {"home": round(hh, 3), "draw": round(hd, 3), "away": round(ha, 3)}
+            if ln is not None and _is_valid_3way_overround(hh, hd, ha):
+                eh_map[round(ln, 2)] = {"home": round(float(hh), 3), "draw": round(float(hd), 3), "away": round(float(ha), 3)}
 
     ah_map: Dict[float, Dict[str, float]] = {}
     for k, v in (snap.get("asian_handicap_by_line") or {}).items():
         if isinstance(v, dict):
             ln = _sf(v.get("line") if v.get("line") is not None else k)
             hh, ha = _sf(v.get("home")), _sf(v.get("away"))
-            if ln is not None and hh and ha and hh > 1.0 and ha > 1.0:
-                ah_map[round(ln, 2)] = {"home": round(hh, 3), "away": round(ha, 3)}
+            if ln is not None and _is_valid_2way_overround(hh, ha):
+                ah_map[round(ln, 2)] = {"home": round(float(hh), 3), "away": round(float(ha), 3)}
 
     return {
         "bookmaker_count": int(snap.get("bookmaker_count") or 0),
@@ -896,11 +988,47 @@ def _normalize_overseas_snapshot(snap: Any) -> Dict[str, Any]:
     }
 
 
+def _select_main_2way_line(
+    line_map: Dict[float, Dict[str, float]],
+    side_a: str,
+    side_b: str,
+    *,
+    w1_ref: Optional[Dict[str, float]] = None,
+) -> Optional[float]:
+    """Select the true primary equilibrium line where de-vigged fair probability is closest to 50:50."""
+    if not line_map:
+        return None
+    oh = (w1_ref or {}).get("home", 0.0)
+    oa = (w1_ref or {}).get("away", 0.0)
+    has_1x2_fav = bool(oh > 1.0 and oa > 1.0 and abs(oh - oa) >= 0.25)
+    fav_is_home = bool(has_1x2_fav and oh < oa)
+    fav_is_away = bool(has_1x2_fav and oa < oh)
+
+    cands: List[Tuple[int, float, float, float]] = []
+    for ln, pair in line_map.items():
+        oa_val, ob_val = pair.get(side_a, 0.0), pair.get(side_b, 0.0)
+        if not _is_valid_2way_overround(oa_val, ob_val):
+            continue
+        ps, _ = devig_probabilities([oa_val, ob_val])
+        fair_gap = abs(ps[0] - 0.5)
+        odd_gap = abs(oa_val - ob_val)
+        polarity_penalty = 0
+        if side_a == "home" and has_1x2_fav:
+            if (fav_is_home and ln >= 0.75) or (fav_is_away and ln <= -0.75):
+                polarity_penalty = 1
+        cands.append((polarity_penalty, round(fair_gap, 4), round(odd_gap, 4), ln))
+
+    if not cands:
+        return None
+    cands.sort(key=lambda x: (x[0], x[1], x[2], abs(x[3])))
+    return cands[0][3]
+
+
 def summarize_overseas_market(
     opening_raw: Any,
     latest_raw: Any,
 ) -> Dict[str, Any]:
-    """Compute de-vigged overseas fair market shares, main Asian/Euro handicap lines, and steam/reverse drift."""
+    """Compute de-vigged overseas fair market shares, main Asian/Euro handicap lines, and genuine RLM."""
     op = _normalize_overseas_snapshot(opening_raw)
     lt = _normalize_overseas_snapshot(latest_raw)
     if not lt and op:
@@ -944,25 +1072,15 @@ def summarize_overseas_market(
             if eh_dp:
                 eh_drop_pct[ln] = eh_dp
 
+    lt_ah_map = lt.get("asian_handicap_by_line") or {}
+    op_ah_map = op.get("asian_handicap_by_line") or {}
     fair_asian_hcap: Dict[float, Dict[str, float]] = {}
-    main_ah_line: Optional[float] = None
-    best_ah_gap = 99.0
-    for ln, pair in (lt.get("asian_handicap_by_line") or {}).items():
+    for ln, pair in lt_ah_map.items():
         ps, _ = devig_probabilities([pair["home"], pair["away"]])
         fair_asian_hcap[ln] = {"home": ps[0], "away": ps[1]}
-        gap = abs(pair["home"] - pair["away"])
-        if gap < best_ah_gap:
-            best_ah_gap = gap
-            main_ah_line = ln
 
-    opening_main_ah_line: Optional[float] = None
-    best_op_ah_gap = 99.0
-    op_ah_map = op.get("asian_handicap_by_line") or {}
-    for ln, pair in op_ah_map.items():
-        gap = abs(pair["home"] - pair["away"])
-        if gap < best_op_ah_gap:
-            best_op_ah_gap = gap
-            opening_main_ah_line = ln
+    main_ah_line = _select_main_2way_line(lt_ah_map, "home", "away", w1_ref=w1)
+    opening_main_ah_line = _select_main_2way_line(op_ah_map, "home", "away", w1_ref=(op1 or w1))
 
     ah_line_shift_home: Optional[float] = None
     ah_drop_pct: Dict[str, float] = {}
@@ -976,7 +1094,7 @@ def summarize_overseas_market(
 
     if main_ah_line is not None:
         op_ah = op_ah_map.get(main_ah_line) or {}
-        lt_ah = (lt.get("asian_handicap_by_line") or {}).get(main_ah_line) or {}
+        lt_ah = lt_ah_map.get(main_ah_line) or {}
         for sd in ("home", "away"):
             if op_ah.get(sd) and lt_ah.get(sd) and op_ah[sd] > 1.0:
                 dp_ah = round((op_ah[sd] - lt_ah[sd]) / op_ah[sd], 4)
@@ -989,29 +1107,50 @@ def summarize_overseas_market(
         if a_sd not in steam_sides and opp_sd not in steam_sides and a_sd not in reverse_sides:
             steam_sides.append(a_sd)
 
+    lt_tot_map = lt.get("totals_by_line") or {}
     fair_totals: Dict[float, Dict[str, float]] = {}
-    main_tot_line: Optional[float] = None
-    best_tot_gap = 99.0
-    tot_drop_pct: Dict[str, float] = {}
-    for ln, pair in (lt.get("totals_by_line") or {}).items():
+    for ln, pair in lt_tot_map.items():
         ps, _ = devig_probabilities([pair["under"], pair["over"]])
         fair_totals[ln] = {"under": ps[0], "over": ps[1]}
-        gap = abs(pair["under"] - pair["over"])
-        if gap < best_tot_gap:
-            best_tot_gap = gap
-            main_tot_line = ln
+    main_tot_line = _select_main_2way_line(lt_tot_map, "under", "over")
 
+    tot_drop_pct: Dict[str, float] = {}
     if main_tot_line is not None:
         op_t = (op.get("totals_by_line") or {}).get(main_tot_line) or {}
-        lt_t = (lt.get("totals_by_line") or {}).get(main_tot_line) or {}
+        lt_t = lt_tot_map.get(main_tot_line) or {}
         for sd in ("under", "over"):
             if op_t.get(sd) and lt_t.get(sd) and op_t[sd] > 1.0:
                 tot_drop_pct[sd] = round((op_t[sd] - lt_t[sd]) / op_t[sd], 4)
 
-    reverse_line_movement = bool(
-        (steam_sides and any(s in reverse_sides for s in ("home", "away") if s not in steam_sides))
-        or (ah_line_shift_home is not None and abs(ah_line_shift_home) >= 0.25 and reverse_sides)
+    # Genuine Reverse Line Movement (`RLM`):
+    # 1) Opening 1X2 favorite drifts UPWARD (`open_fav_side in reverse_sides`) while money steams onto Underdog/Draw or AH shifts against favorite!
+    # 2) 1X2 steam and Asian Handicap steam diverge in opposite team directions!
+    open_oh = _sf(op1.get("home")) or 0.0
+    open_oa = _sf(op1.get("away")) or 0.0
+    open_fav_side = (
+        "home" if (open_oh > 1.0 and open_oa > 1.0 and open_oh < open_oa)
+        else ("away" if (open_oh > 1.0 and open_oa > 1.0 and open_oa < open_oh) else "neutral")
     )
+    open_dog_side = "away" if open_fav_side == "home" else ("home" if open_fav_side == "away" else "neutral")
+
+    fav_reverse_drift_rlm = bool(
+        open_fav_side in ("home", "away")
+        and open_fav_side in reverse_sides
+        and (
+            open_dog_side in steam_sides
+            or "draw" in steam_sides
+            or open_dog_side in ah_steam_sides
+            or (open_fav_side == "home" and (ah_line_shift_home or 0.0) >= 0.25)
+            or (open_fav_side == "away" and (ah_line_shift_home or 0.0) <= -0.25)
+        )
+    )
+    market_divergence_rlm = bool(
+        ("home" in steam_sides and "away" in ah_steam_sides)
+        or ("away" in steam_sides and "home" in ah_steam_sides)
+        or any(sd in ah_steam_sides and sd in reverse_sides for sd in ("home", "away"))
+    )
+    reverse_line_movement = bool(fav_reverse_drift_rlm or market_divergence_rlm)
+
     available = bool(fair_1x2 or fair_euro_hcap or fair_asian_hcap or fair_totals)
     return {
         "available": available,
@@ -1027,18 +1166,17 @@ def summarize_overseas_market(
         "ah_line_shift_home": ah_line_shift_home,
         "ah_drop_pct": ah_drop_pct,
         "ah_steam_sides": ah_steam_sides,
-        "asian_handicap_by_line": lt.get("asian_handicap_by_line") or {},
+        "asian_handicap_by_line": lt_ah_map,
         "fair_asian_hcap": fair_asian_hcap,
         "euro_handicap_by_line": lt.get("euro_handicap_by_line") or {},
         "fair_euro_hcap": fair_euro_hcap,
         "eh_drop_pct": eh_drop_pct,
         "main_totals_line": main_tot_line,
-        "totals_by_line": lt.get("totals_by_line") or {},
+        "totals_by_line": lt_tot_map,
         "fair_totals": fair_totals,
         "totals_drop_pct": tot_drop_pct,
         "reverse_line_movement": reverse_line_movement,
     }
-
 
 # ---------------------------------------------------------------------------
 # 4. Deep Team Form, Shooting, Tactical Formation Shift & Lineup Rotation Analyzers
@@ -1306,6 +1444,208 @@ def _extract_bilateral_stats_for_team(
     return own_st, opp_st
 
 
+def _fetch_completed_fixture_goal_events(
+    fid: int,
+    match_ts: float,
+    store: RuntimeCacheStore,
+    client: Optional[ApiSportsClient],
+    *,
+    allow_fetch: bool,
+) -> Optional[List[Any]]:
+    """Load completed fixture events for real goalscorer verification (permanent 7d cache; 6h retry if <48h empty)."""
+    if fid <= 0:
+        return None
+    now_ts = time.time()
+    is_recent_48h = bool(match_ts > 0.0 and (now_ts - match_ts) <= 48.0 * 3600.0)
+    gkey = f"completed_fixture_events_v22_{fid}"
+
+    cached_val, age_sec = store.get_general_with_age(gkey)
+    if isinstance(cached_val, list):
+        if cached_val:
+            return cached_val
+        if not is_recent_48h or (age_sec is not None and age_sec < 21600.0) or not allow_fetch:
+            return cached_val
+
+    if not is_recent_48h:
+        req_cached = store.get_request_cached("/fixtures/events", {"fixture": fid})
+        if isinstance(req_cached, list):
+            store.set_general(gkey, req_cached)
+            return req_cached
+
+    if allow_fetch and client is not None and client.allow_network:
+        emp_ttl = 21600 if is_recent_48h else 86400 * 7
+        fetched_ev = client.request(
+            "/fixtures/events",
+            {"fixture": fid},
+            purpose="analysis",
+            ttl_override=86400 * 7,
+            empty_ttl_override=emp_ttl,
+        )
+        if isinstance(fetched_ev, list):
+            store.set_general(gkey, fetched_ev)
+            return fetched_ev
+
+    req_fallback = store.get_request_cached("/fixtures/events", {"fixture": fid})
+    if isinstance(req_fallback, list):
+        store.set_general(gkey, req_fallback)
+        return req_fallback
+    return cached_val if isinstance(cached_val, list) else None
+
+
+def _resolve_league_topscorers_map(
+    league_id: Optional[int],
+    season: Optional[int],
+    store: RuntimeCacheStore,
+    client: Optional[ApiSportsClient],
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Fetch/cache `/players/topscorers` once per league-season (`{team_id_str: [{"name": ..., "goals": ...}]}`)."""
+    lid = _si(league_id, 0) or 0
+    yr = _si(season, 0) or 0
+    if lid <= 0 or yr < 2020:
+        return {}
+    ckey = f"topscorers_v22_{lid}_{yr}"
+    cached = store.get_general(ckey, max_age_hours=36.0)
+    if isinstance(cached, dict):
+        return {} if cached.get("_empty") else cached
+
+    raw_ts = store.get_request_cached("/players/topscorers", {"league": lid, "season": yr})
+    if raw_ts is None and client is not None and client.allow_network:
+        q_rem = client.get_quota_status()["remaining"]
+        live_vault = min(max(int(API_LIVE_RESERVE or 1500), 1000), 1800)
+        if q_rem > live_vault + 400:
+            raw_ts = client.request(
+                "/players/topscorers",
+                {"league": lid, "season": yr},
+                purpose="analysis",
+                ttl_override=86400,
+                empty_ttl_override=43200,
+            )
+
+    if isinstance(raw_ts, list):
+        if not raw_ts:
+            store.set_general(ckey, {"_empty": True})
+            return {}
+        by_team: Dict[str, List[Dict[str, Any]]] = {}
+        for row in raw_ts:
+            if not isinstance(row, dict):
+                continue
+            pl = row.get("player") if isinstance(row.get("player"), dict) else {}
+            nm = str(pl.get("name") or "").strip()
+            if not nm:
+                continue
+            for st_blk in (row.get("statistics") or []):
+                if not isinstance(st_blk, dict):
+                    continue
+                t_id = _si((st_blk.get("team") or {}).get("id"), 0) or 0
+                gls = _si((st_blk.get("goals") or {}).get("total"), 0) or 0
+                pos_raw = str((st_blk.get("games") or {}).get("position") or "").strip().upper()[:1]
+                if t_id > 0 and gls > 0:
+                    by_team.setdefault(str(t_id), []).append({
+                        "name": nm,
+                        "goals": gls,
+                        "pos": pos_raw,
+                    })
+        for tk in by_team:
+            by_team[tk].sort(key=lambda x: x["goals"], reverse=True)
+        if by_team:
+            store.set_general(ckey, by_team)
+            return by_team
+    return {}
+
+
+def _evaluate_table_motivation(
+    st_entry: Dict[str, Any],
+    *,
+    table_comp_cat: str,
+    is_prom_rel_po: bool,
+) -> str:
+    """Derive pure football table motivation from real zone descriptions & point gaps (ZERO `12-team` or `8th-place` walls)."""
+    st_rank = _si(st_entry.get("rank"))
+    if not st_rank:
+        if is_prom_rel_po:
+            return "TITLE_PROMOTION"
+        if table_comp_cat == "CONTINENTAL":
+            # Knockout stage Continental tie (when no group/league table entry applies)
+            return "TITLE_PROMOTION"
+        return "NORMAL"
+
+    st_total = _si(st_entry.get("total_teams")) or 20
+    st_pts = _si(st_entry.get("points"))
+    played = _si(st_entry.get("played")) or 0
+    st_desc = str(st_entry.get("description") or "").casefold()
+    top_zone_min_pts = _si(st_entry.get("top_zone_min_pts"))
+    danger_zone_max_pts = _si(st_entry.get("danger_zone_max_pts"))
+    top_cutoff_rank = _si(st_entry.get("top_cutoff_rank")) or max(1, min(3, st_total // 4))
+    releg_start_rank = _si(st_entry.get("releg_start_rank")) or (st_total - max(1, st_total // 6) + 1)
+
+    is_pos_desc = bool(
+        any(
+            k in st_desc
+            for k in (
+                "champion", "promot", "play-off", "playoff", "play offs",
+                "1/8", "1/16", "quarter", "semi", "next round", "knockout",
+                "europa", "conference", "libertadores", "sudamericana", "afc", "final",
+            )
+        )
+        and "relegat" not in st_desc
+        and "eliminat" not in st_desc
+    )
+    is_rel_desc = "relegat" in st_desc
+    is_elim_desc = "eliminat" in st_desc
+
+    # A) Continental / National Team Group or League-Phase Table (NO relegation to lower division; top cutoff vs elimination!)
+    if table_comp_cat in ("CONTINENTAL", "NATIONAL_TEAM"):
+        if is_elim_desc:
+            return "DEAD_RUBBER"
+        if is_pos_desc or st_rank <= top_cutoff_rank:
+            return "TITLE_PROMOTION"
+        if st_pts is not None and top_zone_min_pts is not None:
+            gap_to_qual = top_zone_min_pts - st_pts
+            if gap_to_qual <= 3:
+                return "TITLE_PROMOTION"
+            if (played >= 4 and gap_to_qual >= 5) or (played >= 5 and gap_to_qual >= 4):
+                return "DEAD_RUBBER"
+        return "NORMAL"
+
+    # B) Domestic League Table (any league size: 6, 8, 10, 12, 14, 16, 18, 20, 24+ teams!)
+    if is_prom_rel_po:
+        return "TITLE_PROMOTION"
+    if is_rel_desc or (st_total >= 6 and st_rank >= releg_start_rank):
+        return "SURVIVAL"
+    if (
+        played >= 4
+        and st_pts is not None
+        and danger_zone_max_pts is not None
+        and (st_pts - danger_zone_max_pts) <= 3
+        and st_rank > max(3, st_total // 2)
+    ):
+        return "SURVIVAL"
+
+    if is_pos_desc or st_rank <= top_cutoff_rank:
+        return "TITLE_PROMOTION"
+    if (
+        played >= 3
+        and st_pts is not None
+        and top_zone_min_pts is not None
+        and (top_zone_min_pts - st_pts) <= 3
+    ):
+        return "TITLE_PROMOTION"
+
+    # True low-stakes complacent midtable ONLY when enough rounds have been played AND far from BOTH top & danger zones!
+    if (
+        played >= 8
+        and not st_desc
+        and st_pts is not None
+        and top_zone_min_pts is not None
+        and danger_zone_max_pts is not None
+        and (top_zone_min_pts - st_pts) >= 6
+        and (st_pts - danger_zone_max_pts) >= 6
+    ):
+        return "LOW"
+
+    return "NORMAL"
+
+
 def build_team_deep_profile(
     *,
     side: str,
@@ -1380,8 +1720,12 @@ def build_team_deep_profile(
         )
         gf = m["home_goals"] if is_h else m["away_goals"]
         ga = m["away_goals"] if is_h else m["home_goals"]
+        own_m_name = (m["home_name"] if is_h else m["away_name"]) or local_name
         opp_name = m["away_name"] if is_h else m["home_name"]
-        opp_tier = infer_team_tier(opp_name, league_id=m.get("league_id"), league_name=m.get("league_name") or "")
+        m_lid = m.get("league_id")
+        m_lname = m.get("league_name") or ""
+        own_m_tier = infer_team_tier(own_m_name, league_id=m_lid, league_name=m_lname)
+        opp_tier = infer_team_tier(opp_name, league_id=m_lid, league_name=m_lname)
 
         pts = 3 if gf > ga else (1 if gf == ga else 0)
         ch = "W" if gf > ga else ("D" if gf == ga else "L")
@@ -1390,7 +1734,7 @@ def build_team_deep_profile(
         ga_list.append(ga)
         pts_list.append(pts)
 
-        tier_shift = (opp_tier - own_tier) * 1.8
+        tier_shift = opp_tier - own_m_tier
         opp_adj_diffs.append((gf - ga) + tier_shift)
 
         if streak_open:
@@ -1445,9 +1789,9 @@ def build_team_deep_profile(
     ppg3 = round(sum(pts_list[:3]) / n3, 2) if n3 > 0 else ppg5
     form_momentum = round((ppg3 - ppg10), 2) if (ppg3 is not None and ppg10 is not None) else 0.0
 
-    v_slice_gf = venue_gf[:5]
-    v_slice_ga = venue_ga[:5]
-    v_slice_pts = venue_pts[:5]
+    v_slice_gf = venue_gf
+    v_slice_ga = venue_ga
+    v_slice_pts = venue_pts
     nv = len(v_slice_gf)
     venue_scored_rate = round(sum(1 for g in v_slice_gf if g >= 1) / nv, 2) if nv > 0 else None
     venue_scored_2plus_rate = round(sum(1 for g in v_slice_gf if g >= 2) / nv, 2) if nv > 0 else None
@@ -1716,7 +2060,7 @@ def build_team_deep_profile(
             if is_same_comp:
                 same_comp_samples += 1
 
-            for pl_it in sxi_m:
+            for slot_idx, pl_it in enumerate(sxi_m):
                 p_norm = _norm_player_name(pl_it["name"])
                 if not p_norm:
                     continue
@@ -1729,6 +2073,7 @@ def build_team_deep_profile(
                         "weighted_starts": 0.0,
                         "same_comp_starts": 0,
                         "fwd_starts": 0,
+                        "frontline_starts": 0,
                     },
                 )
                 slot_p["starts"] += 1
@@ -1737,6 +2082,8 @@ def build_team_deep_profile(
                     slot_p["same_comp_starts"] += 1
                 if pl_it.get("pos") == "F":
                     slot_p["fwd_starts"] += 1
+                if pl_it.get("pos") == "F" or (pl_it.get("pos") != "G" and pl_it.get("pos") != "D" and slot_idx >= 9):
+                    slot_p["frontline_starts"] += 1
                 if not slot_p["pos"] and pl_it.get("pos"):
                     slot_p["pos"] = pl_it["pos"]
 
@@ -1772,9 +2119,12 @@ def build_team_deep_profile(
     if len(sot_vals) >= 4:
         sot_trend_delta = round((sum(sot_vals[:2]) / 2.0) - (sum(sot_vals[2:]) / len(sot_vals[2:])), 2)
 
+    sot_tracked_rows = [x for x in per_match_stats if "sot" in x["own"]][:7]
+    tot_tracked_sot = sum(float(x["own"]["sot"]) for x in sot_tracked_rows)
+    tot_tracked_gf = sum(float(x["gf"]) for x in sot_tracked_rows)
     conversion_rate: Optional[float] = None
-    if sot_for and sot_for >= 1.0 and gf5 is not None:
-        conversion_rate = round(gf5 / sot_for, 3)
+    if sot_tracked_rows and tot_tracked_sot >= 1.0:
+        conversion_rate = round(tot_tracked_gf / tot_tracked_sot, 3)
 
     stat_sample_count = len(per_match_stats)
 
@@ -1837,22 +2187,79 @@ def build_team_deep_profile(
                     tactical_shift_note = f"전술변화({prev_main}→{latest_fm}, 실점 {old_ga:.1f}→{new_ga:.1f})"
 
     backline_type = "3백" if recent_formation.startswith(("3-", "5-")) else ("4백" if recent_formation.startswith("4-") else "")
+    eff_gf_style = gf5 if gf5 is not None else gf10
+    eff_ga_style = ga5 if ga5 is not None else ga10
+    outside_for_pg = (
+        round(shots_for - inside_for, 2)
+        if (shots_for is not None and inside_for is not None and shots_for >= inside_for)
+        else None
+    )
+    is_low_block_profile = bool(
+        eff_ga_style is not None
+        and eff_ga_style <= 0.95
+        and (xg_against is None or xg_against <= 1.20)
+        and (sot_against is None or sot_against <= 3.8)
+        and (eff_gf_style is not None and eff_gf_style <= 1.30)
+        and (avg_total_goals_5 is None or avg_total_goals_5 <= 2.35)
+    )
+    is_open_shootout_profile = bool(
+        (
+            eff_gf_style is not None
+            and eff_ga_style is not None
+            and eff_gf_style >= 1.45
+            and eff_ga_style >= 1.40
+            and (avg_total_goals_5 if avg_total_goals_5 is not None else (eff_gf_style + eff_ga_style)) >= 3.00
+        )
+        or (
+            xg_for is not None
+            and xg_against is not None
+            and xg_for >= 1.50
+            and xg_against >= 1.50
+            and (avg_total_goals_5 if avg_total_goals_5 is not None else 3.00) >= 2.90
+        )
+    )
     if poss_avg is not None and sot_for is not None:
-        if poss_avg >= 56.0 and sot_for >= 5.0:
+        sot_dominates = bool(sot_against is None or (sot_for - sot_against) >= 0.8)
+        box_leads_outside = bool(inside_for is None or outside_for_pg is None or inside_for > outside_for_pg)
+        sterile_ball_holding = bool(
+            poss_avg > 53.0
+            and (
+                (eff_gf_style is not None and eff_gf_style <= 1.15 and (xg_for is None or xg_for < 1.45))
+                or (sot_against is not None and sot_for <= sot_against and (eff_gf_style is None or eff_gf_style <= 1.35))
+                or (inside_for is not None and outside_for_pg is not None and outside_for_pg >= inside_for and (eff_gf_style is None or eff_gf_style <= 1.30))
+                or (xg_for is not None and eff_gf_style is not None and (xg_for - eff_gf_style) >= 0.50 and eff_gf_style <= 1.20)
+            )
+        )
+        clinical_counter_strike = bool(
+            poss_avg < 48.0
+            and (eff_gf_style is not None and eff_gf_style >= 1.15)
+            and (eff_ga_style is None or eff_ga_style <= 1.35)
+            and (
+                (sot_against is not None and sot_for >= sot_against)
+                or (conversion_rate is not None and conversion_rate >= 0.28 and sot_for >= 3.5)
+                or (inside_for is not None and outside_for_pg is not None and inside_for > outside_for_pg and sot_for >= 3.8)
+            )
+        )
+        if (
+            poss_avg > 52.0
+            and sot_dominates
+            and box_leads_outside
+            and ((eff_gf_style is not None and eff_gf_style >= 1.60) or (xg_for is not None and xg_for >= 1.60))
+        ):
             tactical_style = "점유·화력압도형"
-        elif poss_avg >= 56.0 and sot_for < 3.6:
+        elif sterile_ball_holding:
             tactical_style = "점유비효율·지공형"
-        elif poss_avg <= 45.0 and sot_for >= 4.3:
+        elif clinical_counter_strike:
             tactical_style = "직선역습·고효율타격형"
-        elif (ga5 is not None and ga5 <= 0.85) and (gf5 is not None and gf5 <= 1.25):
+        elif is_low_block_profile:
             tactical_style = "수비블록·저득점잠그기형"
-        elif (gf5 is not None and gf5 >= 1.7) and (ga5 is not None and ga5 >= 1.5):
+        elif is_open_shootout_profile:
             tactical_style = "맞불·공격개방형"
         else:
             tactical_style = "균형운영형"
-    elif (ga5 is not None and ga5 <= 0.85) and (gf5 is not None and gf5 <= 1.20):
+    elif is_low_block_profile:
         tactical_style = "수비블록·저득점잠그기형"
-    elif (gf5 is not None and gf5 >= 1.8) and (ga5 is not None and ga5 >= 1.5):
+    elif is_open_shootout_profile:
         tactical_style = "맞불·공격개방형"
     else:
         tactical_style = "일반운영형"
@@ -1900,101 +2307,100 @@ def build_team_deep_profile(
                     next_comp_cat = classify_competition_type(n_lid, next_league_name)
                     next_is_cup_or_intl = is_cup_or_international(n_lid, next_league_name)
 
-    eff_standings = dict(standings_side or {})
+    # Standings & Adaptive Point-Gap Motivation (supports Domestic League, Continental League/Group Phase, National Team & Cup!)
+    dom_m = next(
+        (m for m in last10 if m.get("comp_category") == "DOMESTIC_LEAGUE" and m.get("league_id")),
+        None,
+    )
+    dom_standings: Dict[str, Any] = {}
     if (
-        not eff_standings.get("rank")
-        and tid > 0
-        and today_comp_cat in ("DOMESTIC_LEAGUE", "DOMESTIC_CUP")
+        tid > 0
+        and dom_m is not None
+        and today_comp_cat in ("DOMESTIC_LEAGUE", "DOMESTIC_CUP", "CONTINENTAL")
+        and not (today_comp_cat == "DOMESTIC_LEAGUE" and (standings_side or {}).get("rank"))
     ):
-        dom_m = next(
-            (m for m in last10 if m.get("comp_category") == "DOMESTIC_LEAGUE" and m.get("league_id")),
-            None,
+        dom_lid = int(dom_m["league_id"])
+        dom_season = _si(dom_m.get("season")) or eff_season
+        st_pair_dom, _ = _resolve_standings_pair(
+            dom_lid, int(dom_season), tid, None, False, store, client=client
         )
-        if dom_m is not None:
-            dom_lid = int(dom_m["league_id"])
-            dom_season = _si(dom_m.get("season")) or eff_season
-            st_pair_h, _ = _resolve_standings_pair(
-                dom_lid, int(dom_season), tid, None, False, store, client=client
-            )
-            if st_pair_h.get("rank"):
-                eff_standings = st_pair_h
+        if st_pair_dom.get("rank"):
+            dom_standings = st_pair_dom
 
-    st_rank = _si(eff_standings.get("rank"))
-    st_total = _si(eff_standings.get("total_teams")) or 20
+    tourn_standings = dict(standings_side or {})
+    is_prom_rel_po = bool("승강" in league_name or ("po" in league_name.lower() and today_comp_cat != "CONTINENTAL"))
+
+    if today_comp_cat in ("CONTINENTAL", "NATIONAL_TEAM"):
+        if tourn_standings.get("rank"):
+            motivation = _evaluate_table_motivation(
+                tourn_standings, table_comp_cat=today_comp_cat, is_prom_rel_po=False
+            )
+            eff_standings = tourn_standings
+        else:
+            # Knockout stage Continental / National Team tie (every round is elimination advancement)
+            motivation = "TITLE_PROMOTION" if today_comp_cat == "CONTINENTAL" else "NORMAL"
+            eff_standings = dom_standings if dom_standings.get("rank") else {}
+    elif today_comp_cat == "DOMESTIC_CUP":
+        if tourn_standings.get("rank"):
+            eff_standings = tourn_standings
+            motivation = _evaluate_table_motivation(
+                tourn_standings, table_comp_cat="CONTINENTAL", is_prom_rel_po=False
+            )
+        elif dom_standings.get("rank"):
+            eff_standings = dom_standings
+            motivation = _evaluate_table_motivation(
+                dom_standings, table_comp_cat="DOMESTIC_LEAGUE", is_prom_rel_po=is_prom_rel_po
+            )
+        else:
+            eff_standings = {}
+            motivation = "NORMAL"
+    elif today_comp_cat == "FRIENDLY":
+        eff_standings = {}
+        motivation = "LOW"
+    else:
+        eff_standings = tourn_standings if tourn_standings.get("rank") else dom_standings
+        motivation = _evaluate_table_motivation(
+            eff_standings, table_comp_cat="DOMESTIC_LEAGUE", is_prom_rel_po=is_prom_rel_po
+        )
+
+    raw_st_rank = _si(eff_standings.get("rank"))
+    raw_st_total = _si(eff_standings.get("total_teams")) or (20 if raw_st_rank else None)
     st_pts = _si(eff_standings.get("points"))
     st_gd = _si(eff_standings.get("goals_diff"))
-    st_desc = str(eff_standings.get("description") or "").lower()
-    is_prom_rel_po = bool("승강" in league_name or ("po" in league_name.lower() and today_comp_cat != "CONTINENTAL"))
-    motivation = "NORMAL"
-    if st_rank:
-        if "relegat" in st_desc or (st_total >= 12 and st_rank >= st_total - 3):
-            motivation = "SURVIVAL"
-        elif st_rank <= 3 or "champions" in st_desc or "promotion" in st_desc or "play-off" in st_desc or is_prom_rel_po:
-            motivation = "TITLE_PROMOTION"
-        elif st_total >= 16 and 8 <= st_rank <= st_total - 5 and not st_desc:
-            motivation = "MIDTABLE"
-    elif is_prom_rel_po:
-        motivation = "TITLE_PROMOTION"
 
-    # 5) Competition-Aware Core Best-11 Synthesis, Injuries & Confirmed XI Rotation Reason Diagnosis
-    pxi: Dict[str, Any] = {}
-    pxi_key = f"predicted_core_xi_v22_{tid}_{today_comp_cat}"
-    if tid > 0:
-        pxi = (
-            store.get_general(pxi_key, max_age_hours=48.0)
-            or store.get_general(f"predicted_core_xi_v22_{tid}", max_age_hours=48.0)
-            or {}
-        )
+    # Guard: in Continental / National Team tables (>=6 teams), bottom-quintile ranks mean elimination (`DEAD_RUBBER`),
+    # NOT domestic relegation survival! Never pass a bottom-quintile Continental table rank that would trigger domestic relegation text.
+    eff_table_is_intl = bool(
+        today_comp_cat in ("CONTINENTAL", "NATIONAL_TEAM")
+        and eff_standings is tourn_standings
+        and raw_st_rank is not None
+        and raw_st_total is not None
+    )
+    if (
+        eff_table_is_intl
+        and raw_st_total >= 6
+        and raw_st_rank >= raw_st_total - max(3, raw_st_total // 5)
+    ):
+        if dom_standings.get("rank"):
+            dom_rk = _si(dom_standings.get("rank"))
+            dom_tot = _si(dom_standings.get("total_teams")) or 20
+            # Only expose domestic midtable standing when eliminated in Europe so domestic bottom rank doesn't mislabel today's Continental match
+            if dom_rk and dom_rk < dom_tot - max(3, dom_tot // 5):
+                st_rank = dom_rk
+                st_total = dom_tot
+                st_pts = _si(dom_standings.get("points"))
+                st_gd = _si(dom_standings.get("goals_diff"))
+            else:
+                st_rank = None
+                st_total = None
+        else:
+            st_rank = None
+            st_total = None
+    else:
+        st_rank = raw_st_rank
+        st_total = raw_st_total
 
-    if past_lineup_samples >= 2 and len(starter_appearances) >= 11:
-        ranked_starters = sorted(
-            starter_appearances.values(),
-            key=lambda it: (it["weighted_starts"], it["same_comp_starts"], it["starts"], it["fwd_starts"]),
-            reverse=True,
-        )
-        synth_core_11 = [
-            {
-                "name": it["name"],
-                "pos": it["pos"],
-                "starts": it["starts"],
-                "same_comp_starts": it["same_comp_starts"],
-            }
-            for it in ranked_starters[:11]
-        ]
-        min_sc = max(1, (same_comp_samples + 1) // 2) if same_comp_samples >= 1 else 99
-        same_comp_regulars = [
-            it["name"]
-            for it in ranked_starters
-            if it["same_comp_starts"] >= min_sc
-        ][:16]
-        fwd_cands = [it for it in ranked_starters[:13] if it["fwd_starts"] >= max(1, past_lineup_samples // 2)]
-        synth_ace = {"name": fwd_cands[0]["name"]} if fwd_cands else {}
-        pxi = {
-            "core_11": synth_core_11,
-            "same_comp_regulars": same_comp_regulars,
-            "same_comp_samples": same_comp_samples,
-            "ace_striker": synth_ace,
-            "sample_matches": past_lineup_samples,
-        }
-        if tid > 0:
-            store.set_general(pxi_key, pxi)
-
-    core_11_raw = pxi.get("core_11") or []
-    core_norms = {
-        _norm_player_name(p.get("name") if isinstance(p, dict) else p)
-        for p in core_11_raw
-        if _norm_player_name(p.get("name") if isinstance(p, dict) else p)
-    }
-    same_comp_norms = {
-        _norm_player_name(nm)
-        for nm in (pxi.get("same_comp_regulars") or [])
-        if _norm_player_name(nm)
-    }
-    pxi_same_samples = _si(pxi.get("same_comp_samples"), same_comp_samples) or 0
-    ace_info = pxi.get("ace_striker") if isinstance(pxi.get("ace_striker"), dict) else {}
-    ace_name = str(ace_info.get("name") or "").strip()
-    ace_norm = _norm_player_name(ace_name)
-
+    # 5) Parse Injuries & Confirmed XI first so real goalscorer `ace_name` can cross-check active/injured roster vs transferred players!
     inj_count = 0
     questionable_count = 0
     ace_missing = False
@@ -2018,9 +2424,7 @@ def build_team_deep_profile(
                     questionable_names.append(qnm)
 
     missing_norms = {_norm_player_name(nm) for nm in missing_names if _norm_player_name(nm)}
-    key_injuries_count = len(missing_norms & core_norms) if core_norms else 0
-    if ace_norm and ace_norm in missing_norms:
-        ace_missing = True
+    quest_norms = {_norm_player_name(nm) for nm in questionable_names if _norm_player_name(nm)}
 
     confirmed_xi = False
     confirmed_formation = ""
@@ -2036,6 +2440,214 @@ def build_team_deep_profile(
             starters_list = [str(x) for x in official_lineups[str(tid)]]
         if len(starters_list) >= 11:
             confirmed_xi = True
+    today_starter_norms = {_norm_player_name(nm) for nm in starters_list if _norm_player_name(nm)}
+
+    # 5-B) Real Goalscorer Evidence (`/fixtures/events` on scoring matches + `/players/topscorers` league table)
+    recent_goals_by_norm: Dict[str, Dict[str, Any]] = {}
+    if tid > 0 and combined_lu_pool:
+        q_ok_for_events = bool(
+            client is not None
+            and client.allow_network
+            and client.get_quota_status()["remaining"] > min(max(int(API_LIVE_RESERVE or 1500), 1000), 1800) + 500
+        )
+        net_ev_fetches = 0
+        scoring_matches: List[Tuple[int, Dict[str, Any]]] = []
+        for idx_em, em in enumerate(combined_lu_pool[:10]):
+            if str(em.get("comp_category") or "") == "FRIENDLY" and today_comp_cat != "FRIENDLY":
+                continue
+            is_h_em = em["home_id"] == tid
+            gf_em = em["home_goals"] if is_h_em else em["away_goals"]
+            if gf_em > 0 and em["fixture_id"] > 0:
+                scoring_matches.append((idx_em, em))
+
+        for _idx_em, em in scoring_matches:
+            efid = em["fixture_id"]
+            em_ts = float(em.get("timestamp") or 0.0)
+            ev_rows = _fetch_completed_fixture_goal_events(efid, em_ts, store, client, allow_fetch=False)
+            if ev_rows is None and q_ok_for_events and net_ev_fetches < 4:
+                ev_rows = _fetch_completed_fixture_goal_events(efid, em_ts, store, client, allow_fetch=True)
+                net_ev_fetches += 1
+            for ev in (ev_rows or []):
+                if not isinstance(ev, dict):
+                    continue
+                if _si((ev.get("team") or {}).get("id"), 0) != tid:
+                    continue
+                if str(ev.get("type") or "").strip().casefold() != "goal":
+                    continue
+                det_low = str(ev.get("detail") or "").strip().casefold()
+                if "missed" in det_low or "own goal" in det_low:
+                    continue
+                pl_nm = str((ev.get("player") or {}).get("name") or "").strip()
+                pl_norm = _norm_player_name(pl_nm)
+                if pl_norm:
+                    g_slot = recent_goals_by_norm.setdefault(pl_norm, {"name": pl_nm, "goals": 0, "assists": 0})
+                    g_slot["goals"] += 1
+                as_nm = str((ev.get("assist") or {}).get("name") or "").strip()
+                as_norm = _norm_player_name(as_nm)
+                if as_norm:
+                    a_slot = recent_goals_by_norm.setdefault(as_norm, {"name": as_nm, "goals": 0, "assists": 0})
+                    a_slot["assists"] += 1
+
+    season_goals_by_norm: Dict[str, Dict[str, Any]] = {}
+    if tid > 0:
+        primary_dom_lid = int(dom_m["league_id"]) if dom_m is not None else (int(league_id) if league_id else 0)
+        primary_dom_yr = (_si(dom_m.get("season")) if dom_m is not None else None) or eff_season
+        for ts_lid, ts_yr in ((primary_dom_lid, primary_dom_yr), (_si(league_id, 0) or 0, eff_season)):
+            if ts_lid <= 0:
+                continue
+            ts_map = _resolve_league_topscorers_map(ts_lid, ts_yr, store, client)
+            for sc_it in (ts_map.get(str(tid)) or []):
+                sc_norm = _norm_player_name(sc_it.get("name"))
+                if not sc_norm:
+                    continue
+                prev_g = (season_goals_by_norm.get(sc_norm) or {}).get("goals", 0)
+                if int(sc_it.get("goals") or 0) > prev_g:
+                    season_goals_by_norm[sc_norm] = {
+                        "name": str(sc_it.get("name") or "").strip(),
+                        "goals": int(sc_it.get("goals") or 0),
+                        "pos": str(sc_it.get("pos") or "").strip().upper()[:1],
+                    }
+
+    # 5-C) Competition-Aware Core Best-11 & Goal-Proven Ace Striker Synthesis
+    pxi: Dict[str, Any] = {}
+    pxi_key = f"predicted_core_xi_v22_{tid}_{today_comp_cat}"
+    if tid > 0:
+        pxi = (
+            store.get_general(pxi_key, max_age_hours=48.0)
+            or store.get_general(f"predicted_core_xi_v22_{tid}", max_age_hours=48.0)
+            or {}
+        )
+
+    def _select_goal_proven_ace(ranked_st: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+        active_roster_norms = (
+            set(starter_appearances.keys())
+            | set(recent_goals_by_norm.keys())
+            | missing_norms
+            | quest_norms
+            | today_starter_norms
+        )
+        all_cand_norms = set(starter_appearances.keys()) | set(recent_goals_by_norm.keys()) | set(season_goals_by_norm.keys())
+        scorer_cands: List[Tuple[Tuple[float, ...], str]] = []
+        non_def_has_2plus = False
+        for c_norm in all_cand_norms:
+            st_it = starter_appearances.get(c_norm)
+            rg_it = recent_goals_by_norm.get(c_norm)
+            sg_it = season_goals_by_norm.get(c_norm)
+            pos_c = (st_it["pos"] if st_it and st_it.get("pos") else (sg_it["pos"] if sg_it else ""))
+            rec_g = int(rg_it["goals"]) if rg_it else 0
+            sea_g = int(sg_it["goals"]) if sg_it else 0
+            if pos_c not in ("G", "D") and (rec_g >= 2 or sea_g >= 4):
+                non_def_has_2plus = True
+
+        for c_norm in all_cand_norms:
+            # Guard against transferred-out players in `topscorers` who aren't in recent lineups, recent goals, today's XI, or injury list
+            if c_norm not in active_roster_norms:
+                continue
+            st_it = starter_appearances.get(c_norm)
+            rg_it = recent_goals_by_norm.get(c_norm)
+            sg_it = season_goals_by_norm.get(c_norm)
+            nm_c = (
+                (st_it["name"] if st_it else "")
+                or (rg_it["name"] if rg_it else "")
+                or (sg_it["name"] if sg_it else "")
+            )
+            pos_c = (st_it["pos"] if st_it and st_it.get("pos") else (sg_it["pos"] if sg_it else ""))
+            if pos_c == "G" or not nm_c:
+                continue
+            rec_g = int(rg_it["goals"]) if rg_it else 0
+            rec_a = int(rg_it["assists"]) if rg_it else 0
+            sea_g = int(sg_it["goals"]) if sg_it else 0
+            if rec_g <= 0 and sea_g < 3:
+                continue
+            if pos_c == "D" and (non_def_has_2plus or (rec_g < 3 and sea_g < 6)):
+                continue
+            w_st = float(st_it["weighted_starts"]) if st_it else 0.0
+            fl_st = int(st_it.get("frontline_starts", 0)) if st_it else 0
+            pos_rk = 2.0 if pos_c == "F" else (1.5 if fl_st > 0 else (1.0 if pos_c != "D" else 0.0))
+            score_key = (
+                float(rec_g * 3 + min(sea_g, 15)),
+                float(rec_g),
+                float(sea_g),
+                pos_rk,
+                w_st,
+                float(rec_a),
+            )
+            scorer_cands.append((score_key, nm_c))
+
+        if scorer_cands:
+            scorer_cands.sort(key=lambda x: x[0], reverse=True)
+            return {"name": scorer_cands[0][1]}
+
+        min_reg_starts = max(1, past_lineup_samples // 2) if past_lineup_samples > 0 else 1
+        fwd_cands = [it for it in ranked_st[:14] if it.get("fwd_starts", 0) >= min_reg_starts]
+        if fwd_cands:
+            return {"name": fwd_cands[0]["name"]}
+        fl_cands = [it for it in ranked_st[:14] if it.get("frontline_starts", 0) >= min_reg_starts]
+        if fl_cands:
+            return {"name": fl_cands[0]["name"]}
+        return {}
+
+    if past_lineup_samples >= 2 and len(starter_appearances) >= 11:
+        ranked_starters = sorted(
+            starter_appearances.values(),
+            key=lambda it: (
+                it["weighted_starts"],
+                it["same_comp_starts"],
+                it["starts"],
+                it["fwd_starts"],
+                it.get("frontline_starts", 0),
+            ),
+            reverse=True,
+        )
+        synth_core_11 = [
+            {
+                "name": it["name"],
+                "pos": it["pos"],
+                "starts": it["starts"],
+                "same_comp_starts": it["same_comp_starts"],
+            }
+            for it in ranked_starters[:11]
+        ]
+        min_sc = max(1, (same_comp_samples + 1) // 2) if same_comp_samples >= 1 else 99
+        same_comp_regulars = [
+            it["name"]
+            for it in ranked_starters
+            if it["same_comp_starts"] >= min_sc
+        ][:16]
+        synth_ace = _select_goal_proven_ace(ranked_starters)
+        pxi = {
+            "core_11": synth_core_11,
+            "same_comp_regulars": same_comp_regulars,
+            "same_comp_samples": same_comp_samples,
+            "ace_striker": synth_ace,
+            "sample_matches": past_lineup_samples,
+        }
+        if tid > 0:
+            store.set_general(pxi_key, pxi)
+    elif not (pxi.get("ace_striker") or {}).get("name") and (recent_goals_by_norm or season_goals_by_norm):
+        fallback_ace = _select_goal_proven_ace([])
+        if fallback_ace:
+            pxi = dict(pxi)
+            pxi["ace_striker"] = fallback_ace
+
+    core_11_raw = pxi.get("core_11") or []
+    core_norms = {
+        _norm_player_name(p.get("name") if isinstance(p, dict) else p)
+        for p in core_11_raw
+        if _norm_player_name(p.get("name") if isinstance(p, dict) else p)
+    }
+    same_comp_norms = {
+        _norm_player_name(nm)
+        for nm in (pxi.get("same_comp_regulars") or [])
+        if _norm_player_name(nm)
+    }
+    ace_info = pxi.get("ace_striker") if isinstance(pxi.get("ace_striker"), dict) else {}
+    ace_name = str(ace_info.get("name") or "").strip()
+    ace_norm = _norm_player_name(ace_name)
+
+    key_injuries_count = len(missing_norms & core_norms) if core_norms else 0
+    if ace_norm and ace_norm in missing_norms:
+        ace_missing = True
 
     rotation_count: Optional[int] = None
     raw_lineup_diff: Optional[int] = None
@@ -2047,7 +2659,7 @@ def build_team_deep_profile(
     rotation_reason_short = ""
 
     if confirmed_xi:
-        starter_norms = {_norm_player_name(nm) for nm in starters_list if _norm_player_name(nm)}
+        starter_norms = today_starter_norms
         if ace_norm:
             ace_starting = ace_norm in starter_norms
             ace_missing = not ace_starting
@@ -2060,19 +2672,11 @@ def build_team_deep_profile(
             if raw_lineup_diff is None:
                 raw_lineup_diff = raw_core_diff
 
-            # For Continental / National Team matches, dual-squad regulars who start in that competition
-            # are legitimate first-choice starters, NOT weakened backups!
+            # Genuine dual-squad competition regulars (`same_comp_norms` proven in earlier rounds of this competition)
+            # count as legitimate starters; artificial `min(raw_core_diff, 2)` suppression when `same_comp_samples == 0` is REMOVED!
             if today_comp_cat in ("CONTINENTAL", "NATIONAL_TEAM") and same_comp_norms:
                 valid_first_choice_norms = core_norms | same_comp_norms
                 eff_rot = max(0, 11 - len(starter_norms & valid_first_choice_norms))
-            elif (
-                today_comp_cat == "CONTINENTAL"
-                and pxi_same_samples == 0
-                and last_match_comp_cat in ("DOMESTIC_LEAGUE", "DOMESTIC_CUP")
-                and not ace_missing
-                and (last_match_comp_cat == "DOMESTIC_CUP" or (rest_days is not None and rest_days >= 9.0))
-            ):
-                eff_rot = min(raw_core_diff, 2)
             else:
                 eff_rot = raw_core_diff
 
@@ -2111,11 +2715,25 @@ def build_team_deep_profile(
         else:
             rotation_context = "CONFIRMED_NO_BASELINE"
 
-        if confirmed_formation and recent_formation and confirmed_formation != recent_formation:
-            formation_changed = True
-            tactical_shift_note = f"당일선발 전술변화({recent_formation}→{confirmed_formation})"
         if confirmed_formation:
+            prev_fm = recent_formation
+            if prev_fm and confirmed_formation != prev_fm:
+                if primary_formation and confirmed_formation == primary_formation:
+                    # Returning to the team's primary formation after a brief detour is NOT an experimental shift
+                    formation_changed = False
+                    tactical_shift_note = ""
+                    shift_gf_delta = 0.0
+                    shift_ga_delta = 0.0
+                else:
+                    base_fm = primary_formation or prev_fm
+                    formation_changed = True
+                    tactical_shift_note = f"당일선발 전술변화({base_fm}→{confirmed_formation})"
             recent_formation = confirmed_formation
+            backline_type = (
+                "3백"
+                if recent_formation.startswith(("3-", "5-"))
+                else ("4백" if recent_formation.startswith("4-") else backline_type)
+            )
 
     return {
         "team_id": tid or None,
@@ -2138,7 +2756,7 @@ def build_team_deep_profile(
         "ppg10": ppg10,
         "form_momentum": form_momentum,
         "opp_adj_goal_diff": round(sum(opp_adj_diffs[:6]) / len(opp_adj_diffs[:6]), 2) if opp_adj_diffs else None,
-        "venue_matches": len(venue_gf),
+        "venue_matches": nv,
         "venue_gf_pg": round(sum(v_slice_gf) / nv, 2) if nv > 0 else None,
         "venue_ga_pg": round(sum(v_slice_ga) / nv, 2) if nv > 0 else None,
         "venue_ppg": round(sum(v_slice_pts) / nv, 2) if nv > 0 else None,
@@ -2189,9 +2807,22 @@ def build_team_deep_profile(
         "shift_ga_delta": shift_ga_delta,
         "is_new_manager": is_new_manager,
         "rest_days": rest_days,
-        "short_rest_fatigue": bool(rest_days is not None and rest_days <= 3.5),
+        "short_rest_fatigue": bool(
+            rest_days is not None
+            and (
+                rest_days <= 3.9
+                or (rest_days <= 4.4 and last_match_comp_cat in ("CONTINENTAL", "DOMESTIC_CUP"))
+                or (rest_days <= 4.3 and side == "away" and days_until_next is not None and days_until_next <= 4.3)
+            )
+        ),
         "days_until_next": days_until_next,
-        "tight_next_schedule": bool(days_until_next is not None and days_until_next <= 4.0),
+        "tight_next_schedule": bool(
+            days_until_next is not None
+            and (
+                days_until_next <= 4.0
+                or (days_until_next <= 4.6 and next_comp_cat in ("CONTINENTAL", "DOMESTIC_CUP"))
+            )
+        ),
         "next_is_cup_or_intl": next_is_cup_or_intl,
         "next_league_name": next_league_name,
         "next_comp_category": next_comp_cat,
@@ -2228,12 +2859,12 @@ def _resolve_standings_pair(
     season: int,
     home_id: Optional[int],
     away_id: Optional[int],
-    is_cup_intl: bool,
+    is_friendly_only: bool,
     store: RuntimeCacheStore,
     client: Optional[ApiSportsClient] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """Ensure domestic league standings (`rank`, `points`, `motivation`) are populated for both teams."""
-    if is_cup_intl or not league_id or not (home_id or away_id):
+    """Resolve League / Continental League-Phase / Group standings + exact point-zone cutoffs (`top_zone_min_pts`, `danger_zone_max_pts`)."""
+    if is_friendly_only or not league_id or not (home_id or away_id):
         return {}, {}
 
     lid = int(league_id)
@@ -2246,7 +2877,13 @@ def _resolve_standings_pair(
         if isinstance(cached_map, dict):
             if cached_map.get("_empty"):
                 continue
-            if cached_map:
+            # Upgrade legacy cached standings rows that lack `top_zone_min_pts` if raw request cache is available
+            sample_v = next((v for v in cached_map.values() if isinstance(v, dict)), None)
+            if sample_v and "top_cutoff_rank" in sample_v:
+                table_map = cached_map
+                break
+            raw_check = store.get_request_cached("/standings", {"league": lid, "season": s_try})
+            if not isinstance(raw_check, list):
                 table_map = cached_map
                 break
         raw_st = store.get_request_cached("/standings", {"league": lid, "season": s_try})
@@ -2260,23 +2897,77 @@ def _resolve_standings_pair(
             for l_entry in raw_st:
                 lg_obj = (l_entry.get("league") if isinstance(l_entry, dict) else None) or {}
                 for group_rows in (lg_obj.get("standings") or []):
-                    if not isinstance(group_rows, list):
+                    if not isinstance(group_rows, list) or not group_rows:
                         continue
                     tot_t = len(group_rows)
+                    pos_pts: List[int] = []
+                    pos_ranks: List[int] = []
+                    rel_pts: List[int] = []
+                    rel_ranks: List[int] = []
+                    pts_by_rk: Dict[int, int] = {}
+
+                    for r in group_rows:
+                        if not isinstance(r, dict):
+                            continue
+                        rk_i = _si(r.get("rank"))
+                        pt_i = _si(r.get("points"))
+                        ds_i = str(r.get("description") or "").casefold()
+                        if rk_i is not None and pt_i is not None:
+                            pts_by_rk[rk_i] = pt_i
+                            if (
+                                any(
+                                    k in ds_i
+                                    for k in (
+                                        "champion", "promot", "play-off", "playoff", "play offs",
+                                        "1/8", "1/16", "quarter", "semi", "next round", "knockout",
+                                        "europa", "conference", "libertadores", "sudamericana", "afc", "final",
+                                    )
+                                )
+                                and "relegat" not in ds_i
+                                and "eliminat" not in ds_i
+                            ):
+                                pos_pts.append(pt_i)
+                                pos_ranks.append(rk_i)
+                            if "relegat" in ds_i:
+                                rel_pts.append(pt_i)
+                                rel_ranks.append(rk_i)
+
+                    fallback_top_rk = max(1, min(3, tot_t // 4)) if tot_t < 28 else 24
+                    fallback_rel_rk = max(2, tot_t - max(1, tot_t // 6) + 1)
+                    top_cutoff_rk = max(pos_ranks) if pos_ranks else fallback_top_rk
+                    releg_start_rk = min(rel_ranks) if rel_ranks else fallback_rel_rk
+
+                    top_zone_min_pts = (
+                        min(pos_pts)
+                        if pos_pts
+                        else pts_by_rk.get(top_cutoff_rk, min(pts_by_rk.values()) if pts_by_rk else None)
+                    )
+                    danger_zone_max_pts = (
+                        max(rel_pts)
+                        if rel_pts
+                        else pts_by_rk.get(releg_start_rk, min(pts_by_rk.values()) if pts_by_rk else None)
+                    )
+
                     for r in group_rows:
                         if not isinstance(r, dict):
                             continue
                         t_id = _si((r.get("team") or {}).get("id"))
                         rk = _si(r.get("rank"))
                         if t_id and rk:
+                            all_blk = r.get("all") if isinstance(r.get("all"), dict) else {}
                             parsed_map[str(t_id)] = {
                                 "rank": rk,
                                 "total_teams": tot_t,
                                 "points": _si(r.get("points")),
                                 "goals_diff": _si(r.get("goalsDiff")),
+                                "played": _si(all_blk.get("played")),
                                 "description": str(r.get("description") or ""),
                                 "form": str(r.get("form") or ""),
                                 "league_id": lid,
+                                "top_cutoff_rank": top_cutoff_rk,
+                                "releg_start_rank": releg_start_rk,
+                                "top_zone_min_pts": top_zone_min_pts,
+                                "danger_zone_max_pts": danger_zone_max_pts,
                             }
             if parsed_map:
                 store.set_general(ckey, parsed_map)
@@ -2708,7 +3399,7 @@ def extract_match_dossier(
         is_cup_intl = comp_category != "DOMESTIC_LEAGUE" or is_cup_or_international(lid, league_ko)
 
         home_st, away_st = _resolve_standings_pair(
-            lid, season, hid, aid, is_cup_intl, st, client=eff_client
+            lid, season, hid, aid, (comp_category == "FRIENDLY"), st, client=eff_client
         )
 
         home_inj, away_inj, injuries_observed = _resolve_fixture_injuries(
@@ -2849,8 +3540,34 @@ def extract_match_dossier(
         referee = str(ident.get("referee") or "").strip()
         strict_ref = any(sr.lower() in referee.lower() for sr in STRICT_REFEREES) if referee else False
         venue_nm = str(ident.get("venue") or "").strip()
-        weather = str(match.get("weather") or "").strip()
-        bad_weather = any(w in weather.lower() for w in ("heavy rain", "snow", "storm", "thunder", "폭우", "폭설", "강풍"))
+        env_in = match.get("environment") if isinstance(match.get("environment"), dict) else {}
+        cached_weather_obj = st.get_general(f"weather_v22_{fid}", max_age_hours=6.0) if fid else None
+        cached_weather_str = (
+            str(cached_weather_obj.get("weather") or "").strip()
+            if isinstance(cached_weather_obj, dict)
+            else str(cached_weather_obj or "").strip()
+        )
+        weather = str(
+            match.get("weather")
+            or match.get("weather_desc")
+            or match.get("weather_ko")
+            or env_in.get("weather")
+            or cached_weather_str
+            or ""
+        ).strip()
+        w_low = weather.casefold()
+        bad_weather = bool(
+            any(
+                w in w_low
+                for w in (
+                    "heavy rain", "downpour", "torrential", "snow", "blizzard",
+                    "storm", "thunder", "gale", "strong wind", "waterlogged",
+                    "폭우", "호우", "장대비", "폭설", "강설", "눈보라", "강풍", "태풍", "뇌우", "악천후",
+                )
+            )
+            and "light rain" not in w_low
+            and "약한 비" not in w_low
+        )
 
         h_has_form = home_prof["matches_collected"] >= 3 or home_prof["gf5"] is not None
         a_has_form = away_prof["matches_collected"] >= 3 or away_prof["gf5"] is not None

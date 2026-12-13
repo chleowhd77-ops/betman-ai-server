@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 KST = timezone(timedelta(hours=9))
-CLEAN_SLATE_VERSION: str = "dj_pure_football_logic_v22"
+CLEAN_SLATE_VERSION: str = "dj_pure_football_logic_v43"
 
 WORK_DIR = Path(__file__).resolve().parent
 APP_ROOT = WORK_DIR.parent.parent if WORK_DIR.parent.name == "work" else WORK_DIR.parent
@@ -80,7 +80,7 @@ STRICT_REFEREES: List[str] = ["Taylor", "Hernandez", "Lahoz", "Orsato", "Oliver"
 
 # API-SPORTS Daily Quota & SQLite Settings
 API_DAILY_TOTAL_LIMIT: int = max(100, int(os.getenv("API_DAILY_TOTAL_LIMIT", "7500")))
-API_LIVE_RESERVE: int = max(50, int(os.getenv("API_LIVE_RESERVE", "2500")))
+API_LIVE_RESERVE: int = max(50, int(os.getenv("API_LIVE_RESERVE", "1500")))
 API_ANALYSIS_SOFT_LIMIT: int = max(50, API_DAILY_TOTAL_LIMIT - API_LIVE_RESERVE)
 API_MIN_REQUEST_INTERVAL: float = max(0.0, float(os.getenv("API_MIN_REQUEST_INTERVAL", "0.22")))
 SQLITE_BUSY_TIMEOUT_MS: int = max(5000, min(60000, int(os.getenv("SQLITE_BUSY_TIMEOUT_MS", "30000"))))
@@ -114,6 +114,7 @@ _LEGACY_PURGE_DB_STEMS: Tuple[str, ...] = (
     "hybrid_ai_predictions.db",
     "api_runtime.db",
     "stats_cache.db",
+    "dj_v22_predictions.db",
 )
 
 
@@ -156,6 +157,20 @@ def ensure_clean_version_slate(
             for suffix in ("", "-wal", "-shm", "-journal"):
                 _safe_unlink(folder / f"{db_stem}{suffix}")
 
+    # Sanitize `dj_v22_cache.db`: preserve `api_usage_daily` quota counter & unexpired raw HTTP `request_cache`,
+    # but wipe stale pre-v43 parsed `general_cache` snapshots (`+2.5` AH bug, `F`-only ace, old dossiers)
+    cache_db_fp = wdir / "dj_v22_cache.db"
+    if cache_db_fp.is_file():
+        try:
+            c_conn = sqlite3.connect(str(cache_db_fp), timeout=10.0)
+            c_conn.execute("DELETE FROM general_cache")
+            c_conn.execute("DELETE FROM request_cache WHERE expires <= strftime('%s','now')")
+            c_conn.commit()
+            c_conn.close()
+            removed.append(f"{cache_db_fp}:general_cache")
+        except Exception:
+            pass
+
     try:
         wdir.mkdir(parents=True, exist_ok=True)
         marker.write_text(CLEAN_SLATE_VERSION + "\n", encoding="utf-8")
@@ -185,6 +200,7 @@ OFFICIAL_TEAM_LOGOS: Dict[str, str] = {
 OFFICIAL_TEAM_LOGOS_BY_ID: Dict[int, str] = {
     10453: "https://www.kleague.com/assets/images/emblem/emblem_K36%403x.png",
     10452: "https://www.kleague.com/assets/images/emblem/emblem_K37%403x.png",
+    7087: "https://www.kleague.com/assets/images/emblem/emblem_K39%403x.png",
 }
 
 TEAM_NAME_MAP: Dict[str, str] = {
@@ -1136,7 +1152,33 @@ TEAM_NAME_MAP: Dict[str, str] = {
     "이스턴SC": "Eastern",
     "페르시브": "Persib Bandung",
     "무앙통U": "Muangthong United",
-    "웨스턴U": "Western United"
+    "웨스턴U": "Western United",
+    "위컴": "Wycombe",
+    "위컴W": "Wycombe",
+    "위컴원더": "Wycombe",
+    "위컴 원더러스": "Wycombe",
+    "김포": "Gimpo FC",
+    "화성": "Hwaseong",
+    "포항": "Pohang Steelers",
+    "울산": "Ulsan Hyundai",
+    "전북": "Jeonbuk Motors",
+    "제주": "Jeju United",
+    "인테르나시오날": "Internacional",
+    "SC인테르나시오날": "Internacional",
+    "아틀레티코 나시오날": "Atletico Nacional",
+    "아틀나시": "Atletico Nacional",
+    "클루브 나시오날": "Club Nacional",
+    "EC비토리아": "Vitoria",
+    "센트럴 코르도바": "Central Cordoba",
+    "센트코르": "Central Cordoba",
+    "바르셀로나SC": "Barcelona SC",
+    "아스널 사란디": "Arsenal Sarandi",
+    "아스널 툴라": "Arsenal Tula",
+    "리버풀 몬테비데오": "Liverpool Montevideo",
+    "에버턴 비냐델마르": "Everton de Vina",
+    "비르투스 엔텔라": "Virtus Entella",
+    "비르투스 베로나": "Virtus Verona",
+    "디나모 브레스트": "Dinamo Brest"
 }
 
 MANUAL_TEAM_MAP: Dict[str, str] = {
@@ -3396,12 +3438,21 @@ _NATIONAL_TEAM_SUFFIX_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Men's clubs whose Betman shorthand ends with 'W' (= Wanderers / Wien), never Women's teams
-_MENS_CLUB_W_SHORTHANDS = {"볼턴w", "울버햄w", "웨스원w", "웰링턴w", "라피드w", "아우스트리아w"}
+# Men's clubs whose Betman shorthand ends with 'W' (= Wednesday / Wanderers / Wien / Western), never Women's teams
+_MENS_CLUB_W_SHORTHANDS = {
+    "볼턴w", "울버햄w", "울버햄튼w", "셰필드w", "위컴w",
+    "웨스원w", "웨스턴w", "웨스턴sw", "웰링턴w", "시드니w",
+    "라피드w", "아우스트리아w", "몬테비데오w",
+}
+for _mk_w, _mv_en in (*TEAM_NAME_MAP.items(), *MANUAL_TEAM_MAP.items()):
+    _mk_norm = normalize_alias_key(_mk_w)
+    if _mk_norm.endswith("w") and not re.search(r"(?:women|female|ladies|(?:\s|\()w\)?)$", _mv_en.strip(), re.IGNORECASE):
+        _MENS_CLUB_W_SHORTHANDS.add(_mk_norm)
 
+# Note: standalone 'W' marker must be a trailing/parenthesized token (`Arsenal W`, `USA (W)`), NEVER a leading initial (`W. Bremen`)!
 _WOMENS_EXPLICIT_RE = re.compile(
-    r"여자|여성|여축|위민|wk리그|we리그|nwsl|uwcl|wsl|women|womens|woman|female|ladies|"
-    r"(?:^|[\s_.\-\(])w(?:$|[\s_.\-\)])",
+    r"여자|여성|여축|위민|wk리그|we리그|nwsl|uwcl|wsl|liga\s*f|frauen|feminine|femminile|femenil|damallsvenskan|"
+    r"women|womens|woman|female|ladies|(?:[\s_\-\(])w(?:$|[\s_\-\)])",
     re.IGNORECASE,
 )
 _AGE_GROUP_RE = re.compile(
@@ -3412,13 +3463,15 @@ _AGE_GROUP_RE = re.compile(
 
 
 def is_womens_team(team_name: str, league_name: str = "") -> bool:
-    """Strictly separate Women's teams without misclassifying men's 'Wanderers' clubs (e.g. 볼턴W)."""
+    """Strictly separate Women's teams without misclassifying men's 'Wednesday/Wanderers/W.' clubs (`셰필드W`, `볼턴W`, `W. Bremen`)."""
     t_raw = str(team_name or "").strip()
     l_raw = str(league_name or "").strip()
+    if _WOMENS_EXPLICIT_RE.search(l_raw):
+        return True
     t_norm = normalize_alias_key(t_raw)
-    if t_norm in _MENS_CLUB_W_SHORTHANDS and not _WOMENS_EXPLICIT_RE.search(l_raw):
+    if t_norm in _MENS_CLUB_W_SHORTHANDS:
         return False
-    if _WOMENS_EXPLICIT_RE.search(l_raw) or _WOMENS_EXPLICIT_RE.search(t_raw):
+    if _WOMENS_EXPLICIT_RE.search(t_raw):
         return True
     low = t_raw.casefold()
     if re.search(r"(?:[가-힣]|u\d{1,2})w$", low):
@@ -3429,14 +3482,28 @@ def is_womens_team(team_name: str, league_name: str = "") -> bool:
 
 
 def extract_age_group(text: str, league_name: str = "") -> Optional[str]:
-    """Return 'U23', 'U20', etc. if youth team/competition, else None."""
-    combined = f"{text or ''} {league_name or ''}"
+    """Return 'U23', 'U20', etc. if youth team/competition, else None.
+
+    - Men's Olympic national football is U23, whereas Women's Olympic football is full senior (`None`),
+      and senior clubs named 'Olympic' (`Olympic Charleroi`, `Sydney Olympic`, `Olympic Safi`) are `None`.
+    """
+    t_raw = str(text or "").strip()
+    l_raw = str(league_name or "").strip()
+    combined = f"{t_raw} {l_raw}"
     m = _AGE_GROUP_RE.search(combined)
     if m:
         num = m.group(1) or m.group(2)
         return f"U{num}"
-    if "올림픽" in combined or "olympic" in combined.casefold():
-        return "U23"
+    if "올림픽" in combined or re.search(r"\bolympics?\b", combined, re.IGNORECASE):
+        if is_womens_team(t_raw, l_raw):
+            return None
+        in_league = bool("올림픽" in l_raw or re.search(r"\bolympics?\b", l_raw, re.IGNORECASE))
+        is_nat_olympic = bool(
+            ("올림픽" in t_raw or re.search(r"\bolympics?\b", t_raw, re.IGNORECASE))
+            and national_team_country_code(t_raw)
+        )
+        if in_league or is_nat_olympic:
+            return "U23"
     return None
 
 
@@ -3589,23 +3656,49 @@ for _syn_k, _ref_ko in _DIRECT_ENGLISH_SYNONYMS.items():
         _DIRECT_BY_NORM_KEY[_syn_k] = DIRECT_TEAM_INFO[_ref_ko]
 
 
+_CLUB_PREFIX_STRIP_RE = re.compile(
+    r"^(?:afc|cfc|sfc|fsv|vfl|vfb|tsv|ssv|rsc|krc|kaa|gnk|hnk|cfr|fcsb|fk|sk|bk|ik|if|nk|ac|as|fc|sc|cf|cd|ud|rc|ca|ec|se|cr|sv|kv)+",
+    re.IGNORECASE,
+)
+_CLUB_SUFFIX_STRIP_RE = re.compile(
+    r"(?:프로축구단|축구단|프로농구단|농구단|afc|cfc|sfc|fk|sk|bk|ac|fc|sc|cf|bc|19\d{2}|20\d{2}|04|05|07|96|98)+$",
+    re.IGNORECASE,
+)
+
+
+def _strip_club_affixes(nk: str) -> str:
+    if not nk or len(nk) <= 2:
+        return nk
+    s = _CLUB_SUFFIX_STRIP_RE.sub("", nk)
+    if len(s) >= 2:
+        nk = s
+    p = _CLUB_PREFIX_STRIP_RE.sub("", nk)
+    if len(p) >= 2:
+        nk = p
+    return nk
+
+
 def _fuzzy_lookup_normalized_map(nk: str, norm_map: Dict[str, str]) -> Optional[str]:
+    """Lookup normalized team alias strictly by exact key or standard club-affix (`FC/SC/CF/프로축구단`) stripping.
+
+    NEVER matches arbitrary substrings across distinct clubs (prevents `인테르나시오날->Nacional`, `비르투스엔텔라->Virtus`).
+    """
     if not nk:
         return None
     direct = norm_map.get(nk)
     if direct:
         return direct
-    if len(nk) >= 3:
-        cands: List[Tuple[int, str]] = []
-        for k_norm, v_en in norm_map.items():
-            if len(k_norm) >= 3 and (nk in k_norm or k_norm in nk):
-                cands.append((abs(len(k_norm) - len(nk)), v_en))
-        if cands:
-            cands.sort(key=lambda x: x[0])
-            best_d = cands[0][0]
-            best_set = {v for d, v in cands if d == best_d}
-            if len(best_set) == 1:
-                return next(iter(best_set))
+    core = _strip_club_affixes(nk)
+    if core and core != nk and core in norm_map:
+        return norm_map[core]
+    if len(core) >= 2:
+        matched_vals = {
+            v_en
+            for k_norm, v_en in norm_map.items()
+            if _strip_club_affixes(k_norm) == core
+        }
+        if len(matched_vals) == 1:
+            return next(iter(matched_vals))
     return None
 
 
@@ -3723,17 +3816,98 @@ def resolve_team_static(team_name: str, league_name: str = "") -> Dict[str, Any]
 
 
 # ---------------------------------------------------------------------------
-# 4. Global League, Club & National Team Strength Hierarchy
+# 4. Global League, Club & National Team Strength Hierarchy (Collision-Safe & Inversion-Free)
 # ---------------------------------------------------------------------------
-CONTINENTAL_COMP_IDS = set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 536, 540, 667, 848, 850])
+CONTINENTAL_COMP_IDS = set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 531, 536, 540, 541, 667, 848, 850, 1083, 1139])
 
-GLOBAL_LEAGUE_TIERS: Dict[int, float] = {39: 1.0, 40: 0.86, 41: 0.74, 42: 0.66, 61: 0.95, 62: 0.8, 71: 0.9, 72: 0.77, 78: 0.97, 79: 0.83, 80: 0.71, 88: 0.9, 89: 0.74, 94: 0.91, 95: 0.75, 98: 0.82, 99: 0.72, 100: 0.63, 103: 0.83, 106: 0.82, 110: 0.6, 113: 0.82, 116: 0.69, 119: 0.85, 128: 0.88, 135: 0.97, 136: 0.82, 138: 0.7, 140: 0.98, 141: 0.82, 144: 0.89, 164: 0.69, 169: 0.72, 172: 0.76, 179: 0.84, 180: 0.7, 188: 0.76, 197: 0.85, 203: 0.88, 204: 0.74, 207: 0.85, 210: 0.82, 218: 0.85, 235: 0.85, 239: 0.8, 242: 0.8, 244: 0.71, 250: 0.77, 253: 0.83, 261: 0.64, 262: 0.85, 265: 0.78, 268: 0.79, 271: 0.79, 274: 0.61, 278: 0.62, 281: 0.75, 283: 0.79, 286: 0.81, 290: 0.77, 292: 0.81, 293: 0.7, 294: 0.74, 296: 0.67, 299: 0.65, 301: 0.76, 305: 0.77, 307: 0.84, 310: 0.68, 311: 0.68, 312: 0.46, 315: 0.7, 318: 0.8, 323: 0.61, 327: 0.68, 329: 0.63, 330: 0.62, 332: 0.75, 333: 0.81, 340: 0.62, 342: 0.68, 344: 0.71, 345: 0.85, 355: 0.63, 357: 0.7, 362: 0.66, 365: 0.67, 367: 0.6, 368: 0.48, 369: 0.68, 371: 0.67, 373: 0.74, 383: 0.81, 387: 0.6, 389: 0.72, 393: 0.63, 394: 0.69, 404: 0.4, 408: 0.64, 419: 0.74, 664: 0.69, 758: 0.48}
+# Unlisted lower-half club baselines per league (strictly calibrated BELOW each league's top/upper-mid clubs so unlisted relegation sides NEVER outrank giants!)
+GLOBAL_LEAGUE_TIERS: Dict[int, float] = {
+    # England (EPL 39 -> 0.90, Champ 40 -> 0.83, L1 41 -> 0.74, L2 42 -> 0.66)
+    39: 0.90, 40: 0.83, 41: 0.74, 42: 0.66, 43: 0.58,
+    # Spain (LaLiga 140 -> 0.89, LaLiga2 141 -> 0.80)
+    140: 0.89, 141: 0.80,
+    # Italy (Serie A 135 -> 0.88, Serie B 136 -> 0.79, Serie C 138 -> 0.70)
+    135: 0.88, 136: 0.79, 138: 0.70,
+    # Germany (Bundesliga 78 -> 0.88, 2.Bundesliga 79 -> 0.80, 3.Liga 80 -> 0.71)
+    78: 0.88, 79: 0.80, 80: 0.71,
+    # France (Ligue 1 61 -> 0.87, Ligue 2 62 -> 0.78, National 63 -> 0.69)
+    61: 0.87, 62: 0.78, 63: 0.69,
+    # Portugal, Netherlands, Belgium, Turkey
+    94: 0.82, 95: 0.74,
+    88: 0.82, 89: 0.73,
+    144: 0.81, 145: 0.71,
+    203: 0.81, 204: 0.72,
+    # Secondary UEFA First/Second Divisions
+    179: 0.77, 180: 0.68,  # Scotland
+    218: 0.79, 219: 0.69,  # Austria
+    207: 0.78, 208: 0.69,  # Switzerland
+    119: 0.79, 120: 0.69,  # Denmark
+    345: 0.79, 346: 0.69,  # Czechia
+    197: 0.78,             # Greece
+    235: 0.80, 236: 0.70,  # Russia
+    333: 0.76,             # Ukraine
+    103: 0.77, 104: 0.68,  # Norway
+    113: 0.77, 114: 0.68,  # Sweden
+    106: 0.77, 107: 0.68,  # Poland
+    210: 0.77,             # Croatia
+    286: 0.76,             # Serbia
+    283: 0.76,             # Romania
+    271: 0.75,             # Hungary
+    172: 0.73,             # Bulgaria
+    332: 0.73,             # Slovakia
+    373: 0.72,             # Slovenia
+    318: 0.75,             # Cyprus
+    383: 0.76,             # Israel
+    419: 0.72,             # Azerbaijan
+    389: 0.70,             # Kazakhstan
+    244: 0.70,             # Finland
+    357: 0.69,             # Ireland
+    164: 0.68,             # Iceland
+    116: 0.68,             # Belarus
+    315: 0.69,             # Bosnia
+    327: 0.67,             # Georgia
+    310: 0.67,             # Albania
+    371: 0.66,             # North Macedonia
+    664: 0.68,             # Kosovo
+    394: 0.67,             # Moldova
+    362: 0.65,             # Lithuania
+    365: 0.66,             # Latvia
+    329: 0.62,             # Estonia
+    342: 0.66,             # Armenia
+    355: 0.63,             # Montenegro
+    408: 0.63,             # Northern Ireland
+    261: 0.63,             # Luxembourg
+    110: 0.60,             # Wales
+    393: 0.61,             # Malta
+    367: 0.59,             # Faroe Islands
+    758: 0.48,             # Gibraltar
+    312: 0.46, 368: 0.46,  # Andorra
+    404: 0.40,             # San Marino
+    # Americas (Brazil, Argentina, MLS, Liga MX, South America)
+    71: 0.85, 72: 0.76,
+    128: 0.83, 129: 0.73,
+    253: 0.80,
+    262: 0.81,
+    239: 0.78, 242: 0.78, 250: 0.76, 265: 0.76, 268: 0.77, 281: 0.74, 344: 0.70,
+    # Asia & Oceania (J1/J2/J3, K1/K2, Saudi, Qatar, UAE, Iran, China, Australia, SEA)
+    98: 0.80, 99: 0.71, 100: 0.63,
+    292: 0.79, 293: 0.70, 294: 0.62,
+    307: 0.77, 308: 0.66,
+    305: 0.74,
+    301: 0.74,
+    290: 0.75,
+    169: 0.72,
+    188: 0.75,
+    296: 0.67,
+    369: 0.68,
+    278: 0.62, 274: 0.61, 340: 0.62, 323: 0.61, 299: 0.63, 330: 0.61, 387: 0.60,
+}
 
 CLUB_DIRECT_TIERS: Dict[str, float] = {
     "1899hoffenheim": 0.92,
     "acmilan": 0.96,
     "ac밀란": 0.96,
-    "adelaideunited": 0.8,
+    "adelaideunited": 0.77,
     "aekathens": 0.85,
     "aek아테": 0.85,
     "ajax": 0.9,
@@ -3764,7 +3938,7 @@ CLUB_DIRECT_TIERS: Dict[str, float] = {
     "as모나코": 0.94,
     "atalanta": 0.96,
     "athleticclub": 0.96,
-    "atlantaunited": 0.82,
+    "atlantaunited": 0.81,
     "atleticomadrid": 0.99,
     "at마드": 0.99,
     "azalkmaar": 0.88,
@@ -3774,14 +3948,16 @@ CLUB_DIRECT_TIERS: Dict[str, float] = {
     "bayerleverkusen": 0.99,
     "bayernmunchen": 1.03,
     "bayernmunich": 1.03,
-    "beijingguoan": 0.78,
+    "beijingguoan": 0.76,
     "benfica": 0.93,
     "besiktas": 0.87,
-    "bgpathum": 0.74,
-    "bg빠툼유": 0.74,
+    "bgpathum": 0.72,
+    "bgpathumunited": 0.72,
+    "bg빠툼유": 0.72,
     "bodoglimt": 0.85,
     "bologna": 0.93,
     "borac": 0.7,
+    "boracbanjaluka": 0.7,
     "borussiadortmund": 0.97,
     "borussiamonchengladbach": 0.91,
     "bournemouth": 0.94,
@@ -3791,16 +3967,17 @@ CLUB_DIRECT_TIERS: Dict[str, float] = {
     "bscyoungboys": 0.83,
     "buriramunited": 0.77,
     "burnley": 0.87,
-    "busanipark": 0.74,
+    "busanipark": 0.73,
     "celje": 0.74,
     "celtavigo": 0.9,
     "celtic": 0.87,
     "cerezoosaka": 0.82,
     "chelsea": 0.97,
-    "chengdurongcheng": 0.79,
+    "chengdurongcheng": 0.78,
     "clubbruggekv": 0.89,
     "columbuscrew": 0.85,
-    "coventry": 0.85,
+    "coventry": 0.84,
+    "coventrycity": 0.84,
     "crvenazvezda": 0.84,
     "crystalpalace": 0.93,
     "c오사카": 0.82,
@@ -3829,6 +4006,7 @@ CLUB_DIRECT_TIERS: Dict[str, float] = {
     "fc툰": 0.76,
     "fenerbahce": 0.89,
     "ferencvaros": 0.82,
+    "ferencvarosi": 0.82,
     "feyenoord": 0.91,
     "fiorentina": 0.94,
     "fsvmainz05": 0.91,
@@ -3844,7 +4022,7 @@ CLUB_DIRECT_TIERS: Dict[str, float] = {
     "hapoelbeersheva": 0.8,
     "h베르세": 0.8,
     "h베르셰": 0.8,
-    "incheonunited": 0.78,
+    "incheonunited": 0.76,
     "inter": 1.01,
     "interclubdescaldes": 0.46,
     "intermiami": 0.86,
@@ -3857,6 +4035,7 @@ CLUB_DIRECT_TIERS: Dict[str, float] = {
     "juventus": 0.96,
     "kaa헨트": 0.86,
     "kairat": 0.73,
+    "kairatalmaty": 0.73,
     "kashimaantlers": 0.84,
     "kashiwareysol": 0.82,
     "kawasakifrontale": 0.83,
@@ -3868,13 +4047,15 @@ CLUB_DIRECT_TIERS: Dict[str, float] = {
     "lasklinz": 0.82,
     "lazio": 0.95,
     "lechpoznan": 0.82,
-    "leeds": 0.88,
+    "leeds": 0.87,
     "lens": 0.92,
     "leverkusen": 0.99,
     "levskisofia": 0.76,
     "lille": 0.93,
     "lincolnredimps": 0.48,
+    "lincolnredimpsfc": 0.48,
     "lioncity": 0.66,
+    "lioncitysailors": 0.66,
     "liverpool": 1.02,
     "losangelesfc": 0.85,
     "lyon": 0.92,
@@ -3886,7 +4067,7 @@ CLUB_DIRECT_TIERS: Dict[str, float] = {
     "manchesterunited": 0.94,
     "marseille": 0.94,
     "melbournevictory": 0.77,
-    "middlesbrough": 0.85,
+    "middlesbrough": 0.84,
     "monaco": 0.94,
     "nagoyagrampus": 0.81,
     "napoli": 0.96,
@@ -3898,6 +4079,7 @@ CLUB_DIRECT_TIERS: Dict[str, float] = {
     "ogc니스": 0.92,
     "olympiakospiraeus": 0.87,
     "omonia": 0.79,
+    "omonianicosia": 0.79,
     "osasuna": 0.9,
     "pakhtakor": 0.74,
     "panathinaikos": 0.85,
@@ -3923,14 +4105,14 @@ CLUB_DIRECT_TIERS: Dict[str, float] = {
     "sanfreccehiroshima": 0.84,
     "scbraga": 0.89,
     "scfreiburg": 0.93,
-    "seouleland": 0.75,
+    "seouleland": 0.74,
     "servettefc": 0.8,
     "sevilla": 0.91,
     "shakhtardonetsk": 0.85,
-    "shandongtaishan": 0.79,
+    "shandongtaishan": 0.78,
     "shanghaiport": 0.8,
     "shanghaishenhua": 0.8,
-    "sheffieldutd": 0.87,
+    "sheffieldutd": 0.86,
     "sh도네츠": 0.85,
     "slaviapraha": 0.87,
     "slovanbratislava": 0.79,
@@ -3941,12 +4123,13 @@ CLUB_DIRECT_TIERS: Dict[str, float] = {
     "stlouiscity": 0.79,
     "strasbourg": 0.89,
     "sturmgraz": 0.84,
-    "sunderland": 0.86,
+    "sunderland": 0.85,
     "suwonfc": 0.8,
     "s그라츠": 0.84,
     "s알이티": 0.88,
     "taipo": 0.58,
     "tns": 0.6,
+    "thenewsaints": 0.6,
     "torino": 0.9,
     "tottenham": 0.95,
     "trabzonspor": 0.84,
@@ -3964,6 +4147,7 @@ CLUB_DIRECT_TIERS: Dict[str, float] = {
     "valencia": 0.9,
     "vfbstuttgart": 0.95,
     "vikingur": 0.69,
+    "vikingurreykjavik": 0.69,
     "viktoriaplzen": 0.85,
     "villarreal": 0.95,
     "visselkobe": 0.85,
@@ -3972,6 +4156,117 @@ CLUB_DIRECT_TIERS: Dict[str, float] = {
     "wolverhampton": 0.91,
     "wolves": 0.91,
     "yokohamafmarinos": 0.83,
+    # --- Top-5 Leagues Mid/Lower Clubs & Major Secondary League Clubs (prevents intra-league tier inversion!) ---
+    "ipswich": 0.88,
+    "leicester": 0.89,
+    "southampton": 0.88,
+    "luton": 0.83,
+    "rayovallecano": 0.9,
+    "mallorca": 0.9,
+    "getafe": 0.89,
+    "alaves": 0.88,
+    "espanyol": 0.88,
+    "laspalmas": 0.87,
+    "leganes": 0.87,
+    "valladolid": 0.86,
+    "elche": 0.85,
+    "levante": 0.84,
+    "como": 0.89,
+    "genoa": 0.89,
+    "parma": 0.88,
+    "verona": 0.88,
+    "cagliari": 0.88,
+    "empoli": 0.87,
+    "lecce": 0.87,
+    "monza": 0.86,
+    "venezia": 0.86,
+    "sassuolo": 0.85,
+    "vflwolfsburg": 0.91,
+    "wolfsburg": 0.91,
+    "fcaugsburg": 0.89,
+    "augsburg": 0.89,
+    "1fcheidenheim": 0.88,
+    "heidenheim": 0.88,
+    "fcstpauli": 0.87,
+    "stpauli": 0.87,
+    "vflbochum": 0.86,
+    "bochum": 0.86,
+    "holsteinkiel": 0.85,
+    "1fckoln": 0.85,
+    "hamburgersv": 0.85,
+    "toulouse": 0.89,
+    "reims": 0.88,
+    "nantes": 0.88,
+    "auxerre": 0.87,
+    "saintetienne": 0.86,
+    "lehavre": 0.86,
+    "angers": 0.86,
+    "montpellier": 0.85,
+    "lorient": 0.84,
+    "metz": 0.84,
+    "utrecht": 0.85,
+    "goaheadeagles": 0.83,
+    "necnijmegen": 0.83,
+    "spartarotterdam": 0.82,
+    "heerenveen": 0.82,
+    "guimaraes": 0.86,
+    "famalicao": 0.83,
+    "genk": 0.87,
+    "antwerp": 0.85,
+    "cerclebrugge": 0.83,
+    "sinttruiden": 0.82,
+    "istanbulbasaksehir": 0.84,
+    "samsunspor": 0.82,
+    "paok": 0.86,
+    "qarabag": 0.83,
+    "malmoff": 0.83,
+    "molde": 0.82,
+    "brann": 0.82,
+    "viking": 0.81,
+    "lillestrom": 0.77,
+    "djurgardensif": 0.81,
+    "elfsborg": 0.8,
+    "bkhacken": 0.8,
+    "hammarbyff": 0.8,
+    "mjallby": 0.79,
+    "brondby": 0.83,
+    "fcnordsjaelland": 0.82,
+    "aarhus": 0.81,
+    "rapidvienna": 0.82,
+    "austriavienna": 0.8,
+    "fclugano": 0.81,
+    "fczurich": 0.8,
+    "stgallen": 0.8,
+    "legiawarszawa": 0.82,
+    "jagiellonia": 0.81,
+    "jagielloniabialystok": 0.81,
+    "rakowczestochowa": 0.81,
+    "dynamokyiv": 0.83,
+    "maccabitelaviv": 0.82,
+    "maccabihaifa": 0.81,
+    "ludogorets": 0.8,
+    "cfr1907cluj": 0.79,
+    "pafos": 0.8,
+    "olimpijaljubljana": 0.75,
+    "kaunozalgiris": 0.67,
+    "iberia1999": 0.68,
+    "araratarmenia": 0.69,
+    "flamengo": 0.9,
+    "palmeiras": 0.9,
+    "corinthians": 0.87,
+    "fluminense": 0.87,
+    "clubamerica": 0.85,
+    "estudianteslp": 0.85,
+    # --- Namesake Disambiguation Entries (non-Top-5 clubs sharing giant names!) ---
+    "barcelonasc": 0.8,
+    "arsenalsarandi": 0.76,
+    "arsenaltula": 0.72,
+    "liverpoolmontevideo": 0.78,
+    "evertondevina": 0.77,
+    "virtusentella": 0.73,
+    "virtusverona": 0.69,
+    "dinamobrest": 0.69,
+    # --- Korean direct keys retained for instant hit ---
     "가시마a": 0.84,
     "가시와r": 0.82,
     "가와사키": 0.83,
@@ -4011,9 +4306,10 @@ CLUB_DIRECT_TIERS: Dict[str, float] = {
     "루도고레츠": 0.8,
     "리버풀": 1.02,
     "리옹": 0.92,
-    "리즈u": 0.88,
+    "리즈u": 0.87,
     "릴": 0.93,
     "릴osc": 0.93,
+    "릴레스트": 0.77,
     "링컨레드": 0.48,
     "마르세유": 0.94,
     "마치다": 0.84,
@@ -4023,10 +4319,10 @@ CLUB_DIRECT_TIERS: Dict[str, float] = {
     "맨체스u": 0.94,
     "맨체스터시티": 1.04,
     "맨체스터유나이티드": 0.94,
-    "멜버른시티": 0.8,
+    "멜버른시티": 0.78,
     "멜버빅토": 0.77,
     "모나코": 0.94,
-    "미들즈브": 0.85,
+    "미들즈브": 0.84,
     "미트윌란": 0.85,
     "바르셀로나": 1.03,
     "바이뮌헨": 1.03,
@@ -4037,7 +4333,7 @@ CLUB_DIRECT_TIERS: Dict[str, float] = {
     "밴쿠화이": 0.83,
     "번리": 0.87,
     "베식타시": 0.87,
-    "베이징궈": 0.78,
+    "베이징궈": 0.76,
     "베티스": 0.94,
     "벤피카": 0.93,
     "보되글림": 0.85,
@@ -4047,7 +4343,7 @@ CLUB_DIRECT_TIERS: Dict[str, float] = {
     "볼로냐": 0.93,
     "부리람": 0.77,
     "부리람u": 0.77,
-    "부산아이": 0.74,
+    "부산아이": 0.73,
     "브라가": 0.89,
     "브라이턴": 0.94,
     "브레스투": 0.91,
@@ -4059,7 +4355,7 @@ CLUB_DIRECT_TIERS: Dict[str, float] = {
     "비킹구르": 0.69,
     "빅토리아플젠": 0.85,
     "빌바오": 0.96,
-    "산둥타이": 0.79,
+    "산둥타이": 0.78,
     "산타콜로마": 0.46,
     "산프히로": 0.84,
     "상하선화": 0.8,
@@ -4067,16 +4363,16 @@ CLUB_DIRECT_TIERS: Dict[str, float] = {
     "샤흐타르": 0.85,
     "샴록": 0.7,
     "샴록로버스": 0.7,
-    "서울이랜": 0.75,
-    "선덜랜드": 0.86,
+    "서울이랜": 0.74,
+    "선덜랜드": 0.85,
     "세르베트": 0.8,
     "세인시티": 0.79,
     "센트매리": 0.75,
     "셀틱": 0.87,
-    "셰필드u": 0.87,
+    "셰필드u": 0.86,
     "소시에다": 0.94,
     "수원fc": 0.8,
-    "수원삼성": 0.77,
+    "수원삼성": 0.75,
     "슈투트가": 0.95,
     "스타드렌": 0.91,
     "스파르타프라하": 0.86,
@@ -4086,8 +4382,9 @@ CLUB_DIRECT_TIERS: Dict[str, float] = {
     "슬라비아프라하": 0.87,
     "슬라프라": 0.87,
     "슬로반브": 0.79,
-    "시드니fc": 0.8,
+    "시드니fc": 0.78,
     "시애사운": 0.83,
+    "신트트라": 0.82,
     "아르카다": 0.64,
     "아스널": 1.02,
     "아스타나": 0.73,
@@ -4106,11 +4403,11 @@ CLUB_DIRECT_TIERS: Dict[str, float] = {
     "알아흘사": 0.88,
     "알와슬": 0.8,
     "알이티사": 0.88,
-    "알이티하드": 0.86,
+    "알이티하드": 0.88,
     "알크마르": 0.88,
     "알타아원": 0.81,
     "알힐랄": 0.91,
-    "애들유나": 0.8,
+    "애들유나": 0.77,
     "애스턴빌": 0.95,
     "애스턴빌라": 0.95,
     "야기엘로니아": 0.81,
@@ -4121,7 +4418,8 @@ CLUB_DIRECT_TIERS: Dict[str, float] = {
     "영보이스": 0.83,
     "오모니아": 0.79,
     "올랜시티": 0.82,
-    "올림피아": 0.84,
+    "올림류블": 0.75,
+    "올림피아": 0.87,
     "올림피아코스": 0.87,
     "요코fm": 0.83,
     "요코마리": 0.83,
@@ -4133,7 +4431,7 @@ CLUB_DIRECT_TIERS: Dict[str, float] = {
     "웨스트햄": 0.92,
     "위니옹sg": 0.88,
     "유벤투스": 0.96,
-    "인천유나": 0.78,
+    "인천유나": 0.76,
     "인터마이": 0.86,
     "인터밀란": 1.01,
     "인테르": 1.01,
@@ -4143,12 +4441,12 @@ CLUB_DIRECT_TIERS: Dict[str, float] = {
     "제주skfc": 0.8,
     "조호르dt": 0.79,
     "조호르다": 0.79,
-    "청두룽청": 0.79,
+    "청두룽청": 0.78,
     "첼레": 0.74,
     "첼시": 0.97,
     "츠르베나": 0.84,
     "카이라트": 0.73,
-    "코번트리": 0.85,
+    "코번트리": 0.84,
     "코펜하겐": 0.86,
     "콜럼크루": 0.85,
     "크리스털": 0.93,
@@ -4185,212 +4483,220 @@ CLUB_DIRECT_TIERS: Dict[str, float] = {
     "플젠": 0.85,
     "피오렌티": 0.94,
     "호펜하임": 0.92,
-    "히로시마": 0.84
+    "히로시마": 0.84,
 }
 
+# Build exact + affix-stripped club tier index (ZERO arbitrary substring matching!)
+_CLUB_TIER_BY_EXACT_OR_AFFIX: Dict[str, float] = {}
+for _ck, _cv in CLUB_DIRECT_TIERS.items():
+    _cnk = normalize_alias_key(_ck)
+    if _cnk:
+        _CLUB_TIER_BY_EXACT_OR_AFFIX[_cnk] = _cv
+        # Do NOT strip 'sc' off `barcelonasc` so `barcelonasc` (0.80) never overwrites `barcelona` (1.03)!
+        if _cnk not in ("barcelonasc",):
+            _c_core = _strip_club_affixes(_cnk)
+            if _c_core and len(_c_core) >= 3 and _c_core not in _CLUB_TIER_BY_EXACT_OR_AFFIX:
+                _CLUB_TIER_BY_EXACT_OR_AFFIX[_c_core] = _cv
+
+# Allowed domestic league IDs for European clubs whose plain names are shared by South American / lower-division clubs
+_NAMESAKE_ALLOWED_DOMESTIC_LIDS: Dict[str, Tuple[int, ...]] = {
+    "arsenal": (39, 45, 48),
+    "아스널": (39, 45, 48),
+    "liverpool": (39, 45, 48),
+    "리버풀": (39, 45, 48),
+    "everton": (39, 40, 45, 48),
+    "에버턴": (39, 40, 45, 48),
+    "barcelona": (140, 143, 556),
+    "바르셀로나": (140, 143, 556),
+    "바르셀로": (140, 143, 556),
+    "brest": (61, 62, 66),
+    "브레스트": (61, 62, 66),
+    "virtus": (404,),
+    "비르투스": (404,),
+}
+
+# Reserve / B-Team / II-Team pattern (e.g., `Jong Ajax`, `Porto B`, `Real Madrid Castilla`, `Milan Futuro`, `Juventus Next Gen`, `Dortmund II`)
+_RESERVE_CLUB_RE = re.compile(
+    r"^(?:jong\s+|용\s*)|"
+    r"(?:\s+(?:ii|2|b|reserves?|castilla|futuro|next\s*gen|atletic|atl[eé]tico\s*b))$|"
+    r"(?:리저브|2군|B팀)$",
+    re.IGNORECASE,
+)
+
 NATIONAL_TEAM_TIERS: Dict[str, float] = {
-    "아르헨티나": 1.02,
-    "argentina": 1.02,
-    "프랑스": 1.02,
-    "france": 1.02,
-    "스페인": 1.02,
-    "spain": 1.02,
-    "잉글랜드": 1.01,
-    "england": 1.01,
-    "브라질": 1.0,
-    "brazil": 1.0,
-    "포르투갈": 0.99,
-    "portugal": 0.99,
-    "네덜란드": 0.98,
-    "netherlands": 0.98,
-    "벨기에": 0.96,
-    "belgium": 0.96,
-    "이탈리아": 0.97,
-    "italy": 0.97,
-    "독일": 0.98,
-    "germany": 0.98,
-    "콜롬비아": 0.95,
-    "colombia": 0.95,
-    "우루과이": 0.95,
-    "uruguay": 0.95,
-    "크로아티아": 0.93,
-    "croatia": 0.93,
-    "모로코": 0.91,
-    "morocco": 0.91,
-    "일본": 0.9,
-    "japan": 0.9,
-    "미국": 0.88,
-    "usa": 0.88,
-    "세네갈": 0.88,
-    "senegal": 0.88,
-    "이란": 0.86,
-    "iran": 0.86,
-    "대한민국": 0.87,
-    "한국": 0.87,
-    "southkorea": 0.87,
-    "korearepublic": 0.87,
-    "스위스": 0.89,
-    "switzerland": 0.89,
-    "멕시코": 0.87,
-    "mexico": 0.87,
-    "오스트리아": 0.89,
-    "austria": 0.89,
-    "덴마크": 0.89,
-    "denmark": 0.89,
-    "우크라이나": 0.86,
-    "ukraine": 0.86,
-    "튀르키예": 0.88,
-    "터키": 0.88,
-    "turkey": 0.88,
-    "turkiye": 0.88,
-    "호주": 0.84,
-    "australia": 0.84,
-    "에콰도르": 0.87,
-    "ecuador": 0.87,
-    "폴란드": 0.85,
-    "poland": 0.85,
-    "스웨덴": 0.85,
-    "sweden": 0.85,
-    "세르비아": 0.86,
-    "serbia": 0.86,
-    "나이지리아": 0.85,
-    "nigeria": 0.85,
-    "웨일스": 0.83,
-    "wales": 0.83,
-    "캐나다": 0.84,
-    "canada": 0.84,
-    "이집트": 0.83,
-    "egypt": 0.83,
-    "코트디부아르": 0.84,
-    "알제리": 0.83,
-    "algeria": 0.83,
-    "카메룬": 0.81,
-    "cameroon": 0.81,
-    "노르웨이": 0.85,
-    "norway": 0.85,
-    "스코틀랜드": 0.83,
-    "scotland": 0.83,
-    "체코": 0.84,
-    "czechrepublic": 0.84,
-    "그리스": 0.83,
-    "greece": 0.83,
-    "루마니아": 0.82,
-    "romania": 0.82,
-    "헝가리": 0.83,
-    "hungary": 0.83,
-    "슬로바키아": 0.82,
-    "slovakia": 0.82,
-    "슬로베니아": 0.81,
-    "slovenia": 0.81,
-    "아일랜드": 0.79,
-    "ireland": 0.79,
-    "칠레": 0.8,
-    "chile": 0.8,
-    "페루": 0.79,
-    "peru": 0.79,
-    "파라과이": 0.81,
-    "paraguay": 0.81,
-    "베네수엘라": 0.8,
-    "venezuela": 0.8,
-    "코스타리카": 0.77,
-    "파나마": 0.78,
-    "자메이카": 0.76,
-    "말리": 0.8,
-    "튀니지": 0.8,
+    "아르헨티나": 1.02, "argentina": 1.02,
+    "프랑스": 1.02, "france": 1.02,
+    "스페인": 1.02, "spain": 1.02,
+    "잉글랜드": 1.01, "england": 1.01,
+    "브라질": 1.0, "brazil": 1.0,
+    "포르투갈": 0.99, "portugal": 0.99,
+    "네덜란드": 0.98, "netherlands": 0.98,
+    "독일": 0.98, "germany": 0.98,
+    "이탈리아": 0.97, "italy": 0.97,
+    "벨기에": 0.96, "belgium": 0.96,
+    "콜롬비아": 0.95, "colombia": 0.95,
+    "우루과이": 0.95, "uruguay": 0.95,
+    "크로아티아": 0.93, "croatia": 0.93,
+    "모로코": 0.91, "morocco": 0.91,
+    "일본": 0.9, "japan": 0.9,
+    "스위스": 0.89, "switzerland": 0.89,
+    "오스트리아": 0.89, "austria": 0.89,
+    "덴마크": 0.89, "denmark": 0.89,
+    "미국": 0.88, "usa": 0.88,
+    "세네갈": 0.88, "senegal": 0.88,
+    "튀르키예": 0.88, "터키": 0.88, "turkey": 0.88, "turkiye": 0.88,
+    "대한민국": 0.87, "한국": 0.87, "southkorea": 0.87, "korearepublic": 0.87,
+    "멕시코": 0.87, "mexico": 0.87,
+    "에콰도르": 0.87, "ecuador": 0.87,
+    "이란": 0.86, "iran": 0.86,
+    "우크라이나": 0.86, "ukraine": 0.86,
+    "세르비아": 0.86, "serbia": 0.86,
+    "폴란드": 0.85, "poland": 0.85,
+    "스웨덴": 0.85, "sweden": 0.85,
+    "나이지리아": 0.85, "nigeria": 0.85,
+    "노르웨이": 0.85, "norway": 0.85,
+    "호주": 0.84, "australia": 0.84,
+    "캐나다": 0.84, "canada": 0.84,
+    "코트디부아르": 0.84, "체코": 0.84, "czechrepublic": 0.84,
+    "웨일스": 0.83, "wales": 0.83,
+    "이집트": 0.83, "egypt": 0.83,
+    "알제리": 0.83, "algeria": 0.83,
+    "스코틀랜드": 0.83, "scotland": 0.83,
+    "그리스": 0.83, "greece": 0.83,
+    "헝가리": 0.83, "hungary": 0.83,
+    "루마니아": 0.82, "romania": 0.82,
+    "슬로바키아": 0.82, "slovakia": 0.82,
+    "카메룬": 0.81, "cameroon": 0.81,
+    "슬로베니아": 0.81, "slovenia": 0.81,
+    "파라과이": 0.81, "paraguay": 0.81,
+    "조지아": 0.81, "georgia": 0.81,
+    "칠레": 0.8, "chile": 0.8,
+    "베네수엘라": 0.8, "venezuela": 0.8,
+    "말리": 0.8, "튀니지": 0.8,
+    "아일랜드": 0.79, "ireland": 0.79,
+    "페루": 0.79, "peru": 0.79,
     "가나": 0.79,
+    "알바니아": 0.79, "albania": 0.79,
+    "파나마": 0.78,
+    "코스타리카": 0.77,
     "남아공": 0.77,
-    "사우디아라비아": 0.77,
-    "사우디": 0.77,
-    "saudiarabia": 0.77,
-    "카타르": 0.76,
-    "qatar": 0.76,
-    "우즈베키스탄": 0.77,
-    "uzbekistan": 0.77,
-    "이라크": 0.76,
-    "iraq": 0.76,
-    "요르단": 0.75,
-    "jordan": 0.75,
-    "uae": 0.72,
-    "아랍에미리트": 0.72,
-    "조지아": 0.81,
-    "georgia": 0.81,
-    "알바니아": 0.79,
-    "albania": 0.79,
+    "사우디아라비아": 0.77, "사우디": 0.77, "saudiarabia": 0.77,
+    "우즈베키스탄": 0.77, "uzbekistan": 0.77,
     "핀란드": 0.77,
+    "이스라엘": 0.77,
+    "자메이카": 0.76,
+    "카타르": 0.76, "qatar": 0.76,
+    "이라크": 0.76, "iraq": 0.76,
     "아이슬란드": 0.76,
     "보스니아": 0.76,
-    "북마케도니아": 0.74,
-    "몬테네그로": 0.74,
-    "이스라엘": 0.77,
-    "오만": 0.69,
-    "oman": 0.69,
-    "바레인": 0.69,
-    "bahrain": 0.69,
-    "볼리비아": 0.73,
-    "온두라스": 0.72,
-    "엘살바도르": 0.68,
-    "불가리아": 0.74,
-    "북아일랜드": 0.74,
-    "코소보": 0.73,
-    "벨라루스": 0.68,
-    "카자흐스탄": 0.67,
-    "아제르바이잔": 0.67,
-    "아르메니아": 0.69,
-    "룩셈부르크": 0.68,
-    "중국": 0.6,
-    "china": 0.6,
-    "chinapr": 0.6,
-    "북한": 0.63,
-    "northkorea": 0.63,
-    "시리아": 0.65,
-    "팔레스타인": 0.65,
+    "요르단": 0.75, "jordan": 0.75,
+    "북마케도니아": 0.74, "몬테네그로": 0.74, "불가리아": 0.74, "북아일랜드": 0.74,
+    "볼리비아": 0.73, "코소보": 0.73,
+    "uae": 0.72, "아랍에미리트": 0.72, "온두라스": 0.72,
+    "오만": 0.69, "oman": 0.69, "바레인": 0.69, "bahrain": 0.69, "아르메니아": 0.69,
+    "엘살바도르": 0.68, "벨라루스": 0.68, "룩셈부르크": 0.68,
+    "카자흐스탄": 0.67, "아제르바이잔": 0.67,
+    "시리아": 0.65, "팔레스타인": 0.65, "키프로스": 0.65,
+    "에스토니아": 0.64,
+    "북한": 0.63, "northkorea": 0.63, "타지키스탄": 0.63, "라트비아": 0.63, "리투아니아": 0.63, "몰도바": 0.63,
     "키르기스스탄": 0.62,
-    "타지키스탄": 0.63,
-    "태국": 0.6,
-    "thailand": 0.6,
-    "베트남": 0.59,
-    "vietnam": 0.59,
-    "인도네시아": 0.59,
-    "indonesia": 0.59,
+    "중국": 0.6, "china": 0.6, "chinapr": 0.6, "태국": 0.6, "thailand": 0.6, "페로제도": 0.6,
+    "베트남": 0.59, "vietnam": 0.59, "인도네시아": 0.59, "indonesia": 0.59, "레바논": 0.59,
     "쿠웨이트": 0.58,
-    "레바논": 0.59,
-    "말레이시아": 0.56,
-    "malaysia": 0.56,
-    "인도": 0.54,
-    "india": 0.54,
+    "말레이시아": 0.56, "malaysia": 0.56,
+    "몰타": 0.55,
+    "인도": 0.54, "india": 0.54,
     "필리핀": 0.52,
     "싱가포르": 0.5,
     "홍콩": 0.49,
     "미얀마": 0.46,
     "대만": 0.45,
-    "에스토니아": 0.64,
-    "라트비아": 0.63,
-    "리투아니아": 0.63,
-    "키프로스": 0.65,
-    "몰도바": 0.63,
-    "페로제도": 0.6,
-    "몰타": 0.55,
     "안도라": 0.44,
     "지브롤터": 0.43,
     "리히텐슈타인": 0.42,
-    "산마리노": 0.38
+    "산마리노": 0.38,
 }
 
-LEAGUE_NAME_HINTS: Tuple[Tuple[str, float], ...] = (('gibraltar', 0.48), ('지브롤터', 0.48), ('andorra', 0.46), ('안도라', 0.46), ('san marino', 0.4), ('산마리노', 0.4), ('faroe', 0.6), ('페로', 0.6), ('cymru', 0.6), ('wales', 0.6), ('malta', 0.63), ('estonia', 0.63), ('meistriliiga', 0.63), ('luxembourg', 0.64), ('northern ireland', 0.64), ('nifl', 0.64), ('lithuania', 0.66), ('a lyga', 0.66), ('latvia', 0.67), ('virsliga', 0.67), ('kategoria superiore', 0.68), ('albania', 0.68), ('erovnuli', 0.68), ('kosovo', 0.69), ('moldova', 0.69), ('vysshaya', 0.69), ('premijer liga', 0.7), ('veikkausliiga', 0.71), ('kazakhstan', 0.72), ('prva liga', 0.74), ('parva liga', 0.76), ('nb i', 0.79), ('liga i', 0.79), ('ekstraklasa', 0.82), ('allsvenskan', 0.82), ('eliteserien', 0.83), ('superliga', 0.84), ('eredivisie', 0.9), ('primeira liga', 0.91))
-
-# Prevent generic prefixes ('inter', 'apoel', 'real', 'paris', 'city', 'united') from false-matching small clubs
-_AMBIGUOUS_SUBSTRING_TIER_KEYS = {
-    "inter", "apoel", "real", "paris", "city", "united", "sporting", "athletic", "dynamo", "borac", "kups", "tns"
+# Complete 211-Country Men's Senior National Team ISO Tier Index (prevents unmapped microstates like Brunei/Bhutan from defaulting to 0.74!)
+NATIONAL_TEAM_TIERS_BY_ISO: Dict[str, float] = {
+    "ru": 0.82, "ba": 0.76, "cd": 0.79, "bf": 0.78, "cv": 0.77, "ao": 0.77, "gn": 0.77,
+    "ga": 0.76, "gq": 0.76, "zm": 0.75, "bj": 0.74, "tz": 0.71, "ug": 0.72, "ke": 0.71,
+    "mz": 0.72, "na": 0.70, "mr": 0.70, "gm": 0.71, "gw": 0.70, "zw": 0.71, "mw": 0.68,
+    "mg": 0.68, "km": 0.70, "cg": 0.69, "tg": 0.71, "sl": 0.68, "rw": 0.68, "bi": 0.66,
+    "ly": 0.69, "sd": 0.68, "ne": 0.67, "cf": 0.65, "bw": 0.67, "et": 0.65, "lr": 0.64,
+    "ls": 0.62, "sz": 0.60, "ss": 0.58, "td": 0.58, "er": 0.55, "dj": 0.50, "so": 0.48,
+    "mu": 0.52,
+    "nz": 0.76, "nc": 0.56, "fj": 0.54, "sb": 0.54, "pg": 0.53, "vu": 0.52, "ws": 0.44, "to": 0.40,
+    "gt": 0.73, "ht": 0.73, "tt": 0.72, "cw": 0.73, "sr": 0.73, "ni": 0.67, "cu": 0.65,
+    "do": 0.64, "gy": 0.62, "pr": 0.58, "ag": 0.57, "bb": 0.54, "gd": 0.56, "dm": 0.50,
+    "bz": 0.52, "bs": 0.46,
+    "tm": 0.60, "ye": 0.56, "af": 0.54, "bd": 0.48, "np": 0.48, "kh": 0.49, "la": 0.45,
+    "mv": 0.47, "pk": 0.46, "lk": 0.46, "mn": 0.44, "bt": 0.42, "tl": 0.43, "bn": 0.41, "mo": 0.40,
 }
-_SORTED_SAFE_SUBSTRING_TIERS: List[Tuple[str, float]] = sorted(
-    [
-        (k, v)
-        for k, v in CLUB_DIRECT_TIERS.items()
-        if k not in _AMBIGUOUS_SUBSTRING_TIER_KEYS
-        and (len(k) >= 5 or (len(k) >= 3 and any(0xAC00 <= ord(c) <= 0xD7A3 for c in k)))
-    ],
-    key=lambda kv: len(kv[0]),
-    reverse=True,
+for _nt_k, _nt_v in NATIONAL_TEAM_TIERS.items():
+    _nt_iso = national_team_country_code(_nt_k)
+    if _nt_iso:
+        NATIONAL_TEAM_TIERS_BY_ISO[_nt_iso] = _nt_v
+
+# Dedicated Women's Senior National Team ISO Tiers (e.g., North Korea W 0.94, Japan W 0.95, USA W 0.98 vs Argentina W 0.78!)
+WOMENS_NATIONAL_TIERS_BY_ISO: Dict[str, float] = {
+    "es": 0.99, "us": 0.98, "gb-eng": 0.98, "de": 0.96, "se": 0.95, "fr": 0.95,
+    "jp": 0.95, "kp": 0.94, "br": 0.94, "ca": 0.93, "nl": 0.93, "au": 0.92,
+    "no": 0.90, "dk": 0.89, "it": 0.89, "co": 0.87, "cn": 0.86, "is": 0.86,
+    "at": 0.85, "be": 0.85, "pt": 0.85, "kr": 0.84, "ch": 0.84, "ie": 0.83,
+    "gb-sct": 0.82, "fi": 0.81, "pl": 0.82, "cz": 0.80, "gb-wls": 0.80,
+    "ng": 0.83, "za": 0.79, "ma": 0.78, "zm": 0.78, "gh": 0.75, "cm": 0.76,
+    "mx": 0.82, "ar": 0.78, "cl": 0.77, "py": 0.74, "uy": 0.73, "ve": 0.75,
+    "nz": 0.81, "vn": 0.74, "ph": 0.74, "tw": 0.72, "th": 0.72, "uz": 0.72,
+    "in": 0.66, "my": 0.56, "id": 0.56, "hk": 0.56, "sg": 0.52,
+}
+
+# Dedicated Women's Club Tiers (prevents Men's 1st-team tiers from polluting UWCL/WSL/Liga F/WK-League)
+WOMENS_CLUB_TIERS: Dict[str, float] = {
+    "barcelona": 1.00, "바르셀로나": 1.00, "바르셀로": 1.00,
+    "lyon": 0.99, "리옹": 0.99, "올랭피크리옹": 0.99,
+    "chelsea": 0.97, "첼시": 0.97,
+    "arsenal": 0.95, "아스널": 0.95,
+    "bayernmunich": 0.95, "bayernmunchen": 0.95, "바이에른": 0.95, "바이뮌헨": 0.95,
+    "vflwolfsburg": 0.95, "wolfsburg": 0.95, "볼프스부": 0.95, "볼프스부르크": 0.95,
+    "manchestercity": 0.95, "맨시티": 0.95, "맨체스c": 0.95,
+    "parissaintgermain": 0.94, "psg": 0.94, "파리생제": 0.94,
+    "realmadrid": 0.92, "레알마드": 0.92, "레알마드리드": 0.92,
+    "roma": 0.90, "asroma": 0.90, "로마": 0.90, "as로마": 0.90,
+    "juventus": 0.91, "유벤투스": 0.91,
+    "manchesterunited": 0.90, "맨유": 0.90, "맨체스u": 0.90,
+}
+
+LEAGUE_NAME_HINTS: Tuple[Tuple[str, float], ...] = (
+    ("gibraltar", 0.48), ("지브롤터", 0.48),
+    ("andorra", 0.46), ("안도라", 0.46),
+    ("san marino", 0.40), ("산마리노", 0.40),
+    ("faroe", 0.59), ("페로", 0.59),
+    ("cymru", 0.60), ("wales", 0.60),
+    ("malta", 0.61),
+    ("estonia", 0.62), ("meistriliiga", 0.62),
+    ("luxembourg", 0.63),
+    ("northern ireland", 0.63), ("nifl", 0.63),
+    ("lithuania", 0.65), ("a lyga", 0.65),
+    ("latvia", 0.66), ("virsliga", 0.66),
+    ("kategoria superiore", 0.67), ("albania", 0.67),
+    ("erovnuli", 0.67),
+    ("kosovo", 0.68),
+    ("moldova", 0.67),
+    ("vysshaya", 0.68),
+    ("premijer liga", 0.69),
+    ("veikkausliiga", 0.70),
+    ("kazakhstan", 0.70),
+    ("prva liga", 0.72),
+    ("parva liga", 0.73),
+    ("nb i", 0.75),
+    ("liga i", 0.76),
+    ("ekstraklasa", 0.77),
+    ("allsvenskan", 0.77),
+    ("eliteserien", 0.77),
+    ("superliga", 0.79),
+    ("eredivisie", 0.82),
+    ("primeira liga", 0.82),
 )
 
 
@@ -4405,31 +4711,26 @@ def is_cup_or_international(comp_id: Optional[int], comp_name: str = "") -> bool
     )
 
 
-def infer_team_tier(
-    team_name: str,
-    league_id: Optional[int] = None,
-    league_name: str = "",
-    recent_league_ids: Sequence[int] = (),
-) -> float:
-    """Return normalized strength tier (~0.38 to ~1.04) for cross-league, continental & cup comparison."""
-    nk = normalize_alias_key(team_name)
-    en_nk = normalize_alias_key(translate_team_name(team_name, league_name))
-    nat_iso = national_team_country_code(team_name)
-
-    if nat_iso:
-        base_ko = re.sub(r"(?:여자|위민|여성|w|u\d{1,2})$", "", nk)
-        for cand in (nk, base_ko, en_nk):
-            if cand in NATIONAL_TEAM_TIERS:
-                return NATIONAL_TEAM_TIERS[cand]
-        return 0.74
-
-    for cand in (nk, en_nk):
-        if cand in CLUB_DIRECT_TIERS:
-            return CLUB_DIRECT_TIERS[cand]
-
-    for kw, val in _SORTED_SAFE_SUBSTRING_TIERS:
-        if kw in nk or kw in en_nk:
-            return val
+def _lookup_league_baseline_tier(
+    league_id: Optional[int],
+    league_name: str,
+    recent_league_ids: Sequence[int],
+    *,
+    is_w: bool = False,
+) -> Optional[float]:
+    if is_w:
+        ln_w = str(league_name or "").casefold()
+        if any(k in ln_w for k in ("nwsl", "wsl", "women's super league")):
+            return 0.88
+        if any(k in ln_w for k in ("uwcl", "women's champions")):
+            return 0.88
+        if any(k in ln_w for k in ("liga f", "frauen", "premiere ligue", "feminine", "femminile")):
+            return 0.86
+        if any(k in ln_w for k in ("damallsvenskan", "toppserien")):
+            return 0.82
+        if any(k in ln_w for k in ("we리그", "we league", "wk리그", "wk league")):
+            return 0.79
+        return 0.78
 
     dom_vals = [
         GLOBAL_LEAGUE_TIERS[lid]
@@ -4442,36 +4743,137 @@ def infer_team_tier(
     if league_id in GLOBAL_LEAGUE_TIERS and league_id not in CONTINENTAL_COMP_IDS:
         return GLOBAL_LEAGUE_TIERS[int(league_id)]
 
-    ln_low = str(league_name or "").lower()
-    if "epl" in ln_low or "프리미어" in ln_low:
-        return 1.00
-    if "라리가" in ln_low or "laliga" in ln_low:
-        return 0.98
-    if "세리에a" in ln_low or "분데스" in ln_low:
-        return 0.97
-    if "리그1" in ln_low or "리그앙" in ln_low:
-        return 0.95
-    if "j1" in ln_low:
-        return 0.82
-    if "k리그1" in ln_low:
-        return 0.81
-    if "k리그2" in ln_low or "j2" in ln_low:
-        return 0.71
-    if "챔피언십" in ln_low or "championship" in ln_low:
-        return 0.86
-    if "에레디비" in ln_low or "프리메이라" in ln_low:
+    ln_low = str(league_name or "").casefold()
+    if "epl" in ln_low or "프리미어" in ln_low or "premier league" in ln_low:
         return 0.90
-    if "쉬페르" in ln_low or "사우디" in ln_low:
-        return 0.85
-    if "mls" in ln_low or "메이저리그사커" in ln_low:
+    if "라리가2" in ln_low or "laliga 2" in ln_low or "segunda" in ln_low:
+        return 0.80
+    if "라리가" in ln_low or "laliga" in ln_low:
+        return 0.89
+    if "세리에b" in ln_low or "serie b" in ln_low:
+        return 0.79
+    if "세리에a" in ln_low or "serie a" in ln_low:
+        return 0.88
+    if "분데스2" in ln_low or "2. 분데스" in ln_low or "2. bundesliga" in ln_low:
+        return 0.80
+    if "분데스" in ln_low or "bundesliga" in ln_low:
+        return 0.88
+    if "리그2" in ln_low or "ligue 2" in ln_low:
+        return 0.78
+    if "리그1" in ln_low or "리그앙" in ln_low or "ligue 1" in ln_low:
+        return 0.87
+    if "j2" in ln_low:
+        return 0.71
+    if "j3" in ln_low:
+        return 0.63
+    if "j1" in ln_low:
+        return 0.80
+    if "k리그2" in ln_low or "k league 2" in ln_low:
+        return 0.70
+    if "k리그1" in ln_low or "k league 1" in ln_low:
+        return 0.79
+    if "챔피언십" in ln_low or "championship" in ln_low:
+        return 0.83
+    if "에레디비" in ln_low or "프리메이라" in ln_low:
         return 0.82
+    if "쉬페르" in ln_low:
+        return 0.81
+    if "사우디" in ln_low:
+        return 0.77
+    if "mls" in ln_low or "메이저리그사커" in ln_low:
+        return 0.80
     if "호주" in ln_low or "a리그" in ln_low or "a-league" in ln_low:
-        return 0.76
+        return 0.75
     for kw, val in LEAGUE_NAME_HINTS:
         if kw in ln_low:
             return val
-    return 0.78
+    return None
 
+
+def infer_team_tier(
+    team_name: str,
+    league_id: Optional[int] = None,
+    league_name: str = "",
+    recent_league_ids: Sequence[int] = (),
+) -> float:
+    """Return collision-safe, inversion-free strength tier (~0.38 to ~1.04) across Men's, Women's, Youth & National teams."""
+    raw = str(team_name or "").strip()
+    is_w = is_womens_team(raw, league_name)
+    age_grp = extract_age_group(raw, league_name)
+    nat_iso = national_team_country_code(raw)
+
+    base_raw = raw
+    if is_w and re.search(r"[가-힣]w$", base_raw, re.IGNORECASE):
+        base_raw = base_raw[:-1].strip()
+    base_raw = re.sub(r"\s*(?:여자|위민|여성|W)$", "", base_raw, flags=re.IGNORECASE).strip() or raw
+    if age_grp:
+        base_raw = re.sub(r"(?:^|[\s_\-])(?:u[\s_\-]?|under[\s_\-]?)\d{1,2}\b|\d{1,2}세이하", "", base_raw, flags=re.IGNORECASE).strip() or base_raw
+
+    nk = normalize_alias_key(base_raw)
+    en_nk = normalize_alias_key(translate_team_name(base_raw, ""))
+
+    # 1) National Teams (Men's Senior, Women's Senior, and U23/U20/U17 Youth National Teams)
+    if nat_iso:
+        if is_w:
+            if nat_iso in WOMENS_NATIONAL_TIERS_BY_ISO:
+                w_tier = WOMENS_NATIONAL_TIERS_BY_ISO[nat_iso]
+            else:
+                m_ref = NATIONAL_TEAM_TIERS_BY_ISO.get(nat_iso, 0.66)
+                w_tier = min(0.82, max(0.45, round(m_ref - 0.04, 3)))
+            return min(w_tier, 0.90) if age_grp else w_tier
+
+        sen_tier = NATIONAL_TEAM_TIERS_BY_ISO.get(nat_iso)
+        if sen_tier is None:
+            for cand in (nk, en_nk):
+                if cand in NATIONAL_TEAM_TIERS:
+                    sen_tier = NATIONAL_TEAM_TIERS[cand]
+                    break
+        if sen_tier is None:
+            sen_tier = 0.65
+
+        if age_grp:
+            # Youth National Teams (`U23 / U21 / U20 / U19 / U17`): prevent 1.02 senior superstar gaps while preserving confederation class
+            if sen_tier >= 0.96:
+                return 0.90
+            if sen_tier >= 0.89:
+                return 0.87
+            if sen_tier >= 0.84:
+                return 0.85
+            return sen_tier
+        return sen_tier
+
+    # 2) Women's Clubs (never inherit Men's 1st-team `CLUB_DIRECT_TIERS`!)
+    if is_w:
+        for cand in (nk, en_nk, _strip_club_affixes(nk), _strip_club_affixes(en_nk)):
+            if cand and cand in WOMENS_CLUB_TIERS:
+                return WOMENS_CLUB_TIERS[cand]
+        return _lookup_league_baseline_tier(league_id, league_name, recent_league_ids, is_w=True) or 0.78
+
+    # 3) Youth Academy Clubs (`Arsenal U21` in EFL Trophy) & Reserve / B-Teams (`Jong Ajax`, `Milan Futuro`, `Porto B`)
+    is_reserve_club = bool(_RESERVE_CLUB_RE.search(raw) or _RESERVE_CLUB_RE.search(translate_team_name(raw, league_name)))
+    if age_grp or is_reserve_club:
+        lg_base = _lookup_league_baseline_tier(league_id, league_name, recent_league_ids, is_w=False)
+        if age_grp and not is_reserve_club:
+            # Academy U21/U19 side: if competing in senior EFL Trophy / cup, cap at League Two/One border (`0.70`)
+            return min(lg_base, 0.72) if lg_base is not None else 0.70
+        return min(lg_base, 0.76) if lg_base is not None else 0.73
+
+    # 4) Men's Senior Clubs — Exact / Affix-Stripped Lookup with Domestic-League Country Guard for Namesakes
+    known_dom_lids = [
+        int(lid) for lid in list(recent_league_ids) + ([int(league_id)] if league_id else [])
+        if lid and int(lid) not in CONTINENTAL_COMP_IDS
+    ]
+    for cand in (nk, en_nk, _strip_club_affixes(nk), _strip_club_affixes(en_nk)):
+        if not cand or cand not in _CLUB_TIER_BY_EXACT_OR_AFFIX:
+            continue
+        allowed_lids = _NAMESAKE_ALLOWED_DOMESTIC_LIDS.get(cand)
+        if allowed_lids and known_dom_lids and not any(dl in allowed_lids for dl in known_dom_lids):
+            # e.g., Chilean `Everton` (`265`), Uruguayan `Liverpool` (`268`), Ecuadorian `Barcelona` (`242`), Argentine/Russian `Arsenal` (`128/235`)
+            continue
+        return _CLUB_TIER_BY_EXACT_OR_AFFIX[cand]
+
+    # 5) Domestic League Baseline Fallback
+    return _lookup_league_baseline_tier(league_id, league_name, recent_league_ids, is_w=False) or 0.76
 
 # ---------------------------------------------------------------------------
 # 5. Fast SQLite Connection & Clean v22 Database Initializer
@@ -4570,14 +4972,14 @@ def init_cache_db(db_path: Optional[Path | str] = None) -> None:
 def shared_dossier_cache_key(
     home: str, away: str, kickoff_ts: Optional[float], raw_time: str = ""
 ) -> str:
-    """Clean v22 dossier cache key (`dossier_v22_<24hex>`) — never reuses legacy incomplete `v1` caches."""
+    """Clean v43 dossier cache key (`dossier_v43_<24hex>`) — never reuses pre-v43 incomplete/corrupted caches."""
     if kickoff_ts is not None:
         ko_key = datetime.fromtimestamp(float(kickoff_ts), tz=KST).strftime("%Y-%m-%dT%H:%M")
     else:
         ko_key = str(raw_time or "").strip()
     ident = f"{str(home or '').strip().casefold()}|{str(away or '').strip().casefold()}|{ko_key}"
     digest = hashlib.sha256(ident.encode("utf-8")).hexdigest()[:24]
-    return f"dossier_v22_{digest}"
+    return f"dossier_v43_{digest}"
 
 
 # ---------------------------------------------------------------------------

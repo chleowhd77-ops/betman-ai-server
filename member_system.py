@@ -47,6 +47,7 @@ ROLE_SUPPORTER: str = ROLE_PREMIUM
 LEGACY_ROLE_MAP: Dict[str, str] = {
     "member": ROLE_FREE,
     "supporter": ROLE_PREMIUM,
+    "vip": ROLE_PREMIUM,
 }
 
 VALID_ROLES = {ROLE_FREE, ROLE_PAID, ROLE_TIER3, ROLE_PREMIUM, ROLE_ADMIN}
@@ -143,6 +144,7 @@ AUTH_TOKEN_PATTERN = re.compile(r"^[A-Za-z0-9_-]{32,256}$")
 
 _STORAGE_LOCK = threading.RLock()
 _DB_INIT_DONE_FOR: Optional[Path] = None
+_DB_PATH_DISCOVERY_CACHE: Optional[Tuple[Tuple[Any, ...], Path]] = None
 _LAST_EXPIRY_SWEEP_MONO: Dict[str, float] = {}
 _REMOTE_STORAGE_RESTORED: bool = False
 _REMOTE_STORAGE_NEEDS_INITIAL_SYNC: bool = False
@@ -179,33 +181,123 @@ def _private_setting(name: str) -> str:
         return ""
 
 
+def _candidate_file_sig(path: Path) -> Tuple[str, int, int, int]:
+    try:
+        st_main = path.stat()
+        m_ns = st_main.st_mtime_ns
+        sz = st_main.st_size
+    except OSError:
+        m_ns, sz = 0, 0
+    wal_p = Path(f"{path}-wal")
+    try:
+        wal_sz = wal_p.stat().st_size
+    except OSError:
+        wal_sz = 0
+    return (str(path), m_ns, sz, wal_sz)
+
+
+def _inspect_member_db_activity(path: Path) -> Tuple[bool, int, str]:
+    """Return `(is_valid_sqlite, total_member_records, latest_activity_marker)` without modifying disk."""
+    try:
+        if not path.is_file() or path.stat().st_size <= 0:
+            return (False, 0, "")
+    except OSError:
+        return (False, 0, "")
+
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = sqlite3.connect(str(path), timeout=5.0)
+        chk = conn.execute("PRAGMA quick_check").fetchone()
+        if not (chk and str(chk[0]).lower() == "ok"):
+            return (False, 0, "")
+        tables = {
+            str(r[0])
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        total_rows = 0
+        latest_marker = ""
+        for tbl, ts_col in (
+            ("users", "COALESCE(last_login_at, created_at, '')"),
+            ("userstable", "''"),
+            ("posts", "COALESCE(updated_at, created_at, '')"),
+            ("support_requests", "COALESCE(reviewed_at, created_at, '')"),
+            ("member_inquiries", "COALESCE(replied_at, created_at, '')"),
+        ):
+            if tbl not in tables:
+                continue
+            row = conn.execute(f"SELECT COUNT(*), MAX({ts_col}) FROM {tbl}").fetchone()
+            if row:
+                total_rows += int(row[0] or 0)
+                mk = str(row[1] or "").strip()
+                if mk > latest_marker:
+                    latest_marker = mk
+        return (True, total_rows, latest_marker)
+    except Exception:
+        return (False, 0, "")
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 def get_db_path() -> Path:
-    """Discover existing non-empty `users.db` or `members.db` first so zero member records are ever orphaned."""
+    """Discover existing populated `users.db` or `members.db` first so empty schema files never mask real members."""
+    global _DB_PATH_DISCOVERY_CACHE
     configured = _private_setting("DJ_MEMBER_DB_PATH")
+
     if configured:
         cfg_p = Path(configured).expanduser().resolve()
-        if cfg_p.is_file() and cfg_p.stat().st_size > 0:
-            return cfg_p
         alt_sibling = cfg_p.with_name("members.db" if cfg_p.name == "users.db" else "users.db")
-        if alt_sibling.is_file() and alt_sibling.stat().st_size > 0:
-            return alt_sibling
-        return cfg_p
+        candidates = [cfg_p] if alt_sibling == cfg_p else [cfg_p, alt_sibling]
+    else:
+        raw_cands = (
+            DATA_DIR / "users.db",
+            DATA_DIR / "members.db",
+            WORK_DIR / "users.db",
+            WORK_DIR / "members.db",
+        )
+        candidates = []
+        seen_resolved: set[str] = set()
+        for rc in raw_cands:
+            rk = str(rc.expanduser().resolve())
+            if rk not in seen_resolved:
+                seen_resolved.add(rk)
+                candidates.append(rc)
 
-    for candidate in (
-        DATA_DIR / "users.db",
-        DATA_DIR / "members.db",
-        WORK_DIR / "users.db",
-        WORK_DIR / "members.db",
-    ):
-        try:
-            if candidate.is_file() and candidate.stat().st_size > 0:
-                return candidate
-        except OSError:
+    cache_sig = (configured, tuple(_candidate_file_sig(c) for c in candidates))
+    cached = _DB_PATH_DISCOVERY_CACHE
+    if cached is not None and cached[0] == cache_sig:
+        return cached[1]
+
+    best_populated: Optional[Tuple[int, str, int, Path]] = None
+    first_valid_nonempty: Optional[Path] = None
+
+    for idx, cand in enumerate(candidates):
+        valid_f, row_cnt, latest_mk = _inspect_member_db_activity(cand)
+        if not valid_f:
             continue
+        if first_valid_nonempty is None:
+            first_valid_nonempty = cand
+        if row_cnt > 0:
+            score_tuple = (row_cnt, latest_mk, -idx, cand)
+            if best_populated is None or score_tuple[:3] > best_populated[:3]:
+                best_populated = score_tuple
 
-    if DATA_DIR.is_dir():
-        return DATA_DIR / "users.db"
-    return WORK_DIR / "users.db"
+    if best_populated is not None:
+        chosen = best_populated[3]
+    elif first_valid_nonempty is not None:
+        chosen = first_valid_nonempty
+    elif configured:
+        chosen = candidates[0]
+    elif DATA_DIR.is_dir():
+        chosen = DATA_DIR / "users.db"
+    else:
+        chosen = WORK_DIR / "users.db"
+
+    _DB_PATH_DISCOVERY_CACHE = (cache_sig, chosen)
+    return chosen
 
 
 def _member_s3_config() -> Optional[Dict[str, str]]:
@@ -273,6 +365,8 @@ def _remote_storage_error_message(error: Exception) -> str:
 
 
 def _restore_remote_member_db() -> bool:
+    """Restore S3 member DB safely via SQLite online backup without overwriting newer local records or corrupting WAL."""
+    global _DB_PATH_DISCOVERY_CACHE
     global _REMOTE_STORAGE_LAST_ERROR, _REMOTE_STORAGE_NEEDS_INITIAL_SYNC
     global _REMOTE_STORAGE_RESTORED, _REMOTE_STORAGE_VERIFIED
     with _STORAGE_LOCK:
@@ -287,25 +381,52 @@ def _restore_remote_member_db() -> bool:
         temp_path = db_path.with_name(f".{db_path.name}.restore.tmp")
         try:
             _member_s3_client(cfg).download_file(cfg["bucket"], cfg["key"], str(temp_path))
-            if not _sqlite_file_is_valid(temp_path):
+            rem_valid, rem_rows, rem_mk = _inspect_member_db_activity(temp_path)
+            if not rem_valid:
                 raise RuntimeError("원격 회원 DB 무결성 검사 실패")
-            os.replace(temp_path, db_path)
+
+            loc_valid, loc_rows, loc_mk = _inspect_member_db_activity(db_path)
+            if loc_valid and (
+                loc_rows > rem_rows
+                or (loc_rows == rem_rows and loc_rows > 0 and loc_mk > rem_mk)
+            ):
+                # Local persistent DB has newer uncommitted-to-S3 records: preserve local DB and schedule upward sync!
+                _REMOTE_STORAGE_NEEDS_INITIAL_SYNC = True
+                _REMOTE_STORAGE_VERIFIED = True
+                _REMOTE_STORAGE_LAST_ERROR = ""
+                return True
+
+            if loc_valid and db_path.is_file():
+                src_c = sqlite3.connect(str(temp_path), timeout=15.0)
+                dst_c = sqlite3.connect(str(db_path), timeout=15.0)
+                try:
+                    src_c.backup(dst_c)
+                finally:
+                    dst_c.close()
+                    src_c.close()
+                temp_path.unlink(missing_ok=True)
+            else:
+                for side_ext in ("-wal", "-shm"):
+                    Path(f"{db_path}{side_ext}").unlink(missing_ok=True)
+                os.replace(temp_path, db_path)
+
+            _DB_PATH_DISCOVERY_CACHE = None
             _REMOTE_STORAGE_NEEDS_INITIAL_SYNC = False
             _REMOTE_STORAGE_VERIFIED = True
             _REMOTE_STORAGE_LAST_ERROR = ""
             return True
         except Exception as error:
-            try:
-                if temp_path.exists():
-                    temp_path.unlink()
-            except OSError:
-                pass
             if _remote_storage_error_code(error) in {"404", "NoSuchKey", "NotFound"}:
                 _REMOTE_STORAGE_NEEDS_INITIAL_SYNC = True
                 _REMOTE_STORAGE_LAST_ERROR = ""
             else:
                 _REMOTE_STORAGE_LAST_ERROR = _remote_storage_error_message(error)
             return False
+        finally:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _sync_remote_member_db() -> bool:
@@ -409,6 +530,37 @@ def kst_today() -> str:
     return datetime.now(KST).date().isoformat()
 
 
+def _parse_utc_datetime(raw_val: Any) -> Optional[datetime]:
+    """Parse ISO-8601 (`T` or space-separated, `Z`, `+09:00`, naive UTC, or `YYYY-MM-DD`) into timezone-aware UTC."""
+    s = str(raw_val or "").strip()
+    if not s:
+        return None
+    norm = s.replace("Z", "+00:00")
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", norm):
+        norm = f"{norm}T23:59:59+00:00"
+    try:
+        dt = datetime.fromisoformat(norm)
+    except ValueError:
+        m_dt = re.match(r"^(\d{4})[.\-/](\d{1,2})[.\-/](\d{1,2})(?:[T\s]+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?", s)
+        if not m_dt:
+            return None
+        try:
+            dt = datetime(
+                int(m_dt.group(1)),
+                int(m_dt.group(2)),
+                int(m_dt.group(3)),
+                int(m_dt.group(4) or 23),
+                int(m_dt.group(5) or 59),
+                int(m_dt.group(6) or 59),
+                tzinfo=timezone.utc,
+            )
+        except ValueError:
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def hash_password(password: str, salt_hex: Optional[str] = None) -> Tuple[str, str]:
     salt = bytes.fromhex(salt_hex) if salt_hex else secrets.token_bytes(16)
     digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ROUNDS)
@@ -424,19 +576,18 @@ def _verify_password(password: str, stored_hash: str, salt_hex: str) -> bool:
 
 
 def _supporter_expiry(
-    current_expiry: Optional[str] = None, days: int = SUPPORTER_ACCESS_DAYS
+    current_expiry: Optional[str] = None,
+    days: int = SUPPORTER_ACCESS_DAYS,
+    *,
+    stack_existing: bool = True,
 ) -> Tuple[str, str]:
+    """Compute `(granted_at_iso, expires_at_iso)` in UTC; stacks remaining time ONLY when `stack_existing=True`."""
     now_dt = datetime.now(timezone.utc)
     base_dt = now_dt
-    if current_expiry:
-        try:
-            parsed = datetime.fromisoformat(str(current_expiry).replace("Z", "+00:00"))
-            if parsed.tzinfo is None:
-                parsed = parsed.replace(tzinfo=timezone.utc)
-            if parsed > now_dt:
-                base_dt = parsed.astimezone(timezone.utc)
-        except (TypeError, ValueError):
-            pass
+    if stack_existing and current_expiry:
+        parsed = _parse_utc_datetime(current_expiry)
+        if parsed is not None and parsed > now_dt:
+            base_dt = parsed
     granted_at = now_dt.isoformat(timespec="seconds")
     safe_days = max(1, min(int(days), 3650))
     expires_at = (base_dt + timedelta(days=safe_days)).isoformat(timespec="seconds")
@@ -449,13 +600,18 @@ def _expire_supporter_memberships(
     *,
     force: bool = False,
 ) -> List[str]:
+    """Demote expired paid/VIP memberships using exact UTC `datetime` comparison instead of fragile SQLite string `<=`."""
     db_key = str(get_db_path())
     now_mono = time.monotonic()
     if not force and now is None and (now_mono - _LAST_EXPIRY_SWEEP_MONO.get(db_key, 0.0)) < 60.0:
         return []
     _LAST_EXPIRY_SWEEP_MONO[db_key] = now_mono
 
-    checked_at = now or utc_now()
+    checked_dt = _parse_utc_datetime(now) if now else datetime.now(timezone.utc)
+    if checked_dt is None:
+        checked_dt = datetime.now(timezone.utc)
+    checked_iso = checked_dt.isoformat(timespec="seconds")
+
     has_legacy_role = conn.execute(
         "SELECT 1 FROM users WHERE role IN ('member', 'supporter') LIMIT 1"
     ).fetchone()
@@ -463,21 +619,31 @@ def _expire_supporter_memberships(
         conn.execute("UPDATE users SET role=? WHERE role='member'", (ROLE_FREE,))
         conn.execute("UPDATE users SET role=? WHERE role='supporter'", (ROLE_PREMIUM,))
 
-    expired = conn.execute(
+    candidates = conn.execute(
         """
-        SELECT id, username, role FROM users
-        WHERE role IN (?, ?, ?) AND supporter_expires_at IS NOT NULL
-          AND supporter_expires_at <= ?
+        SELECT id, username, role, supporter_expires_at FROM users
+        WHERE role IN (?, ?, ?)
+          AND supporter_expires_at IS NOT NULL
+          AND TRIM(supporter_expires_at) != ''
         """,
-        (ROLE_PAID, ROLE_TIER3, ROLE_PREMIUM, checked_at),
+        (ROLE_PAID, ROLE_TIER3, ROLE_PREMIUM),
     ).fetchall()
-    for row in expired:
-        conn.execute("UPDATE users SET role=? WHERE id=?", (ROLE_FREE, int(row["id"])))
+
+    expired_usernames: List[str] = []
+    for row in candidates:
+        exp_dt = _parse_utc_datetime(row["supporter_expires_at"])
+        if exp_dt is None or exp_dt > checked_dt:
+            continue
+        conn.execute(
+            "UPDATE users SET role=?, supporter_started_at=NULL, supporter_expires_at=NULL WHERE id=?",
+            (ROLE_FREE, int(row["id"])),
+        )
         conn.execute(
             "INSERT INTO audit_log(actor_id, action, target, created_at) VALUES(NULL, ?, ?, ?)",
-            ("membership_expired", f"{row['username']}:{row['role']}", checked_at),
+            ("membership_expired", f"{row['username']}:{row['role']}", checked_iso),
         )
-    return [str(row["username"]) for row in expired]
+        expired_usernames.append(str(row["username"]))
+    return expired_usernames
 
 
 def _upgrade_users_table_constraint_if_needed(conn: sqlite3.Connection) -> None:
@@ -521,15 +687,28 @@ def _upgrade_users_table_constraint_if_needed(conn: sqlite3.Connection) -> None:
                 supporter_started_at, supporter_expires_at
             )
             SELECT
-                id, username, display_name, password_hash, password_salt,
+                id,
+                TRIM(username),
+                COALESCE(NULLIF(TRIM(display_name), ''), TRIM(username)),
+                password_hash,
+                COALESCE(password_salt, ''),
                 CASE
-                    WHEN role = 'member' THEN 'free'
-                    WHEN role = 'supporter' THEN 'premium'
-                    ELSE role
+                    WHEN LOWER(TRIM(COALESCE(role, ''))) = 'admin' THEN 'admin'
+                    WHEN LOWER(TRIM(COALESCE(role, ''))) IN ('premium', 'supporter', 'vip') THEN 'premium'
+                    WHEN LOWER(TRIM(COALESCE(role, ''))) = 'tier3' THEN 'tier3'
+                    WHEN LOWER(TRIM(COALESCE(role, ''))) = 'paid' THEN 'paid'
+                    ELSE 'free'
                 END,
-                status, created_at, last_login_at,
-                supporter_started_at, supporter_expires_at
-            FROM users;
+                CASE
+                    WHEN LOWER(TRIM(COALESCE(status, ''))) = 'suspended' THEN 'suspended'
+                    ELSE 'active'
+                END,
+                COALESCE(NULLIF(TRIM(created_at), ''), datetime('now')),
+                last_login_at,
+                supporter_started_at,
+                supporter_expires_at
+            FROM users
+            WHERE TRIM(COALESCE(username, '')) != '';
             DROP TABLE users;
             ALTER TABLE users_v2 RENAME TO users;
             """
@@ -545,7 +724,7 @@ def _migrate_legacy_users(conn: sqlite3.Connection) -> None:
     if not old_table:
         return
     for row in conn.execute("SELECT username, password, is_vip FROM userstable"):
-        username = str(row[0]).strip()
+        username = str(row[0] or "").strip()
         if not username:
             continue
         role = ROLE_ADMIN if username.lower() == "admin" else (
@@ -698,6 +877,7 @@ def _ensure_schema_on_conn(conn: sqlite3.Connection) -> None:
 
     _migrate_legacy_users(conn)
     _expire_supporter_memberships(conn, force=True)
+    conn.commit()
 
 
 @contextmanager
@@ -706,10 +886,11 @@ def _connect(
     ensure_init: bool = True,
     sync_remote: bool = True,
 ) -> Iterator[sqlite3.Connection]:
-    global _DB_INIT_DONE_FOR
+    global _DB_INIT_DONE_FOR, _DB_PATH_DISCOVERY_CACHE
     db_path = get_db_path()
     if ensure_init and _DB_INIT_DONE_FOR != db_path:
         init_member_db()
+        db_path = get_db_path()
 
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path), timeout=20.0)
@@ -717,32 +898,35 @@ def _connect(
     conn.execute("PRAGMA busy_timeout = 20000")
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA temp_store = MEMORY")
-    if not ensure_init:
-        conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA synchronous = NORMAL")
     committed_changes = False
     try:
         yield conn
-        committed_changes = conn.total_changes > 0
-        if committed_changes:
+        has_writes = conn.total_changes > 0
+        if conn.in_transaction or has_writes:
             conn.commit()
+        committed_changes = has_writes
     except Exception:
         conn.rollback()
         raise
     finally:
         conn.close()
-    if committed_changes and sync_remote and _member_s3_config():
-        _sync_remote_member_db()
+    if committed_changes:
+        _DB_PATH_DISCOVERY_CACHE = None
+        if sync_remote and _member_s3_config():
+            _sync_remote_member_db()
 
 
 def init_member_db() -> None:
-    global _DB_INIT_DONE_FOR
+    global _DB_INIT_DONE_FOR, _DB_PATH_DISCOVERY_CACHE
     _restore_remote_member_db()
     db_path = get_db_path()
     with _STORAGE_LOCK:
         with _connect(ensure_init=False, sync_remote=False) as conn:
             _ensure_schema_on_conn(conn)
         _DB_INIT_DONE_FOR = db_path
+        _DB_PATH_DISCOVERY_CACHE = None
     if _REMOTE_STORAGE_NEEDS_INITIAL_SYNC and _member_s3_config():
         _sync_remote_member_db()
 
@@ -750,6 +934,11 @@ def init_member_db() -> None:
 # ---------------------------------------------------------------------------
 # 4. User Registration, Login, Session Tokens & Role Administration
 # ---------------------------------------------------------------------------
+def _begin_immediate_if_needed(conn: sqlite3.Connection) -> None:
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+
+
 def register_user(username: str, password: str, display_name: str = "") -> Tuple[bool, str]:
     username = username.strip()
     display_name = (display_name or username).strip()[:30]
@@ -760,13 +949,20 @@ def register_user(username: str, password: str, display_name: str = "") -> Tuple
 
     try:
         with _connect() as conn:
-            cfg_rows = {str(r["key"]): str(r["val"]) for r in conn.execute("SELECT key, val FROM club_settings").fetchall()}
+            _begin_immediate_if_needed(conn)
+            cfg_rows = {
+                str(r["key"]): str(r["val"])
+                for r in conn.execute("SELECT key, val FROM club_settings").fetchall()
+            }
             mx = max(1, int(cfg_rows.get("max_members") or 500))
             lk = str(cfg_rows.get("signup_locked") or "0") == "1"
             tot = int(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0])
             if lk or tot >= mx:
                 return False, "🔒 현재 D.J 프라이빗 클럽 정원 마감(비공개 잠금) 상태입니다. 결원 발생 시에만 가입이 열립니다."
-            dup = conn.execute("SELECT 1 FROM users WHERE username = ? COLLATE NOCASE LIMIT 1", (username,)).fetchone()
+            dup = conn.execute(
+                "SELECT 1 FROM users WHERE username = ? COLLATE NOCASE LIMIT 1",
+                (username,),
+            ).fetchone()
             if dup:
                 return False, "이미 사용 중인 아이디입니다."
             password_hash, salt = hash_password(password)
@@ -830,6 +1026,7 @@ def change_own_password(
         return False, "현재 비밀번호와 다른 새 비밀번호를 입력해주세요."
 
     with _connect() as conn:
+        _begin_immediate_if_needed(conn)
         row = conn.execute(
             "SELECT id, username, status, password_hash, password_salt FROM users WHERE id=?",
             (int(user_id),),
@@ -860,6 +1057,7 @@ def admin_reset_user_password(
     issued_password = supplied or ("DJ-" + secrets.token_hex(4).upper())
 
     with _connect() as conn:
+        _begin_immediate_if_needed(conn)
         actor = conn.execute("SELECT role, status FROM users WHERE id=?", (int(actor_id),)).fetchone()
         if not actor or actor["status"] != "active" or normalize_role(actor["role"]) != ROLE_ADMIN:
             return False, "관리자만 비밀번호를 초기화할 수 있습니다.", ""
@@ -903,10 +1101,12 @@ def create_login_session(user_id: int, days: Optional[int] = None) -> Optional[s
     now = now_dt.isoformat(timespec="seconds")
     expires_at = (now_dt + timedelta(days=lifetime_days)).isoformat(timespec="seconds")
     with _connect() as conn:
-        conn.execute(
-            "DELETE FROM auth_sessions WHERE expires_at<=? OR revoked_at IS NOT NULL",
-            (now,),
-        )
+        _begin_immediate_if_needed(conn)
+        conn.execute("DELETE FROM auth_sessions WHERE revoked_at IS NOT NULL")
+        for s_row in conn.execute("SELECT token_hash, expires_at FROM auth_sessions").fetchall():
+            exp_dt = _parse_utc_datetime(s_row["expires_at"])
+            if exp_dt is not None and exp_dt <= now_dt:
+                conn.execute("DELETE FROM auth_sessions WHERE token_hash=?", (s_row["token_hash"],))
         user = conn.execute(
             "SELECT id FROM users WHERE id=? AND status='active'", (int(user_id),)
         ).fetchone()
@@ -935,27 +1135,23 @@ def authenticate_session(token: str) -> Optional[Dict[str, Any]]:
         row = conn.execute(
             """
             SELECT u.id, u.username, u.display_name, u.role, u.status, u.supporter_expires_at,
-                   s.last_seen_at
+                   s.expires_at, s.last_seen_at
             FROM auth_sessions s
             JOIN users u ON u.id = s.user_id
-            WHERE s.token_hash = ? AND s.revoked_at IS NULL
-              AND s.expires_at > ? AND u.status = 'active'
+            WHERE s.token_hash = ? AND s.revoked_at IS NULL AND u.status = 'active'
             """,
-            (tok_hash, now),
+            (tok_hash,),
         ).fetchone()
         if not row:
             return None
+        sess_exp_dt = _parse_utc_datetime(row["expires_at"])
+        if sess_exp_dt is not None and sess_exp_dt <= now_dt:
+            return None
+
         should_touch = True
-        raw_seen = str(row["last_seen_at"] or "").strip()
-        if raw_seen:
-            try:
-                seen_dt = datetime.fromisoformat(raw_seen.replace("Z", "+00:00"))
-                if seen_dt.tzinfo is None:
-                    seen_dt = seen_dt.replace(tzinfo=timezone.utc)
-                if (now_dt - seen_dt).total_seconds() < 900.0:
-                    should_touch = False
-            except ValueError:
-                pass
+        seen_dt = _parse_utc_datetime(row["last_seen_at"])
+        if seen_dt is not None and (now_dt - seen_dt).total_seconds() < 900.0:
+            should_touch = False
         if should_touch:
             conn.execute(
                 "UPDATE auth_sessions SET last_seen_at=? WHERE token_hash=?",
@@ -1037,6 +1233,7 @@ def bootstrap_admin(
         return False, "관리자 인증키가 일치하지 않습니다."
 
     with _connect() as conn:
+        _begin_immediate_if_needed(conn)
         _expire_supporter_memberships(conn, force=True)
         user = conn.execute(
             "SELECT id, username, status, role FROM users WHERE id=?", (int(user_id),)
@@ -1059,27 +1256,35 @@ def bootstrap_admin(
 
 
 def set_user_role(
-    actor_id: int, username: str, role: str, days: Optional[int] = None
+    actor_id: int,
+    username: str,
+    role: str,
+    days: Optional[int] = None,
+    *,
+    stack_existing: bool = False,
 ) -> Tuple[bool, str]:
+    """Admin manual role assignment: grants exact `days` from now by default (`stack_existing=False`) so adjustments never over-stack."""
     norm_role = normalize_role(role)
     if norm_role not in VALID_ROLES:
         return False, "지원하지 않는 등급입니다."
     grant_days = max(1, min(int(days if days is not None else SUPPORTER_ACCESS_DAYS), 3650))
 
     with _connect() as conn:
-        actor = conn.execute("SELECT role FROM users WHERE id=?", (int(actor_id),)).fetchone()
-        if not actor or normalize_role(actor["role"]) != ROLE_ADMIN:
+        _begin_immediate_if_needed(conn)
+        _expire_supporter_memberships(conn, force=True)
+        actor = conn.execute("SELECT role, status FROM users WHERE id=?", (int(actor_id),)).fetchone()
+        if not actor or actor["status"] != "active" or normalize_role(actor["role"]) != ROLE_ADMIN:
             return False, "관리자만 등급을 변경할 수 있습니다."
         target = conn.execute(
-            "SELECT id, role, status, supporter_expires_at FROM users WHERE username=? COLLATE NOCASE",
+            "SELECT id, username, role, status, supporter_expires_at FROM users WHERE username=? COLLATE NOCASE",
             (username.strip(),),
         ).fetchone()
         if not target:
             return False, "해당 회원을 찾지 못했습니다."
         target_role = normalize_role(target["role"])
-        if target_role == ROLE_ADMIN and norm_role != ROLE_ADMIN:
+        if target_role == ROLE_ADMIN and target["status"] == "active" and norm_role != ROLE_ADMIN:
             active_admins = conn.execute(
-                "SELECT COUNT(*) FROM users WHERE role=? AND status='active'",
+                "SELECT COUNT(*) FROM users WHERE LOWER(TRIM(role))=? AND status='active'",
                 (ROLE_ADMIN,),
             ).fetchone()[0]
             if int(active_admins) <= 1:
@@ -1087,7 +1292,12 @@ def set_user_role(
 
         expires_at = None
         if norm_role in {ROLE_PAID, ROLE_TIER3, ROLE_PREMIUM}:
-            started_at, expires_at = _supporter_expiry(target["supporter_expires_at"], days=grant_days)
+            should_stack = bool(stack_existing and target_role == norm_role)
+            started_at, expires_at = _supporter_expiry(
+                target["supporter_expires_at"],
+                days=grant_days,
+                stack_existing=should_stack,
+            )
             conn.execute(
                 "UPDATE users SET role=?, supporter_started_at=?, supporter_expires_at=? WHERE id=?",
                 (norm_role, started_at, expires_at, target["id"]),
@@ -1099,32 +1309,38 @@ def set_user_role(
             )
         conn.execute(
             "INSERT INTO audit_log(actor_id, action, target, created_at) VALUES(?, ?, ?, ?)",
-            (int(actor_id), "set_role", f"{username}:{norm_role}:{grant_days}d:{expires_at or '-'}", utc_now()),
+            (
+                int(actor_id),
+                "set_role",
+                f"{target['username']}:{norm_role}:{grant_days}d:{expires_at or '-'}",
+                utc_now(),
+            ),
         )
 
     role_label = ROLE_LABELS.get(norm_role, norm_role)
     if norm_role in {ROLE_PAID, ROLE_TIER3, ROLE_PREMIUM} and expires_at:
         expiry_kst = datetime.fromisoformat(expires_at).astimezone(KST)
-        return True, f"{username} 회원에게 {role_label} 권한 {grant_days}일을 적용했습니다. 만료: {expiry_kst:%Y-%m-%d %H:%M}"
-    return True, f"{username} 회원의 등급을 {role_label}(으)로 변경했습니다."
+        return True, f"{target['username']} 회원에게 {role_label} 권한 {grant_days}일을 적용했습니다. 만료: {expiry_kst:%Y-%m-%d %H:%M}"
+    return True, f"{target['username']} 회원의 등급을 {role_label}(으)로 변경했습니다."
 
 
 def set_user_status(actor_id: int, username: str, status: str) -> Tuple[bool, str]:
     if status not in {"active", "suspended"}:
         return False, "지원하지 않는 상태입니다."
     with _connect() as conn:
-        actor = conn.execute("SELECT role FROM users WHERE id=?", (int(actor_id),)).fetchone()
-        if not actor or normalize_role(actor["role"]) != ROLE_ADMIN:
+        _begin_immediate_if_needed(conn)
+        actor = conn.execute("SELECT role, status FROM users WHERE id=?", (int(actor_id),)).fetchone()
+        if not actor or actor["status"] != "active" or normalize_role(actor["role"]) != ROLE_ADMIN:
             return False, "관리자만 계정 상태를 변경할 수 있습니다."
         target = conn.execute(
-            "SELECT id, role, status FROM users WHERE username=? COLLATE NOCASE",
+            "SELECT id, username, role, status FROM users WHERE username=? COLLATE NOCASE",
             (username.strip(),),
         ).fetchone()
         if not target:
             return False, "해당 회원을 찾지 못했습니다."
         if normalize_role(target["role"]) == ROLE_ADMIN and target["status"] == "active" and status == "suspended":
             active_admins = conn.execute(
-                "SELECT COUNT(*) FROM users WHERE role=? AND status='active'",
+                "SELECT COUNT(*) FROM users WHERE LOWER(TRIM(role))=? AND status='active'",
                 (ROLE_ADMIN,),
             ).fetchone()[0]
             if int(active_admins) <= 1:
@@ -1138,9 +1354,9 @@ def set_user_status(actor_id: int, username: str, status: str) -> Tuple[bool, st
             )
         conn.execute(
             "INSERT INTO audit_log(actor_id, action, target, created_at) VALUES(?, ?, ?, ?)",
-            (int(actor_id), "set_status", f"{username.strip()}:{status}", now),
+            (int(actor_id), "set_status", f"{target['username']}:{status}", now),
         )
-    return True, f"{username} 회원의 상태를 변경했습니다."
+    return True, f"{target['username']} 회원의 상태를 변경했습니다."
 
 
 # ---------------------------------------------------------------------------
@@ -1158,6 +1374,17 @@ def _detect_post_image_mime(image_bytes: bytes) -> Optional[str]:
     if len(image_bytes) >= 12 and image_bytes[:4] == b"RIFF" and image_bytes[8:12] == b"WEBP":
         return "image/webp"
     return None
+
+
+def _normalize_notice_date_str(raw_date: Optional[str]) -> Optional[str]:
+    s = str(raw_date or "").strip()
+    if not s:
+        return None
+    m_d = re.fullmatch(r"(\d{4})[.\-/](\d{1,2})[.\-/](\d{1,2})", s)
+    if not m_d:
+        raise ValueError("invalid notice date")
+    dt_obj = datetime(int(m_d.group(1)), int(m_d.group(2)), int(m_d.group(3))).date()
+    return dt_obj.isoformat()
 
 
 def create_post(
@@ -1289,8 +1516,6 @@ def create_notice(
     title = title.strip()
     body = body.strip()
     notice_link = notice_link.strip()
-    notice_start_at = (notice_start_at or kst_today()).strip()
-    notice_end_at = (notice_end_at or "").strip() or None
     if len(title) < 2 or len(title) > 80:
         return False, "제목은 2~80자로 입력해주세요."
     if len(body) < 5 or len(body) > 5000:
@@ -1300,10 +1525,12 @@ def create_notice(
     if notice_audience not in NOTICE_AUDIENCES:
         return False, "공지 공개 대상을 확인해주세요."
     try:
-        start_date = datetime.strptime(notice_start_at, "%Y-%m-%d").date()
-        end_date = datetime.strptime(notice_end_at, "%Y-%m-%d").date() if notice_end_at else None
+        norm_start = _normalize_notice_date_str(notice_start_at or kst_today()) or kst_today()
+        norm_end = _normalize_notice_date_str(notice_end_at)
+        start_date = datetime.strptime(norm_start, "%Y-%m-%d").date()
+        end_date = datetime.strptime(norm_end, "%Y-%m-%d").date() if norm_end else None
     except ValueError:
-        return False, "공지 날짜를 확인해주세요."
+        return False, "공지 날짜를 YYYY-MM-DD 형식으로 확인해주세요."
     if end_date and end_date < start_date:
         return False, "종료일은 시작일보다 빠를 수 없습니다."
     if not _valid_notice_link(notice_link):
@@ -1335,7 +1562,7 @@ def create_notice(
             """,
             (
                 int(actor_id), title, body, notice_mode, notice_audience,
-                notice_start_at, notice_end_at, notice_link or None,
+                norm_start, norm_end, notice_link or None,
                 stored_mime, stored_image, now, now,
             ),
         )
@@ -1353,7 +1580,10 @@ def list_active_notices(
     today: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     safe_limit = max(1, min(int(limit), 100))
-    current_day = (today or kst_today()).strip()
+    try:
+        current_day = _normalize_notice_date_str(today) or kst_today()
+    except ValueError:
+        current_day = kst_today()
     if notice_mode is not None and notice_mode not in NOTICE_MODES:
         return []
     norm_role = normalize_role(role)
@@ -1365,7 +1595,7 @@ def list_active_notices(
             ROLE_GUEST: ("all", "guest"),
             ROLE_FREE: ("all", "free", "member"),
             ROLE_PAID: ("all", "paid"),
-            ROLE_TIER3: ("all", "paid", "tier3"),
+            ROLE_TIER3: ("all", "tier3"),
             ROLE_PREMIUM: ("all", "premium", "supporter"),
         }
         allowed_audiences = allowed_map.get(norm_role, ("all",))
@@ -1443,8 +1673,8 @@ def set_post_visibility(actor_id: int, post_id: int, visible: bool) -> Tuple[boo
 
 def set_notice_visibility(actor_id: int, post_id: int, visible: bool) -> Tuple[bool, str]:
     with _connect() as conn:
-        actor = conn.execute("SELECT role FROM users WHERE id=?", (int(actor_id),)).fetchone()
-        if not actor or normalize_role(actor["role"]) != ROLE_ADMIN:
+        actor = conn.execute("SELECT role, status FROM users WHERE id=?", (int(actor_id),)).fetchone()
+        if not actor or actor["status"] != "active" or normalize_role(actor["role"]) != ROLE_ADMIN:
             return False, "관리자만 공지 상태를 변경할 수 있습니다."
         notice = conn.execute(
             "SELECT id, status FROM posts WHERE id=? AND category='notice'", (int(post_id),)
@@ -1463,13 +1693,18 @@ def set_notice_visibility(actor_id: int, post_id: int, visible: bool) -> Tuple[b
 
 def delete_post(actor_id: int, post_id: int) -> Tuple[bool, str]:
     with _connect() as conn:
-        actor = conn.execute("SELECT role FROM users WHERE id=?", (int(actor_id),)).fetchone()
-        post = conn.execute("SELECT author_id FROM posts WHERE id=?", (int(post_id),)).fetchone()
-        if not actor or not post:
+        actor = conn.execute("SELECT role, status FROM users WHERE id=?", (int(actor_id),)).fetchone()
+        post = conn.execute("SELECT author_id, category, status FROM posts WHERE id=?", (int(post_id),)).fetchone()
+        if not actor or actor["status"] != "active" or not post or post["status"] == "deleted":
             return False, "게시글을 찾지 못했습니다."
         if normalize_role(actor["role"]) != ROLE_ADMIN and int(post["author_id"]) != int(actor_id):
             return False, "삭제 권한이 없습니다."
-        conn.execute("UPDATE posts SET status='deleted', updated_at=? WHERE id=?", (utc_now(), int(post_id)))
+        now = utc_now()
+        conn.execute("UPDATE posts SET status='deleted', updated_at=? WHERE id=?", (now, int(post_id)))
+        conn.execute(
+            "INSERT INTO audit_log(actor_id, action, target, created_at) VALUES(?, ?, ?, ?)",
+            (int(actor_id), "delete_post", f"{post_id}:{post['category']}", now),
+        )
     return True, "게시글을 삭제했습니다."
 
 
@@ -1492,6 +1727,7 @@ def request_supporter(
     safe_days = max(1, min(int(requested_days or 30), 3650))
 
     with _connect() as conn:
+        _begin_immediate_if_needed(conn)
         _expire_supporter_memberships(conn, force=True)
         user = conn.execute("SELECT role, status FROM users WHERE id=?", (int(user_id),)).fetchone()
         if not user or user["status"] != "active":
@@ -1499,7 +1735,7 @@ def request_supporter(
         if normalize_role(user["role"]) == ROLE_ADMIN:
             return False, "관리자 계정은 별도 전환 요청이 필요하지 않습니다."
         existing = conn.execute(
-            "SELECT id FROM support_requests WHERE user_id=? AND status='pending'",
+            "SELECT id FROM support_requests WHERE user_id=? AND status='pending' LIMIT 1",
             (int(user_id),),
         ).fetchone()
         if existing:
@@ -1544,9 +1780,11 @@ def review_support_request(
     grant_role: Optional[str] = None,
     days: Optional[int] = None,
 ) -> Tuple[bool, str]:
+    """Approve or reject membership requests: stacks remaining days ONLY on same-tier renewal; resets cleanly on tier change."""
     if decision not in {"approved", "rejected"}:
         return False, "지원하지 않는 처리 방식입니다."
     with _connect() as conn:
+        _begin_immediate_if_needed(conn)
         _expire_supporter_memberships(conn, force=True)
         actor = conn.execute("SELECT role, status FROM users WHERE id=?", (int(actor_id),)).fetchone()
         if not actor or normalize_role(actor["role"]) != ROLE_ADMIN or actor["status"] != "active":
@@ -1578,9 +1816,13 @@ def review_support_request(
             (decision, now, int(actor_id), int(request_id)),
         )
         supporter_expires_at = None
-        if decision == "approved" and normalize_role(req["role"]) != ROLE_ADMIN:
+        current_user_role = normalize_role(req["role"])
+        if decision == "approved" and current_user_role != ROLE_ADMIN:
+            is_same_tier_extension = bool(current_user_role == chosen_role)
             supporter_started_at, supporter_expires_at = _supporter_expiry(
-                req["supporter_expires_at"], days=chosen_days
+                req["supporter_expires_at"],
+                days=chosen_days,
+                stack_existing=is_same_tier_extension,
             )
             conn.execute(
                 "UPDATE users SET role=?, supporter_started_at=?, supporter_expires_at=? WHERE id=?",
@@ -1588,7 +1830,12 @@ def review_support_request(
             )
         conn.execute(
             "INSERT INTO audit_log(actor_id, action, target, created_at) VALUES(?, ?, ?, ?)",
-            (int(actor_id), f"support_request_{decision}", f"{request_id}:{chosen_role}:{chosen_days}d:{supporter_expires_at or '-'}", now),
+            (
+                int(actor_id),
+                f"support_request_{decision}",
+                f"{request_id}:{chosen_role}:{chosen_days}d:{supporter_expires_at or '-'}",
+                now,
+            ),
         )
 
     role_label = ROLE_LABELS.get(chosen_role, "2차 유료회원 (2.9만)")
@@ -1615,6 +1862,7 @@ def get_club_quota_status() -> Dict[str, Any]:
 
 def set_club_quota_settings(max_members: int = 500, signup_locked: bool = False) -> Tuple[bool, str]:
     with _connect() as conn:
+        _begin_immediate_if_needed(conn)
         conn.execute(
             "INSERT OR REPLACE INTO club_settings (key, val) VALUES ('max_members', ?)",
             (str(max(1, int(max_members))),),
@@ -1663,16 +1911,27 @@ def list_member_inquiries(username: Optional[str] = None) -> List[Dict[str, Any]
 
 def reply_member_inquiry(inquiry_id: int, reply_text: str) -> Tuple[bool, str]:
     rep = str(reply_text or "").strip()
-    if not rep:
-        return False, "답변을 입력해 주세요."
-    now_s = datetime.now(KST).strftime("%Y-%m-%d %H:%M")
     with _connect() as conn:
-        cur = conn.execute(
+        _begin_immediate_if_needed(conn)
+        existing = conn.execute(
+            "SELECT id, status FROM member_inquiries WHERE id=?",
+            (int(inquiry_id),),
+        ).fetchone()
+        if not existing:
+            return False, "해당 문의 내역을 찾지 못했습니다."
+        if not rep:
+            if existing["status"] == "answered":
+                conn.execute(
+                    "UPDATE member_inquiries SET admin_reply='', status='pending', replied_at='' WHERE id=?",
+                    (int(inquiry_id),),
+                )
+                return True, f"문의 #{inquiry_id} 답변을 초기화하고 미답변 상태로 전환했습니다."
+            return False, "답변을 입력해 주세요."
+        now_s = datetime.now(KST).strftime("%Y-%m-%d %H:%M")
+        conn.execute(
             "UPDATE member_inquiries SET admin_reply=?, status='answered', replied_at=? WHERE id=?",
             (rep[:1500], now_s, int(inquiry_id)),
         )
-        if cur.rowcount == 0:
-            return False, "해당 문의 내역을 찾지 못했습니다."
     return True, f"문의 #{inquiry_id} 답변 완료"
 
 
@@ -1694,6 +1953,7 @@ def set_admin_user_note(username: str, memo: str) -> Tuple[bool, str]:
     target_u = str(username).strip()
     clean_memo = str(memo or "").strip()[:400]
     with _connect() as conn:
+        _begin_immediate_if_needed(conn)
         u_row = conn.execute(
             "SELECT username FROM users WHERE username=? COLLATE NOCASE",
             (target_u,),
