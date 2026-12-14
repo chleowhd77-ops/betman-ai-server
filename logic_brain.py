@@ -2,8 +2,8 @@
 """D.J SPORTS ANALYTICS — Complete Full-Dossier Pure Football Causal Engine (`logic_brain.py`).
 
 Fully Drop-in Compatible with `collector.py`, `stats_extractor.py`, `market_collector.py`, and `app.py`:
-- Exports `ENGINE_VERSION` (`DJ_PURE_CAUSAL_V52`) and `analyze_full_round(...)` with exact schema parity.
-- Consumes 100-pct of collected match dossier (28), team profile (206), H2H (26), environment (5), overseas market (26),
+- Exports `ENGINE_VERSION` (`DJ_PURE_CAUSAL_V53`) and `analyze_full_round(...)` with exact schema parity.
+- Consumes 100-pct of collected match dossier (28), team profile (244), H2H (26), environment (5), overseas market (26),
   and Betman board items in active causal decision logic — ZERO read-and-discarded dead variables.
 - ZERO Betman/Overseas odds interference in pure expected score (`hg:ag`) derivation (Stages 1~3),
   ZERO post-facto score alteration, ZERO percentage/ratio blends, ZERO `EV = prob * odds`,
@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from market_collector import analyze_betman_board, build_offered_options, parse_kst_timestamp
 
-ENGINE_VERSION: str = "DJ_PURE_CAUSAL_V52"
+ENGINE_VERSION: str = "DJ_PURE_CAUSAL_V53"
 _PCT_CHAR: str = chr(37)
 
 
@@ -115,7 +115,7 @@ def _count_from_rate(rate_val: Optional[float], sample_n: int) -> int:
 # 2. Complete Full-Dossier Team & Overseas Contextual Evidence Readers (Stage 1)
 # ---------------------------------------------------------------------------
 def _interpret_team_evidence(side: str, team_ko: str, raw_prof: Dict[str, Any]) -> Dict[str, Any]:
-    """Read and contextualize all 206/206 keys of `stats_extractor.build_team_deep_profile()`.
+    """Read and contextualize all 244/244 keys of `stats_extractor.build_team_deep_profile()`.
 
     Key Causal Principles (ZERO arbitrary blind cutoffs, ZERO percentage blends):
     1) Every raw continuous metric (season/recent/venue goals, 1st/2nd-half splits, shot/box/xG quality,
@@ -135,8 +135,77 @@ def _interpret_team_evidence(side: str, team_ko: str, raw_prof: Dict[str, Any]) 
     display_team = team_ko if team_ko else (raw_name or "팀")
     identity_resolved = bool(team_id > 0 or raw_name)
 
-    tier = _fn(p.get("tier"), 0.55)
+    raw_name_tier = _fn(p.get("tier"), 0.55)
     comp_cat = str(p.get("comp_category") or "DOMESTIC_LEAGUE").upper()
+
+    # Empirical Multi-Season Team Caliber (eliminates fallen big-club name-value illusion like Tottenham 17th -> 12th)
+    prev_season_rank = _i(p.get("prev_season_rank"), 0)
+    prev_season_tot = _i(p.get("prev_season_total_teams"), 20)
+    prev_season_ppg = _f(p.get("prev_season_ppg"))
+    prev_season_gd_pg = _f(p.get("prev_season_gd_pg"))
+    has_prev_season_table = bool(prev_season_rank > 0 and prev_season_tot >= 8)
+
+    cur_rank_pre = _i(p.get("rank"), 0)
+    cur_tot_pre = _i(p.get("total_teams"), 20)
+    cur_pts_pre = _i(p.get("points"), 0)
+    cur_pl_pre = _i(p.get("table_played") or p.get("season_played"), 0)
+    cur_ppg_pre = (cur_pts_pre / cur_pl_pre) if cur_pl_pre >= 4 else None
+
+    opp_t10_pre = _f(p.get("opp_tier_avg10")) or _f(p.get("opp_tier_avg5"))
+    league_env_tier = opp_t10_pre if (opp_t10_pre is not None and abs(opp_t10_pre - raw_name_tier) <= 0.14) else min(raw_name_tier, 0.91)
+
+    prev_fallen_mid_low = bool(
+        has_prev_season_table
+        and (
+            prev_season_rank > (prev_season_tot // 2)
+            or (prev_season_ppg is not None and prev_season_ppg <= 1.38)
+            or (prev_season_gd_pg is not None and prev_season_gd_pg < 0.0)
+        )
+    )
+    cur_fallen_mid_low = bool(
+        cur_rank_pre > 0
+        and cur_tot_pre >= 8
+        and cur_pl_pre >= 6
+        and (
+            cur_rank_pre >= (cur_tot_pre // 2)
+            or (cur_ppg_pre is not None and cur_ppg_pre <= 1.50)
+        )
+    )
+    prev_elite_top = bool(
+        has_prev_season_table
+        and (
+            prev_season_rank <= max(4, prev_season_tot // 5)
+            or (prev_season_ppg is not None and prev_season_ppg >= 1.90)
+        )
+    )
+    cur_elite_top = bool(
+        cur_rank_pre > 0
+        and cur_tot_pre >= 8
+        and cur_pl_pre >= 6
+        and (
+            cur_rank_pre <= max(4, cur_tot_pre // 5)
+            or (cur_ppg_pre is not None and cur_ppg_pre >= 1.95)
+        )
+    )
+    fallen_name_bubble = bool(
+        raw_name_tier >= 0.91
+        and (
+            (prev_fallen_mid_low and (cur_fallen_mid_low or cur_pl_pre < 6))
+            or (not has_prev_season_table and cur_fallen_mid_low and (cur_ppg_pre or 2.0) <= 1.35)
+        )
+    )
+    surging_challenger_class = bool(
+        raw_name_tier <= 0.90
+        and ((prev_elite_top and cur_elite_top) or (cur_elite_top and cur_pl_pre >= 10 and (cur_ppg_pre or 0.0) >= 2.05))
+    )
+    if fallen_name_bubble:
+        # Strip legacy Big-6 / giant name inflation down to actual mid/lower-table league performance!
+        perf_drop = 0.06 if (prev_season_rank >= max(14, (prev_season_tot * 3) // 4) or (cur_rank_pre >= max(14, (cur_tot_pre * 3) // 4))) else 0.045
+        tier = round(max(0.72, min(raw_name_tier - perf_drop, league_env_tier)), 3)
+    elif surging_challenger_class:
+        tier = round(min(1.02, max(raw_name_tier + 0.035, league_env_tier + 0.03)), 3)
+    else:
+        tier = raw_name_tier
     last_comp_cat = str(p.get("last_match_comp_category") or comp_cat).upper()
     matches_n = _i(p.get("matches_collected"), 0)
     stat_n = _i(p.get("stat_matches_collected"), 0)
@@ -303,7 +372,7 @@ def _interpret_team_evidence(side: str, team_ko: str, raw_prof: Dict[str, Any]) 
         and not tough_match_shield_proven
     )
 
-    # 3) 1st-Half vs 2nd-Half Match Timing Dynamics (`score.halftime` vs `fulltime`)
+    # 3) 1st-Half vs 2nd-Half & 15-Minute Timing Dynamics (`score.halftime` + `/teams/statistics` + `half=true` SOT/xG)
     ht_n = _i(p.get("ht_matches"), 0)
     fh_gf = _f(p.get("first_half_gf_pg"))
     fh_ga = _f(p.get("first_half_ga_pg"))
@@ -313,27 +382,96 @@ def _interpret_team_evidence(side: str, team_ko: str, raw_prof: Dict[str, Any]) 
     sh_surge_cnt = _i(p.get("second_half_surge_cnt"), 0)
     sh_collapse_cnt = _i(p.get("second_half_collapse_cnt"), 0)
 
+    early_15_gf_share = _f(p.get("early_15_gf_share"))
+    early_15_ga_share = _f(p.get("early_15_ga_share"))
+    late_76_gf_share = _f(p.get("late_76_gf_share"))
+    late_76_ga_share = _f(p.get("late_76_ga_share"))
+    season_sh_gf_share = _f(p.get("season_sh_gf_share"))
+    season_sh_ga_share = _f(p.get("season_sh_ga_share"))
+    season_main_formation = str(p.get("season_main_formation") or "").strip()
+    season_pen_scored = _i(p.get("season_penalties_scored"), 0)
+    season_pen_missed = _i(p.get("season_penalties_missed"), 0)
+
+    half_stat_n = _i(p.get("half_stat_matches"), 0)
+    fh_sot_for = _f(p.get("fh_sot_for_pg"))
+    sh_sot_for = _f(p.get("sh_sot_for_pg"))
+    fh_sot_against = _f(p.get("fh_sot_against_pg"))
+    sh_sot_against = _f(p.get("sh_sot_against_pg"))
+    fh_xg_for = _f(p.get("fh_xg_for_pg"))
+    sh_xg_for = _f(p.get("sh_xg_for_pg"))
+    fh_xg_against = _f(p.get("fh_xg_against_pg"))
+    sh_xg_against = _f(p.get("sh_xg_against_pg"))
+
     first_half_total_pg = round(fh_gf + fh_ga, 2) if (fh_gf is not None and fh_ga is not None) else None
     second_half_total_pg = round(sh_gf + sh_ga, 2) if (sh_gf is not None and sh_ga is not None) else None
 
+    early_blitz_habit = bool(
+        (early_15_gf_share is not None and early_15_gf_share >= 0.24 and (fh_gf is None or fh_gf >= 0.65))
+        or (half_stat_n >= 3 and fh_xg_for is not None and fh_xg_for >= 0.85 and (fh_sot_for or 0.0) >= 2.5)
+    )
+    early_concede_fragile = bool(
+        (early_15_ga_share is not None and early_15_ga_share >= 0.25 and (fh_ga is None or fh_ga >= 0.65))
+        or (half_stat_n >= 3 and fh_xg_against is not None and fh_xg_against >= 0.88)
+    )
+    second_half_shot_surge = bool(
+        half_stat_n >= 3
+        and (
+            (sh_xg_for is not None and fh_xg_for is not None and sh_xg_for >= 0.85 and (sh_xg_for - fh_xg_for) >= 0.25 and (sh_xg_against is None or sh_xg_for > sh_xg_against))
+            or (sh_sot_for is not None and fh_sot_for is not None and sh_sot_for >= 2.6 and (sh_sot_for - fh_sot_for) >= 0.8 and (sh_sot_against is None or sh_sot_for > sh_sot_against))
+        )
+    )
+    second_half_shot_leak = bool(
+        half_stat_n >= 3
+        and (
+            (sh_xg_against is not None and fh_xg_against is not None and sh_xg_against >= 0.90 and (sh_xg_against - fh_xg_against) >= 0.28)
+            or (sh_sot_against is not None and fh_sot_against is not None and sh_sot_against >= 2.8 and (sh_sot_against - fh_sot_against) >= 0.9)
+        )
+    )
+
     first_half_lock_habit = bool(
-        ht_n >= 4
-        and (ht_cs_rate is not None and ht_cs_rate >= 0.65)
-        and (fh_ga is not None and fh_ga <= 0.38)
+        (
+            ht_n >= 4
+            and (ht_cs_rate is not None and ht_cs_rate >= 0.65)
+            and (fh_ga is not None and fh_ga <= 0.38)
+        )
+        or (
+            half_stat_n >= 3
+            and (fh_sot_against is not None and fh_sot_against <= 1.35)
+            and (fh_xg_against is None or fh_xg_against <= 0.45)
+            and (fh_ga is None or fh_ga <= 0.40)
+        )
     )
     second_half_finisher = bool(
-        ht_n >= 4
-        and (
-            sh_surge_cnt * 2 >= ht_n
-            or (sh_gf is not None and fh_gf is not None and sh_ga is not None and sh_gf >= 0.95 and sh_gf > fh_gf and sh_gf > sh_ga)
+        (
+            ht_n >= 4
+            and (
+                sh_surge_cnt * 2 >= ht_n
+                or (sh_gf is not None and fh_gf is not None and sh_ga is not None and sh_gf >= 0.95 and sh_gf > fh_gf and sh_gf > sh_ga)
+            )
         )
+        or (
+            late_76_gf_share is not None
+            and late_76_gf_share >= 0.30
+            and (season_sh_gf_share is None or season_sh_gf_share >= 0.58)
+            and (sh_gf is not None and sh_ga is not None and sh_gf > sh_ga)
+        )
+        or (second_half_shot_surge and (sh_gf is None or sh_gf >= 0.75))
     )
     second_half_collapse_fragile = bool(
-        ht_n >= 4
-        and (
-            sh_collapse_cnt >= 2
-            or (sh_ga is not None and fh_ga is not None and sh_ga >= 1.05 and (sh_ga - fh_ga) >= 0.40)
+        (
+            ht_n >= 4
+            and (
+                sh_collapse_cnt >= 2
+                or (sh_ga is not None and fh_ga is not None and sh_ga >= 1.05 and (sh_ga - fh_ga) >= 0.40)
+            )
         )
+        or (
+            late_76_ga_share is not None
+            and late_76_ga_share >= 0.32
+            and (season_sh_ga_share is None or season_sh_ga_share >= 0.60)
+            and (ga_recent >= 1.25 or second_half_shot_leak)
+        )
+        or (second_half_shot_leak and ga_recent >= 1.35)
     )
 
     # 4) Short-Term vs Season Trajectory States
@@ -364,8 +502,12 @@ def _interpret_team_evidence(side: str, team_ko: str, raw_prof: Dict[str, Any]) 
         )
     )
     sustained_season_class = bool(
-        (matches_n >= 6 and ppg10 >= 1.85 and gf10 is not None and ga10 is not None and (gf10 - ga10) >= 0.60)
-        or (season_played >= 10 and season_gf_pg is not None and season_ga_pg is not None and (season_gf_pg - season_ga_pg) >= 0.65)
+        not fallen_name_bubble
+        and (
+            (matches_n >= 6 and ppg10 >= 1.85 and gf10 is not None and ga10 is not None and (gf10 - ga10) >= 0.60)
+            or (season_played >= 10 and season_gf_pg is not None and season_ga_pg is not None and (season_gf_pg - season_ga_pg) >= 0.65)
+            or (prev_elite_top and cur_elite_top)
+        )
     )
 
     # 5) Bilateral & Venue-Specific Shooting, xG/xGA, Discipline & Offside Metrics
@@ -410,6 +552,14 @@ def _interpret_team_evidence(side: str, team_ko: str, raw_prof: Dict[str, Any]) 
         and ((gf3 is not None and gf3 <= 0.80) or gf_recent <= 0.90 or ("→0.0" in raw_shift_note))
         and (xg_for is None or xg_for < 1.35)
     )
+    # Defensive/midfield-anchor formation shift that slowed live scoring to ~1.0 goal/match & low SOT (`<= 3.8`), e.g. Brisbane `3-5-2 -> 3-1-4-2 (득점 1.7 -> 1.0)`
+    tactical_scoring_slowed = bool(
+        raw_fm_changed
+        and not tactical_attack_collapsed
+        and raw_shift_gf_d <= -0.45
+        and ((gf3 is not None and gf3 <= 1.25) or gf_recent <= 1.25)
+        and (sot_for is None or sot_for <= 3.85)
+    )
     recent_3_venue_slump = bool(
         not gauntlet_depressed_stats
         and gf3 is not None
@@ -424,6 +574,8 @@ def _interpret_team_evidence(side: str, team_ko: str, raw_prof: Dict[str, Any]) 
     raw_goal_att = v_gf_eff if has_venue_sample else gf_recent
     if tactical_attack_collapsed:
         blended_goal_att = min(raw_goal_att, gf_recent, gf3 if gf3 is not None else gf_recent)
+    elif tactical_scoring_slowed:
+        blended_goal_att = min(raw_goal_att, max(0.95, gf3 if gf3 is not None else gf_recent))
     elif use_season_domestic_venue and season_venue_gf is not None:
         blended_goal_att = float(season_venue_gf)
     elif (recent_attack_drought_3 or recent_3_venue_slump) and gf_recent < raw_goal_att:
@@ -682,8 +834,8 @@ def _interpret_team_evidence(side: str, team_ko: str, raw_prof: Dict[str, Any]) 
     sot_net_diff = round(pitch_sot_for - pitch_sot_against, 2) if (pitch_sot_for is not None and pitch_sot_against is not None) else None
     box_net_diff = round(pitch_inside_for - inside_against, 2) if (pitch_inside_for is not None and inside_against is not None) else None
 
-    # 7) Primary vs Recent Formation Shift Decoding
-    primary_formation = str(p.get("primary_formation") or "").strip()
+    # 7) Primary vs Recent Formation Shift Decoding (anchored with `/teams/statistics` season_main_formation)
+    primary_formation = str(p.get("primary_formation") or season_main_formation or "").strip()
     recent_formation = str(p.get("recent_formation") or primary_formation or "").strip()
     backline_type = str(p.get("backline_type") or "").strip()
     tactical_style = str(p.get("tactical_style") or "일반운영형")
@@ -702,10 +854,16 @@ def _interpret_team_evidence(side: str, team_ko: str, raw_prof: Dict[str, Any]) 
 
     shifted_to_defensive_shell = bool(
         formation_changed
-        and primary_formation
-        and recent_formation
-        and prim_shape["is_high_line_shape"]
-        and (is_compact_block_shape or is_back3_or_5)
+        and (
+            (primary_formation and recent_formation and prim_shape["is_high_line_shape"] and (is_compact_block_shape or is_back3_or_5))
+            or (tactical_scoring_slowed and (is_compact_block_shape or is_back3_or_5) and ga_recent <= 1.05)
+        )
+    )
+    defensive_shift_grinder = bool(
+        tactical_scoring_slowed
+        and (is_back3_or_5 or is_compact_block_shape)
+        and ga_recent <= 1.05
+        and (pitch_sot_against is None or pitch_sot_against <= 3.6)
     )
     shifted_to_attacking_line = bool(
         formation_changed
@@ -821,6 +979,53 @@ def _interpret_team_evidence(side: str, team_ko: str, raw_prof: Dict[str, Any]) 
     exp_xi_sea_goals = _i(p.get("expected_xi_season_goals"), 0)
     missing_sea_goals = _i(p.get("missing_season_goals"), 0)
 
+    # `/fixtures/players` Per-Player Ratings, Key Passes, Defensive Actions, Duels & Dribbles
+    player_stat_n = _i(p.get("player_stat_matches"), 0)
+    exp_xi_rating = _f(p.get("expected_xi_avg_rating"))
+    missing_key_rating = _f(p.get("missing_key_avg_rating"))
+    exp_xi_kp_pg = _f(p.get("expected_xi_key_passes_pg"))
+    missing_kp_pg = _f(p.get("missing_key_passes_pg"))
+    exp_xi_def_act_pg = _f(p.get("expected_xi_def_actions_pg"))
+    missing_def_act_pg = _f(p.get("missing_def_actions_pg"))
+    duel_win_rate = _f(p.get("team_duel_win_rate"))
+    dribbles_won_pg = _f(p.get("dribbles_won_pg"))
+
+    confirmed_xi = bool(p.get("confirmed_xi"))
+
+    # `/players/topassists` Playmaker & `/sidelined` Fresh-vs-Long-Term Absence Split
+    top_playmaker_name = str(p.get("top_playmaker_name") or "").strip()
+    top_playmaker_assists = _i(p.get("top_playmaker_assists"), 0)
+    top_playmaker_missing = bool(p.get("top_playmaker_missing"))
+    fresh_key_missing_cnt = _i(p.get("fresh_key_missing_count"), 0)
+    long_term_absent_cnt = _i(p.get("long_term_absent_count"), 0)
+    fresh_missing_names = [str(x).strip() for x in (p.get("fresh_missing_names") or []) if str(x).strip()]
+    long_term_missing_names = [str(x).strip() for x in (p.get("long_term_missing_names") or []) if str(x).strip()]
+
+    playmaker_creativity_drained = bool(
+        (top_playmaker_missing and top_playmaker_assists >= 4 and (exp_xi_kp_pg is None or exp_xi_kp_pg < 6.5))
+        or (missing_kp_pg is not None and exp_xi_kp_pg is not None and missing_kp_pg >= 2.8 and missing_kp_pg > exp_xi_kp_pg * 0.65)
+    )
+    defensive_ball_winners_drained = bool(
+        missing_def_act_pg is not None
+        and exp_xi_def_act_pg is not None
+        and missing_def_act_pg >= 6.5
+        and missing_def_act_pg >= exp_xi_def_act_pg * 0.40
+    )
+    high_impact_star_missing = bool(
+        missing_key_rating is not None
+        and exp_xi_rating is not None
+        and missing_key_rating >= 7.25
+        and (missing_key_rating - exp_xi_rating) >= 0.35
+        and fresh_key_missing_cnt >= 1
+    )
+    long_term_only_injury_illusion = bool(
+        not confirmed_xi
+        and inj_count >= 2
+        and fresh_key_missing_cnt == 0
+        and key_suspended_count == 0
+        and long_term_absent_cnt >= max(1, inj_count - 1)
+    )
+
     if expected_formation and not recent_formation:
         fm_shape_exp = _parse_formation_shape(expected_formation, backline_type)
         fm_display = fm_shape_exp["fm_display"] or fm_display
@@ -921,7 +1126,6 @@ def _interpret_team_evidence(side: str, team_ko: str, raw_prof: Dict[str, Any]) 
     core_11_ready = bool(p.get("core_11_ready", True))
     missing_names = [str(x).strip() for x in (p.get("missing_names") or []) if str(x).strip()]
     questionable_names = [str(x).strip() for x in (p.get("questionable_names") or []) if str(x).strip()]
-    confirmed_xi = bool(p.get("confirmed_xi"))
     rotation_count = _i(p.get("rotation_count"), 0)
     raw_lineup_diff = _i(p.get("raw_lineup_diff"), rotation_count)
     moderate_rotation = bool(p.get("moderate_rotation"))
@@ -968,25 +1172,33 @@ def _interpret_team_evidence(side: str, team_ko: str, raw_prof: Dict[str, Any]) 
     predicted_xi_weakened = bool(
         not confirmed_xi
         and predicted_xi_ready
+        and not long_term_only_injury_illusion
         and (
-            expected_missing_core_cnt >= 3
+            fresh_key_missing_cnt >= 3
+            or (expected_missing_core_cnt >= 3 and (fresh_key_missing_cnt >= 1 or long_term_absent_cnt == 0))
             or untested_backup_cnt >= 3
-            or (expected_missing_core_cnt >= 2 and (exp_xi_quest_cnt >= 2 or key_suspended_count >= 1))
+            or high_impact_star_missing
+            or (expected_missing_core_cnt >= 2 and (exp_xi_quest_cnt >= 2 or key_suspended_count >= 1 or fresh_key_missing_cnt >= 2))
         )
     )
     lineup_firepower_drained = bool(
         (missing_rec_goals >= 3 and missing_rec_goals > exp_xi_rec_goals)
-        or (missing_sea_goals >= 8 and missing_sea_goals > exp_xi_sea_goals)
+        or (not long_term_only_injury_illusion and missing_sea_goals >= 8 and missing_sea_goals > exp_xi_sea_goals)
+        or (playmaker_creativity_drained and (ace_missing or exp_xi_rec_goals <= 3))
     )
     lineup_firepower_intact = bool(
-        (exp_xi_rec_goals >= 3 and exp_xi_rec_goals >= missing_rec_goals * 2)
-        or (exp_xi_sea_goals >= 10 and exp_xi_sea_goals >= missing_sea_goals * 2)
+        not playmaker_creativity_drained
+        and (
+            (exp_xi_rec_goals >= 3 and exp_xi_rec_goals >= missing_rec_goals * 2)
+            or (exp_xi_sea_goals >= 10 and exp_xi_sea_goals >= missing_sea_goals * 2)
+        )
     )
 
-    fresh_gk_loss = bool(gk_key_missing and (confirmed_xi or eff_def_ga >= 1.25 or recent_def_collapse_3 or predicted_xi_ready))
+    fresh_gk_loss = bool(gk_key_missing and not long_term_only_injury_illusion and (confirmed_xi or eff_def_ga >= 1.25 or recent_def_collapse_3 or predicted_xi_ready))
     fresh_def_spine_loss = bool(
         (confirmed_xi and def_key_missing_cnt >= 2)
-        or (def_key_missing_cnt >= 2 and (eff_def_ga >= 1.25 or recent_def_collapse_3 or key_inj_count >= 3 or key_suspended_count >= 1))
+        or (not long_term_only_injury_illusion and def_key_missing_cnt >= 2 and (eff_def_ga >= 1.25 or recent_def_collapse_3 or key_inj_count >= 3 or key_suspended_count >= 1 or defensive_ball_winners_drained))
+        or (not long_term_only_injury_illusion and defensive_ball_winners_drained and def_key_missing_cnt >= 1)
     )
     ace_confirmed_active = bool(confirmed_xi and ace_starting and not ace_missing)
     hot_ace_active = bool(
@@ -1038,9 +1250,10 @@ def _interpret_team_evidence(side: str, team_ko: str, raw_prof: Dict[str, Any]) 
         or fresh_def_spine_loss
         or attack_severely_depleted
         or predicted_xi_weakened
-        or key_inj_count >= 2
-        or (key_inj_count >= 1 and (exp_xi_quest_cnt >= 2 or card_suspension_strain))
-        or (not predicted_best_xi_intact and (inj_count + quest_count) >= 5 and (expected_core_starters_active is None or expected_core_starters_active <= 8))
+        or high_impact_star_missing
+        or (not long_term_only_injury_illusion and (fresh_key_missing_cnt >= 2 or key_inj_count >= 2))
+        or (not long_term_only_injury_illusion and key_inj_count >= 1 and (exp_xi_quest_cnt >= 2 or card_suspension_strain))
+        or (not long_term_only_injury_illusion and not predicted_best_xi_intact and (inj_count - long_term_absent_cnt + quest_count) >= 5 and (expected_core_starters_active is None or expected_core_starters_active <= 8))
         or (not confirmed_xi and not core_11_ready)
         or card_suspension_strain
     )
@@ -1220,6 +1433,7 @@ def _interpret_team_evidence(side: str, team_ko: str, raw_prof: Dict[str, Any]) 
     explosive_firepower = bool(
         not lineup_compromised
         and not attack_severely_depleted
+        and not tactical_scoring_slowed
         and not flat_track_inflated
         and explosive_shot_backed
         and (not ace_missing or collective_box_firepower or multi_threat_scoring_depth)
@@ -1238,6 +1452,8 @@ def _interpret_team_evidence(side: str, team_ko: str, raw_prof: Dict[str, Any]) 
         or (
             not lineup_compromised
             and not attack_severely_depleted
+            and not tactical_scoring_slowed
+            and not playmaker_creativity_drained
             and dominant_shot_backed
             and (not ace_missing or collective_box_firepower or multi_threat_scoring_depth)
             and not recent_attack_drought_3
@@ -1503,12 +1719,17 @@ def _interpret_team_evidence(side: str, team_ko: str, raw_prof: Dict[str, Any]) 
         not style_open_shootout
         and not leaking_defense
         and not severe_def_collapse
-        and venue_total_goals_pg <= 2.65
-        and avg_tot_5 <= 2.65
         and (
-            (venue_total_goals_pg <= 2.45 and avg_tot_5 <= 2.55 and (xg_total_pg is None or xg_total_pg <= 2.50))
-            or (xg_total_pg is not None and xg_total_pg <= 2.32 and eff_def_ga <= 1.12)
-            or (solid_defense and (first_half_lock_habit or narrow_grinder_habit or style_low_block) and eff_attack_gf <= 1.55)
+            (
+                venue_total_goals_pg <= 2.65
+                and avg_tot_5 <= 2.65
+                and (
+                    (venue_total_goals_pg <= 2.45 and avg_tot_5 <= 2.55 and (xg_total_pg is None or xg_total_pg <= 2.50))
+                    or (xg_total_pg is not None and xg_total_pg <= 2.32 and eff_def_ga <= 1.12)
+                    or (solid_defense and (first_half_lock_habit or narrow_grinder_habit or style_low_block) and eff_attack_gf <= 1.55)
+                )
+            )
+            or (defensive_shift_grinder and avg_tot_5 <= 2.25)
         )
     )
     open_high_tempo = bool(
@@ -1626,14 +1847,24 @@ def _interpret_team_evidence(side: str, team_ko: str, raw_prof: Dict[str, Any]) 
         ev_notes.append(f"시즌{v_label} {season_venue_played}전 {season_venue_wins}승{season_venue_draws}무{season_venue_losses}패")
     elif has_recent_venue and v_matches >= 3:
         ev_notes.append(f"최근{v_label} {v_matches}전 {v_win_cnt}승{v_draw_cnt}무{v_loss_cnt}패")
+    if fallen_name_bubble and has_prev_season_table:
+        ev_notes.append(f"이름값거품제거(전시즌 {prev_season_rank}/{prev_season_tot}위·실전체급 {raw_name_tier:.2f}→{tier:.2f})")
+    elif has_prev_season_table and prev_season_ppg is not None:
+        ev_notes.append(f"전시즌 {prev_season_rank}/{prev_season_tot}위(승점 {prev_season_ppg:.2f})")
     if not confirmed_xi and predicted_xi_ready and expected_core_starters_active is not None:
+        rt_tag = f"·선발평점 {exp_xi_rating:.2f}" if exp_xi_rating is not None else ""
+        kp_tag = f"·키패스 {exp_xi_kp_pg:.1f}" if exp_xi_kp_pg is not None else ""
+        fresh_tag = f"·신규핵심이탈({','.join(fresh_missing_names[:2])})" if fresh_missing_names else (f"·장기부상적응({long_term_absent_cnt}명)" if long_term_only_injury_illusion else "")
+        pm_tag = f"·도우미결장({top_playmaker_name})" if top_playmaker_missing and top_playmaker_name else (f"·도우미({top_playmaker_name} {top_playmaker_assists}도움)" if (top_playmaker_name and top_playmaker_assists >= 3) else "")
         susp_tag = f"·징계결장({','.join(suspended_names[:2])})" if suspended_names else ""
         yel_tag = f"·경고누적주의({len(yellow_trouble_names)}명)" if len(yellow_trouble_names) >= 2 else ""
         ev_notes.append(
-            f"예상베스트11(주전 {expected_core_starters_active}/11명 가동·선발득점 {exp_xi_rec_goals}골/결장공백 {missing_rec_goals}골{susp_tag}{yel_tag})"
+            f"예상베스트11(주전 {expected_core_starters_active}/11명{rt_tag}{kp_tag}·선발득점 {exp_xi_rec_goals}골/결장공백 {missing_rec_goals}골{fresh_tag}{pm_tag}{susp_tag}{yel_tag})"
         )
     if fm_matchup_note_ko:
         ev_notes.append(fm_matchup_note_ko)
+    if tactical_scoring_slowed and tactical_shift_note:
+        ev_notes.append(f"수비안정전환({tactical_shift_note}·1골실속운영)")
     if controlled_low_tempo:
         ev_notes.append(f"저템포실속운영(구장합산 {venue_total_goals_pg:.2f}골·최근 {avg_tot_5:.2f}골)")
     elif open_high_tempo:
@@ -1788,6 +2019,31 @@ def _interpret_team_evidence(side: str, team_ko: str, raw_prof: Dict[str, Any]) 
         "formation_matchup_proven_edge": formation_matchup_proven_edge,
         "formation_matchup_struggle": formation_matchup_struggle,
         "fm_matchup_note_ko": fm_matchup_note_ko,
+        "raw_name_tier": raw_name_tier, "fallen_name_bubble": fallen_name_bubble, "surging_challenger_class": surging_challenger_class,
+        "has_prev_season_table": has_prev_season_table, "prev_season_rank": prev_season_rank, "prev_season_tot": prev_season_tot,
+        "prev_season_ppg": prev_season_ppg, "prev_season_gd_pg": prev_season_gd_pg,
+        "early_15_gf_share": early_15_gf_share, "early_15_ga_share": early_15_ga_share,
+        "late_76_gf_share": late_76_gf_share, "late_76_ga_share": late_76_ga_share,
+        "season_sh_gf_share": season_sh_gf_share, "season_sh_ga_share": season_sh_ga_share,
+        "season_main_formation": season_main_formation,
+        "season_pen_scored": season_pen_scored, "season_pen_missed": season_pen_missed,
+        "early_blitz_habit": early_blitz_habit, "early_concede_fragile": early_concede_fragile,
+        "half_stat_n": half_stat_n, "fh_sot_for": fh_sot_for, "sh_sot_for": sh_sot_for,
+        "fh_sot_against": fh_sot_against, "sh_sot_against": sh_sot_against,
+        "fh_xg_for": fh_xg_for, "sh_xg_for": sh_xg_for, "fh_xg_against": fh_xg_against, "sh_xg_against": sh_xg_against,
+        "second_half_shot_surge": second_half_shot_surge, "second_half_shot_leak": second_half_shot_leak,
+        "tactical_scoring_slowed": tactical_scoring_slowed, "defensive_shift_grinder": defensive_shift_grinder,
+        "player_stat_n": player_stat_n, "exp_xi_rating": exp_xi_rating, "missing_key_rating": missing_key_rating,
+        "exp_xi_kp_pg": exp_xi_kp_pg, "missing_kp_pg": missing_kp_pg,
+        "exp_xi_def_act_pg": exp_xi_def_act_pg, "missing_def_act_pg": missing_def_act_pg,
+        "duel_win_rate": duel_win_rate, "dribbles_won_pg": dribbles_won_pg,
+        "top_playmaker_name": top_playmaker_name, "top_playmaker_assists": top_playmaker_assists, "top_playmaker_missing": top_playmaker_missing,
+        "fresh_key_missing_cnt": fresh_key_missing_cnt, "long_term_absent_cnt": long_term_absent_cnt,
+        "fresh_missing_names": fresh_missing_names, "long_term_missing_names": long_term_missing_names,
+        "playmaker_creativity_drained": playmaker_creativity_drained,
+        "defensive_ball_winners_drained": defensive_ball_winners_drained,
+        "high_impact_star_missing": high_impact_star_missing,
+        "long_term_only_injury_illusion": long_term_only_injury_illusion,
         "leaking_defense": leaking_defense, "solid_defense": solid_defense, "scoring_resistance": scoring_resistance,
         "evidence_notes_ko": " | ".join(ev_notes),
     }
@@ -2403,7 +2659,7 @@ def _derive_bilateral_scenario_score(
         if (a_is_elite_opp_for_h and hp["flat_track_inflated"] and hp["vs_tough_gf"] is not None)
         else (
             max(hp["eff_attack_gf"], min(2.60, hp["non_elite_gf"]))
-            if (a_is_weak_opp_for_h and hp["gauntlet_depressed_stats"] and hp["non_elite_gf"] is not None)
+            if (a_is_weak_opp_for_h and hp["gauntlet_depressed_stats"] and not hp["tactical_scoring_slowed"] and hp["non_elite_gf"] is not None)
             else hp["eff_attack_gf"]
         )
     )
@@ -2412,7 +2668,7 @@ def _derive_bilateral_scenario_score(
         if (h_is_elite_opp_for_a and ap["flat_track_inflated"] and ap["vs_tough_gf"] is not None)
         else (
             max(ap["eff_attack_gf"], min(2.60, ap["non_elite_gf"]))
-            if (h_is_weak_opp_for_a and ap["gauntlet_depressed_stats"] and ap["non_elite_gf"] is not None)
+            if (h_is_weak_opp_for_a and ap["gauntlet_depressed_stats"] and not ap["tactical_scoring_slowed"] and ap["non_elite_gf"] is not None)
             else ap["eff_attack_gf"]
         )
     )
@@ -2601,6 +2857,35 @@ def _derive_bilateral_scenario_score(
         and not ap["xg_wasteful_finishing"]
     )
 
+    h_xi_quality_leads = bool(
+        not away_division_mismatch
+        and (
+            (hp["exp_xi_rating"] is not None and ap["exp_xi_rating"] is not None and (hp["exp_xi_rating"] - ap["exp_xi_rating"]) >= 0.18)
+            or (hp["exp_xi_kp_pg"] is not None and ap["exp_xi_kp_pg"] is not None and (hp["exp_xi_kp_pg"] - ap["exp_xi_kp_pg"]) >= 2.2 and not hp["playmaker_creativity_drained"])
+            or (hp["dribbles_won_pg"] is not None and ap["dribbles_won_pg"] is not None and (hp["dribbles_won_pg"] - ap["dribbles_won_pg"]) >= 3.5 and (hp["exp_xi_kp_pg"] or 0.0) >= (ap["exp_xi_kp_pg"] or 0.0))
+        )
+    )
+    a_xi_quality_leads = bool(
+        not home_division_mismatch
+        and (
+            (ap["exp_xi_rating"] is not None and hp["exp_xi_rating"] is not None and (ap["exp_xi_rating"] - hp["exp_xi_rating"]) >= 0.18)
+            or (ap["exp_xi_kp_pg"] is not None and hp["exp_xi_kp_pg"] is not None and (ap["exp_xi_kp_pg"] - hp["exp_xi_kp_pg"]) >= 2.2 and not ap["playmaker_creativity_drained"])
+            or (ap["dribbles_won_pg"] is not None and hp["dribbles_won_pg"] is not None and (ap["dribbles_won_pg"] - hp["dribbles_won_pg"]) >= 3.5 and (ap["exp_xi_kp_pg"] or 0.0) >= (hp["exp_xi_kp_pg"] or 0.0))
+        )
+    )
+    h_duel_dominance = bool(
+        not away_division_mismatch
+        and hp["duel_win_rate"] is not None
+        and ap["duel_win_rate"] is not None
+        and (hp["duel_win_rate"] - ap["duel_win_rate"]) >= 0.045
+    )
+    a_duel_dominance = bool(
+        not home_division_mismatch
+        and ap["duel_win_rate"] is not None
+        and hp["duel_win_rate"] is not None
+        and (ap["duel_win_rate"] - hp["duel_win_rate"]) >= 0.045
+    )
+
     h_phys_edge = bool(
         not away_division_mismatch
         and (
@@ -2609,6 +2894,7 @@ def _derive_bilateral_scenario_score(
             or (hp["fresh_legs_ready"] and (ap["short_rest"] or ap["post_continental_hangover"] or rest_gap_home_minus_away >= 3.5))
             or (rest_gap_home_minus_away > 0 and ap["post_continental_hangover"] and not hp["post_continental_hangover"])
             or (hp["second_half_finisher"] and ap["second_half_collapse_fragile"] and not hp["short_rest"])
+            or (h_duel_dominance and rest_gap_home_minus_away >= 1.5)
         )
     )
     a_phys_edge = bool(
@@ -2624,6 +2910,7 @@ def _derive_bilateral_scenario_score(
                 )
             )
             or (ap["second_half_finisher"] and hp["second_half_collapse_fragile"] and not ap["short_rest"])
+            or (a_duel_dominance and rest_gap_home_minus_away <= -1.5)
         )
     )
 
@@ -2693,10 +2980,11 @@ def _derive_bilateral_scenario_score(
             or dfn["fresh_gk_loss"]
         )
         late_second_half_crack = bool(
-            att["second_half_finisher"]
+            (att["second_half_finisher"] or att["second_half_shot_surge"])
             and not att["short_rest"]
-            and (dfn["second_half_collapse_fragile"] or dfn["post_continental_hangover"] or dfn["short_rest"])
+            and (dfn["second_half_collapse_fragile"] or dfn["second_half_shot_leak"] or dfn["post_continental_hangover"] or dfn["short_rest"])
         )
+        early_blitz_crack = bool(att["early_blitz_habit"] and dfn["early_concede_fragile"])
         impenetrable_wall_even_vs_elite = bool(
             dfn["box_fortress"]
             and dfn["clean_sheet_habit"]
@@ -2732,6 +3020,7 @@ def _derive_bilateral_scenario_score(
             or att["tactical_attack_collapsed"]
             or att["attack_severely_depleted"]
             or att["lineup_firepower_drained"]
+            or (att["playmaker_creativity_drained"] and not att["multi_threat_scoring_depth"])
             or att["xg_wasteful_finishing"]
             or weather_blunted
             or (att["formation_matchup_struggle"] and (dfn["solid_defense"] or dfn["is_compact_block_shape"] or dfn["is_back3_or_5"]))
@@ -2748,6 +3037,7 @@ def _derive_bilateral_scenario_score(
             or att_counter
             or setpiece_card_crack
             or late_second_half_crack
+            or early_blitz_crack
             or (att["formation_matchup_proven_edge"] and att["steady_attack"] and not dfn["box_fortress"])
             or (att["xg_backed_attack"] and (dfn["leaking_defense"] or dfn["keeper_siege_stressed"] or dfn["xga_leaking_confirm"]))
             or (att_class_sup and att["steady_attack"] and (att_is_home or h2h_dom_att or att_gf_m >= 1.45))
@@ -2793,6 +3083,8 @@ def _derive_bilateral_scenario_score(
             return True, False, False, "상대 수비블록 저항으로 1골 상한"
         if att_blunted and not dfn["severe_def_collapse"]:
             return True, False, False, "공격 효율 저하로 1골 상한"
+        if (att["defensive_shift_grinder"] or (att["tactical_scoring_slowed"] and (att["short_rest"] or (att["sot_for"] is not None and att["sot_for"] <= 3.85)))) and not dfn["heavy_rotation"] and not dfn["fresh_gk_loss"]:
+            return True, False, False, f"전술 수비안정 전환({att['tactical_shift_note'] or '실속잠그기'}) 및 슈팅 절제로 1골 실속 상한"
         if att["controlled_low_tempo"] and not att["dominant_firepower"] and not att_elite_vol and not dfn["severe_def_collapse"] and not dfn["heavy_rotation"]:
             return True, False, False, f"저템포 실속 운영(구장합산 {att['venue_total_goals_pg']:.2f}골) 특성상 1골 중심 운영"
 
@@ -2995,6 +3287,10 @@ def _derive_bilateral_scenario_score(
 
     if h_elite_chance_vol and not a_elite_chance_vol and h_sword_clearly_leads and "박스내 찬스창출(xG·슈팅) 화력우위" not in home_causal_mechanisms and not hp["lineup_compromised"]:
         home_causal_mechanisms.append("박스내 찬스창출(xG·슈팅) 화력우위")
+    if h_xi_quality_leads and not a_xi_quality_leads and not hp["lineup_compromised"] and (h_sword_clearly_leads or h_shield_clearly_tighter):
+        home_causal_mechanisms.append("선발11 실전평점·키패스창출 우위")
+    if a_xi_quality_leads and not h_xi_quality_leads and not ap["lineup_compromised"] and (a_sword_clearly_leads or a_shield_clearly_tighter):
+        away_causal_mechanisms.append("선발11 실전평점·키패스창출 우위")
 
     home_has_unanswered_edge = bool(home_causal_mechanisms and not away_causal_mechanisms)
     away_has_unanswered_edge = bool(away_causal_mechanisms and not home_causal_mechanisms)
@@ -3332,7 +3628,7 @@ def _synthesize_5step_match(
 
     comp_cat = str(dossier.get("comp_category") or hp["comp_cat"] or "DOMESTIC_LEAGUE").upper()
     is_cup_intl = bool(dossier.get("is_cup_or_intl") or comp_cat != "DOMESTIC_LEAGUE")
-    raw_tier_gap = _fn(dossier.get("tier_gap_home_minus_away"), hp["tier"] - ap["tier"])
+    raw_tier_gap = round(hp["tier"] - ap["tier"], 3)
     lineup_confirmed_all = bool(dossier.get("lineup_confirmed") or (hp["confirmed_xi"] and ap["confirmed_xi"]))
     partial_lineup_confirmed = bool(dossier.get("partial_lineup_confirmed") or hp["confirmed_xi"] or ap["confirmed_xi"])
 
@@ -3690,7 +3986,8 @@ def _synthesize_5step_match(
         fav_rot_worse = (fav_p["rotation_count"] - dog_p["rotation_count"]) >= 2 or not (
             dog_p["heavy_rotation"] or dog_p["moderate_rotation"]
         )
-        miss_tag = f"({', '.join(fav_p['missing_names'][:2])})" if fav_p["missing_names"] else ""
+        eff_fav_miss_list = fav_p["fresh_missing_names"] if fav_p["fresh_missing_names"] else fav_p["missing_names"]
+        miss_tag = f"({', '.join(eff_fav_miss_list[:2])})" if eff_fav_miss_list else ""
         quest_tag = f"·출전의심 {fav_p['quest_count']}명({fav_p['questionable_names'][0]})" if (fav_p["quest_count"] >= 2 and fav_p["questionable_names"]) else ""
 
         if fav_p["heavy_rotation"] and fav_rot_worse:
@@ -3801,6 +4098,18 @@ def _synthesize_5step_match(
             )
 
         if (
+            fav_p["fallen_name_bubble"]
+            and not dog_p["fallen_name_bubble"]
+            and same_table_context
+            and dog_p["points"] >= fav_p["points"] - 2
+            and (dog_p["venue_stronghold"] or dog_p["resists_multi_goal_loss"] or fav_p["away_travel_dropoff"] or fav_p["style_inefficient_pos"])
+        ):
+            prev_rk_txt = f"전시즌 {fav_p['prev_season_rank']}위·" if fav_p["has_prev_season_table"] else ""
+            trap_signals.append(
+                f"{fav_nm} 과거 이름값 정배 거품({prev_rk_txt}현 {fav_p['rank']}위 {fav_p['points']}점 vs {dog_nm} {dog_p['rank']}위 {dog_p['points']}점)"
+            )
+
+        if (
             fav_side == "home"
             and regime in ("SINGLE_HOME_MINUS1_DOG_SHIELD", "BALANCED_MULTI_HCAP_DOG_SHIELD")
             and (fav_p["sterile_high_line_pos"] or fav_side in ov["reverse_sides"] or fav_side in bm_rev_sides)
@@ -3892,6 +4201,8 @@ def _synthesize_5step_match(
         and (
             dom_p_curr["narrow_grinder_habit"]
             or dom_p_curr["controlled_low_tempo"]
+            or dom_p_curr["defensive_shift_grinder"]
+            or dom_p_curr["tactical_scoring_slowed"]
             or opp_p_curr["resists_multi_goal_loss"]
             or opp_p_curr["box_fortress"]
             or opp_p_curr["solid_defense"]
@@ -4769,7 +5080,11 @@ def _compose_causal_reason_ko(
             if dom_p["rotation_context"] == "CONTINENTAL_SQUAD_SPLIT":
                 clauses.append(f"{dom_nm} 대륙컵 주력 외국인·공격진 정상 가동")
             elif (dom_p["ace_confirmed_active"] or dom_p["hot_ace_active"]) and dom_p["ace_name"]:
-                clauses.append(f"{dom_nm} 핵심 주포({dom_p['ace_name']}) 화력 가동")
+                pm_add = f"·특급 도우미({dom_p['top_playmaker_name']} {dom_p['top_playmaker_assists']}도움)" if (dom_p["top_playmaker_name"] and not dom_p["top_playmaker_missing"] and dom_p["top_playmaker_assists"] >= 4 and dom_p["top_playmaker_name"] != dom_p["ace_name"]) else ""
+                clauses.append(f"{dom_nm} 핵심 주포({dom_p['ace_name']}){pm_add} 화력 가동")
+            elif dom_p["exp_xi_rating"] is not None and opp_p["exp_xi_rating"] is not None and (dom_p["exp_xi_rating"] - opp_p["exp_xi_rating"]) >= 0.18:
+                kp_add = f"·경기당 키패스 {dom_p['exp_xi_kp_pg']:.1f}개" if dom_p["exp_xi_kp_pg"] is not None else ""
+                clauses.append(f"{dom_nm} 선발진 실전 평점({dom_p['exp_xi_rating']:.2f} vs {opp_p['exp_xi_rating']:.2f}){kp_add} 찬스 품질 우위")
             elif dom_p["second_half_finisher"] and opp_p["second_half_collapse_fragile"]:
                 clauses.append(f"{dom_nm} 후반 뒷심 득점 집중력 vs {opp_nm} 후반 실점 붕괴 상성")
             elif dom_p["recent_attack_surge"] and dom_p["gf3"] is not None:
@@ -5081,23 +5396,65 @@ def _select_manager_conviction_target(
             return hdraw_opt, "단기휴식·밀집블록 상한 2골차 수렴 핸디무 승부처", 4
         return None, "", 0
 
-    # 4) 1-Goal Pure Win (`1:0, 2:1, 3:2, 0:1, 1:2, 2:3`)
-    # First: If `일반 승·패` carries full standalone value (upset underdog, or contested board where `일반 승·패` out-values `프로토 LIVE` and covers 1, 2, 3+ goal margins without risking an empty-net 2nd goal), prioritize `일반 승·패`!
-    if w_has_standalone_value:
-        role = (
-            "정배 균열·후반 역습 타격 역배 단통"
-            if (dom_is_1x2_underdog or grain == "FAV_BUBBLE_DIRECT_UPSET")
-            else "경합 판 실전 주도·단통 승부처"
+    # 4) 1-Goal Pure Win (`1:0, 2:1, 3:2, 0:1, 1:2, 2:3`) — Equal Open-Board Comparison (`일반 역배` vs `±1 핸디무` vs `경합 일반 승·패`)
+    proto_odd = _fn(proto_opt.get("decimal_odds"), 0.0)
+    ov = synth["ov"]
+    scen_scores: List[Tuple[int, int]] = list(synth.get("scenario_scores") or [(hg, ag)])
+    has_2plus_win_in_envelope = any(
+        ((sh - sa) >= 2 if dom_side == "home" else (sa - sh) >= 2)
+        for sh, sa in scen_scores
+    )
+    blowout_uncapped = bool(
+        (dom_p["explosive_firepower"] and (opp_p["leaking_defense"] or opp_p["severe_def_collapse"]))
+        or (dom_p["dominant_firepower"] and opp_p["severe_def_collapse"])
+    )
+    ov_exact_1g_backed = bool(
+        (dom_side == "home" and (ov["ov_eh_m1_draw_backed"] or ov["ov_home_shallow_ah_caution"]))
+        or (dom_side == "away" and (ov["ov_eh_p1_draw_backed"] or ov["ov_away_shallow_ah_caution"]))
+    )
+    strong_1goal_margin_cap = bool(
+        synth.get("exact_1goal_margin_fit")
+        and not blowout_uncapped
+        and not has_2plus_win_in_envelope
+        and (
+            opp_p["resists_multi_goal_loss"]
+            or opp_p["solid_defense"]
+            or opp_p["box_fortress"]
+            or dom_p["narrow_grinder_habit"]
+            or dom_p["defensive_shift_grinder"]
+            or dom_p["controlled_low_tempo"]
+            or ov_exact_1g_backed
         )
-        return w_opt, role, 1
+    )
+    # Prevent role inversion where `관리자픽` picks a compressed favorite `일반 승·패` at LOWER odds than `프로토 LIVE` (e.g., Proto `2.5 오버 1.75` vs Manager `일반 패 1.65`)
+    w_role_inverted_vs_proto = bool(proto_odd > 1.0 and w_odd > 1.0 and w_odd <= proto_odd)
 
-    # Second: When `일반 승·패` was already taken by `프로토 LIVE` OR is compressed on a favorite board (`minus1_favored_on_board` or `one_way_1x2_chalk`),
-    # check if causal margin-cap convergence (`exact_1goal_margin_fit` and opponent does NOT leak multi-goals against explosive firepower) supports `±1 핸디무` (`홈 -1 핸디무` / `홈 +1 핸디무`)!
-    blowout_uncapped = bool(dom_p["explosive_firepower"] and (opp_p["leaking_defense"] or opp_p["severe_def_collapse"]))
+    # A) Verified 1-Goal Upset Underdog (`일반 역배`): straight `일반 승·패` already commands high upset value AND covers 1, 2, 3+ goal margins!
+    if (dom_is_1x2_underdog or grain == "FAV_BUBBLE_DIRECT_UPSET") and w_has_standalone_value:
+        return w_opt, "정배 균열·후반 역습 타격 역배 단통", 1
+
+    # B) Exact 1-Goal Margin Convergence (`홈 -1 핸디무` / `홈 +1 핸디무`) — Open & Equal Competition!
+    # Wins over favorite `일반 승·패` whenever:
+    # - `일반 승·패` is unavailable / compressed / lower-odds than `프로토 LIVE` (`w_role_inverted_vs_proto`), OR
+    # - `strong_1goal_margin_cap` is proven (opponent resists multi-goal losses & our scenario envelope has ZERO 2+ goal margin)!
     if hdraw_opt is not None and synth.get("exact_1goal_margin_fit") and not blowout_uncapped:
-        return hdraw_opt, "정배 실속 주도·상대 멀티실점 억제 1골차 핸디무 승부처", 4
+        if (not w_has_standalone_value) or w_role_inverted_vs_proto or strong_1goal_margin_cap:
+            hdraw_role = (
+                "상대 멀티실점 억제·1골차 수렴 핸디무 승부처"
+                if (opp_p["resists_multi_goal_loss"] or opp_p["solid_defense"])
+                else "정배 실속 주도·1골차 핀포인트 핸디무 승부처"
+            )
+            return hdraw_opt, hdraw_role, 4
 
-    # Third: On a `-2`-only / `-2`-favored giant board where `±1 핸디무` is closed and our analysis capped `fav_side` to a 1-goal win (`1:0 / 2:1`), check the `+2` counter-strike (`홈 -2 핸디패` / `홈 +2 핸디승`)!
+    # C) Contested Standalone `일반 승·패` (when `일반 승·패` out-values `프로토 LIVE` or multi-goal upside remains open)
+    if w_has_standalone_value and (not w_role_inverted_vs_proto or hdraw_opt is None):
+        return w_opt, "경합 판 실전 주도·단통 승부처", 1
+
+    # D) Fallback to `±1 핸디무` if open and valid on `(hg, ag)` when `일반 승·패` was filtered out
+    if hdraw_opt is not None and not blowout_uncapped and (synth.get("exact_1goal_margin_fit") or not opp_p["severe_def_collapse"]):
+        return hdraw_opt, "정배 실속 주도·1골차 수렴 핸디무 승부처", 4
+
+    # E) Deep-bubble `+2` counter-strike (`홈 -2 핸디패` / `홈 +2 핸디승`) on `-2`-only / `-2`-favored giant boards capped to 1 goal
     if dom_side == fav_side and (synth.get("has_deep_only_minus") or synth.get("minus2_favored_on_board")) and not blowout_uncapped:
         bubble_p2 = _opt_deep_bubble_counter_handicap(options, hg, ag, fav_side)
         if bubble_p2 is not None and bubble_p2.get("raw_pick") != proto_raw:
@@ -5303,9 +5660,12 @@ def _evaluate_single_proto(
             d1_context = bool(
                 dom_table_edge
                 or dom_p["season_home_fortress"]
+                or dom_p["venue_stronghold"]
                 or dom_p["controlled_low_tempo"]
                 or dom_p["narrow_grinder_habit"]
+                or dom_p["defensive_shift_grinder"]
                 or synth.get("short_rest_vs_shell_cap")
+                or abs(synth.get("rest_gap_home_minus_away", 0.0)) >= 2.0
             )
             d2_tactics = bool(
                 opp_p["resists_multi_goal_loss"]
@@ -5313,6 +5673,7 @@ def _evaluate_single_proto(
                 or opp_p["box_fortress"]
                 or opp_p["style_low_block"]
                 or opp_p["is_compact_block_shape"]
+                or dom_p["defensive_shift_grinder"]
             )
             d3_sword_shield = bool(
                 both_shots_ok
@@ -5323,6 +5684,7 @@ def _evaluate_single_proto(
             d4_overseas_sharp = bool(
                 (eh_picked_line < 0 and (ov["ov_eh_m1_draw_backed"] or ov["ov_eh_m2_draw_backed"] or ov["ov_home_shallow_ah_caution"]))
                 or (eh_picked_line > 0 and (ov["ov_eh_p1_draw_backed"] or ov["ov_eh_p2_draw_backed"] or ov["ov_away_shallow_ah_caution"]))
+                or (ov["ah_line"] is not None and 0.25 <= abs(ov["ah_line"]) <= 0.75)
                 or ov["tot_steam"] == "under"
                 or ov["ov_25_fav_dir"] == "under"
                 or synth["bm_tot"]["bm_under_favored"]

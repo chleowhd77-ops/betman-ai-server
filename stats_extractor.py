@@ -621,10 +621,10 @@ class ApiSportsClient:
     def _default_ttl_sec(self, path: str, params: Dict[str, Any], rows: Any) -> int:
         if path == "/fixtures" and "live" in params:
             return 14
-        is_empty = isinstance(rows, list) and not rows
-        if path in ("/fixtures/statistics", "/fixtures/events", "/players/squads", "/teams", "/leagues"):
+        is_empty = (isinstance(rows, list) and not rows) or (isinstance(rows, dict) and not rows)
+        if path in ("/fixtures/statistics", "/fixtures/events", "/fixtures/players", "/players/squads", "/teams", "/leagues"):
             return 86400
-        if path in ("/coachs", "/players/topscorers"):
+        if path in ("/coachs", "/players/topscorers", "/players/topassists", "/teams/statistics", "/sidelined"):
             return 43200 if is_empty else 86400
         if path == "/standings" or path == "/fixtures/headtohead":
             return 43200 if is_empty else 43200
@@ -668,7 +668,7 @@ class ApiSportsClient:
                             body = _json_loads(row["body"])
                             if isinstance(body, dict) and not body.get("errors"):
                                 resp_rows = body.get("response")
-                                clean_resp = resp_rows if isinstance(resp_rows, list) else []
+                                clean_resp: Any = resp_rows if isinstance(resp_rows, (list, dict)) else []
                                 if (
                                     not clean_resp
                                     and self.allow_network
@@ -730,10 +730,10 @@ class ApiSportsClient:
                 if rem_hdr == 0 or any(k in err_txt for k in ("limit", "request", "quota", "plan")):
                     self._record_daily_usage(rem_hdr if rem_hdr is not None else 0, increment_call=False)
                 return None
-            rows = payload.get("response")
-            if not isinstance(rows, list):
+            rows: Any = payload.get("response")
+            if not isinstance(rows, (list, dict)):
                 rows = []
-            is_empty_rows = isinstance(rows, list) and not rows
+            is_empty_rows = (isinstance(rows, list) and not rows) or (isinstance(rows, dict) and not rows)
             if is_empty_rows and empty_ttl_override is not None:
                 ttl = empty_ttl_override
             else:
@@ -1689,6 +1689,379 @@ def _resolve_league_topscorers_map(
     return {}
 
 
+def _resolve_league_topassists_map(
+    league_id: Optional[int],
+    season: Optional[int],
+    store: RuntimeCacheStore,
+    client: Optional[ApiSportsClient],
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Fetch/cache `/players/topassists` once per league-season (`{team_id_str: [{"name": ..., "assists": ..., "key_passes": ...}]}`)."""
+    lid = _si(league_id, 0) or 0
+    yr = _si(season, 0) or 0
+    if lid <= 0 or yr < 2020:
+        return {}
+    ckey = f"topassists_v23_{lid}_{yr}"
+    cached = store.get_general(ckey, max_age_hours=36.0)
+    if isinstance(cached, dict):
+        return {} if cached.get("_empty") else cached
+
+    raw_ta = store.get_request_cached("/players/topassists", {"league": lid, "season": yr})
+    if raw_ta is None and client is not None and client.allow_network:
+        q_rem = client.get_quota_status()["remaining"]
+        live_vault = min(max(int(API_LIVE_RESERVE or 1500), 1000), 1800)
+        if q_rem > live_vault + 300:
+            raw_ta = client.request(
+                "/players/topassists",
+                {"league": lid, "season": yr},
+                purpose="analysis",
+                ttl_override=86400,
+                empty_ttl_override=43200,
+            )
+
+    if isinstance(raw_ta, list):
+        if not raw_ta:
+            store.set_general(ckey, {"_empty": True})
+            return {}
+        by_team: Dict[str, List[Dict[str, Any]]] = {}
+        for row in raw_ta:
+            if not isinstance(row, dict):
+                continue
+            pl = row.get("player") if isinstance(row.get("player"), dict) else {}
+            nm = str(pl.get("name") or "").strip()
+            if not nm:
+                continue
+            for st_blk in (row.get("statistics") or []):
+                if not isinstance(st_blk, dict):
+                    continue
+                t_id = _si((st_blk.get("team") or {}).get("id"), 0) or 0
+                ast_tot = _si((st_blk.get("goals") or {}).get("assists"), 0) or 0
+                kp_tot = _si((st_blk.get("passes") or {}).get("key"), 0) or 0
+                pos_raw = str((st_blk.get("games") or {}).get("position") or "").strip().upper()[:1]
+                if t_id > 0 and (ast_tot > 0 or kp_tot > 0):
+                    by_team.setdefault(str(t_id), []).append({
+                        "name": nm,
+                        "assists": ast_tot,
+                        "key_passes": kp_tot,
+                        "pos": pos_raw,
+                    })
+        for tk in by_team:
+            by_team[tk].sort(key=lambda x: (x["assists"], x["key_passes"]), reverse=True)
+        if by_team:
+            store.set_general(ckey, by_team)
+            return by_team
+    return {}
+
+
+def _fetch_completed_fixture_half_stats_rows(
+    fid: int,
+    match_ts: float,
+    store: RuntimeCacheStore,
+    client: Optional[ApiSportsClient],
+    *,
+    allow_fetch: bool,
+) -> Optional[List[Any]]:
+    """Load completed 1st/2nd-half split shooting & xG stats (`/fixtures/statistics?half=true`) with permanent 7d cache."""
+    if fid <= 0:
+        return None
+    now_ts = time.time()
+    is_recent_48h = bool(match_ts > 0.0 and (now_ts - match_ts) <= 48.0 * 3600.0)
+    gkey = f"completed_fixture_half_stats_v23_{fid}"
+
+    cached_val, age_sec = store.get_general_with_age(gkey)
+    if isinstance(cached_val, list):
+        if cached_val:
+            return cached_val
+        if not is_recent_48h or (age_sec is not None and age_sec < 21600.0) or not allow_fetch:
+            return cached_val
+
+    if not is_recent_48h:
+        req_cached = store.get_request_cached("/fixtures/statistics", {"fixture": fid, "half": "true"})
+        if isinstance(req_cached, list):
+            store.set_general(gkey, req_cached)
+            return req_cached
+
+    if allow_fetch and client is not None and client.allow_network:
+        emp_ttl = 21600 if is_recent_48h else 86400 * 7
+        fetched_hs = client.request(
+            "/fixtures/statistics",
+            {"fixture": fid, "half": "true"},
+            purpose="analysis",
+            ttl_override=86400 * 7,
+            empty_ttl_override=emp_ttl,
+        )
+        if isinstance(fetched_hs, list):
+            store.set_general(gkey, fetched_hs)
+            return fetched_hs
+
+    req_fallback = store.get_request_cached("/fixtures/statistics", {"fixture": fid, "half": "true"})
+    if isinstance(req_fallback, list):
+        store.set_general(gkey, req_fallback)
+        return req_fallback
+    return cached_val if isinstance(cached_val, list) else None
+
+
+def _extract_bilateral_half_stats_for_team(
+    raw_rows: Any,
+    tid: int,
+) -> Optional[Dict[str, Dict[str, float]]]:
+    """Extract `{"own_1h", "own_2h", "opp_1h", "opp_2h"}` from `/fixtures/statistics?half=true`."""
+    if not isinstance(raw_rows, list) or not raw_rows or tid <= 0:
+        return None
+    own_1h: Dict[str, float] = {}
+    own_2h: Dict[str, float] = {}
+    opp_1h: Dict[str, float] = {}
+    opp_2h: Dict[str, float] = {}
+
+    for tr in raw_rows:
+        if not isinstance(tr, dict):
+            continue
+        tr_tid = _si((tr.get("team") or {}).get("id"), 0) or 0
+        if tr_tid <= 0:
+            continue
+        s1_raw = tr.get("statistics_1h")
+        s2_raw = tr.get("statistics_2h")
+        if not isinstance(s1_raw, list) and not isinstance(s2_raw, list):
+            # Some API responses nest half blocks inside `periods` or `halves`
+            per_blk = tr.get("periods") or tr.get("halves") or {}
+            if isinstance(per_blk, dict):
+                s1_raw = per_blk.get("first") or per_blk.get("1h")
+                s2_raw = per_blk.get("second") or per_blk.get("2h")
+        if not isinstance(s1_raw, list) and not isinstance(s2_raw, list):
+            continue
+        p1 = _parse_stat_array(s1_raw or [])
+        p2 = _parse_stat_array(s2_raw or [])
+        if tr_tid == tid:
+            own_1h, own_2h = p1, p2
+        else:
+            opp_1h, opp_2h = p1, p2
+
+    has_half_shots = bool(
+        (own_1h.get("total_shots", 0.0) + own_2h.get("total_shots", 0.0) + opp_1h.get("total_shots", 0.0) + opp_2h.get("total_shots", 0.0)) > 0.0
+        or (own_1h.get("sot", 0.0) + own_2h.get("sot", 0.0) + opp_1h.get("sot", 0.0) + opp_2h.get("sot", 0.0)) > 0.0
+    )
+    if not has_half_shots:
+        return None
+    return {"own_1h": own_1h, "own_2h": own_2h, "opp_1h": opp_1h, "opp_2h": opp_2h}
+
+
+def _fetch_completed_fixture_players_rows(
+    fid: int,
+    match_ts: float,
+    store: RuntimeCacheStore,
+    client: Optional[ApiSportsClient],
+    *,
+    allow_fetch: bool,
+) -> Optional[List[Any]]:
+    """Load completed per-player match performance (`/fixtures/players`: rating, key passes, tackles, interceptions, duels, dribbles, saves)."""
+    if fid <= 0:
+        return None
+    now_ts = time.time()
+    is_recent_48h = bool(match_ts > 0.0 and (now_ts - match_ts) <= 48.0 * 3600.0)
+    gkey = f"completed_fixture_players_v23_{fid}"
+
+    cached_val, age_sec = store.get_general_with_age(gkey)
+    if isinstance(cached_val, list):
+        if cached_val:
+            return cached_val
+        if not is_recent_48h or (age_sec is not None and age_sec < 21600.0) or not allow_fetch:
+            return cached_val
+
+    if not is_recent_48h:
+        req_cached = store.get_request_cached("/fixtures/players", {"fixture": fid})
+        if isinstance(req_cached, list):
+            store.set_general(gkey, req_cached)
+            return req_cached
+
+    if allow_fetch and client is not None and client.allow_network:
+        emp_ttl = 21600 if is_recent_48h else 86400 * 7
+        fetched_pl = client.request(
+            "/fixtures/players",
+            {"fixture": fid},
+            purpose="analysis",
+            ttl_override=86400 * 7,
+            empty_ttl_override=emp_ttl,
+        )
+        if isinstance(fetched_pl, list):
+            store.set_general(gkey, fetched_pl)
+            return fetched_pl
+
+    req_fallback = store.get_request_cached("/fixtures/players", {"fixture": fid})
+    if isinstance(req_fallback, list):
+        store.set_general(gkey, req_fallback)
+        return req_fallback
+    return cached_val if isinstance(cached_val, list) else None
+
+
+def _resolve_team_season_statistics(
+    team_id: Optional[int],
+    league_id: Optional[int],
+    season: Optional[int],
+    store: RuntimeCacheStore,
+    client: Optional[ApiSportsClient],
+) -> Dict[str, Any]:
+    """Fetch/cache `/teams/statistics` (15-min goal/card timing distributions, full-season formation usage, penalty efficiency, streaks)."""
+    tid = _si(team_id, 0) or 0
+    lid = _si(league_id, 0) or 0
+    yr = _si(season, 0) or 0
+    if tid <= 0 or lid <= 0 or yr < 2020:
+        return {}
+    ckey = f"team_season_stats_v23_{tid}_{lid}_{yr}"
+    cached = store.get_general(ckey, max_age_hours=24.0)
+    if isinstance(cached, dict):
+        return {} if cached.get("_empty") else cached
+
+    raw_ts = store.get_request_cached("/teams/statistics", {"league": lid, "season": yr, "team": tid})
+    if raw_ts is None and client is not None and client.allow_network:
+        raw_ts = client.request(
+            "/teams/statistics",
+            {"league": lid, "season": yr, "team": tid},
+            purpose="analysis",
+            ttl_override=86400,
+            empty_ttl_override=43200,
+        )
+
+    obj: Dict[str, Any] = {}
+    if isinstance(raw_ts, dict):
+        obj = raw_ts
+    elif isinstance(raw_ts, list) and raw_ts and isinstance(raw_ts[0], dict):
+        obj = raw_ts[0]
+
+    if not obj or not isinstance(obj.get("fixtures"), dict):
+        if raw_ts is not None:
+            store.set_general(ckey, {"_empty": True})
+        return {}
+
+    gls_blk = obj.get("goals") if isinstance(obj.get("goals"), dict) else {}
+    for_minute = ((gls_blk.get("for") or {}).get("minute") or {}) if isinstance(gls_blk.get("for"), dict) else {}
+    agn_minute = ((gls_blk.get("against") or {}).get("minute") or {}) if isinstance(gls_blk.get("against"), dict) else {}
+
+    def _sum_min_buckets(m_dict: Dict[str, Any], keys: Sequence[str]) -> int:
+        tot = 0
+        for bk in keys:
+            cell = m_dict.get(bk)
+            if isinstance(cell, dict):
+                tot += _si(cell.get("total"), 0) or 0
+        return tot
+
+    all_bk_keys = ("0-15", "16-30", "31-45", "46-60", "61-75", "76-90", "91-105", "106-120")
+    tot_gf_min = _sum_min_buckets(for_minute, all_bk_keys)
+    tot_ga_min = _sum_min_buckets(agn_minute, all_bk_keys)
+    early_15_gf = _sum_min_buckets(for_minute, ("0-15",))
+    early_15_ga = _sum_min_buckets(agn_minute, ("0-15",))
+    fh_min_gf = _sum_min_buckets(for_minute, ("0-15", "16-30", "31-45"))
+    fh_min_ga = _sum_min_buckets(agn_minute, ("0-15", "16-30", "31-45"))
+    sh_min_gf = _sum_min_buckets(for_minute, ("46-60", "61-75", "76-90", "91-105"))
+    sh_min_ga = _sum_min_buckets(agn_minute, ("46-60", "61-75", "76-90", "91-105"))
+    late_76_gf = _sum_min_buckets(for_minute, ("76-90", "91-105"))
+    late_76_ga = _sum_min_buckets(agn_minute, ("76-90", "91-105"))
+
+    lu_list = obj.get("lineups") if isinstance(obj.get("lineups"), list) else []
+    fm_usage: List[Tuple[int, str]] = []
+    for lr in lu_list:
+        if isinstance(lr, dict):
+            fm_s = str(lr.get("formation") or "").strip()
+            pl_n = _si(lr.get("played"), 0) or 0
+            if fm_s and pl_n > 0:
+                fm_usage.append((pl_n, fm_s))
+    fm_usage.sort(key=lambda x: x[0], reverse=True)
+    season_main_fm = fm_usage[0][1] if fm_usage else ""
+    season_main_fm_played = fm_usage[0][0] if fm_usage else 0
+
+    pen_blk = obj.get("penalty") if isinstance(obj.get("penalty"), dict) else {}
+    pen_scored = _si((pen_blk.get("scored") or {}).get("total"), 0) or 0
+    pen_missed = _si((pen_blk.get("missed") or {}).get("total"), 0) or 0
+
+    cards_blk = obj.get("cards") if isinstance(obj.get("cards"), dict) else {}
+    yel_min = cards_blk.get("yellow") if isinstance(cards_blk.get("yellow"), dict) else {}
+    red_min = cards_blk.get("red") if isinstance(cards_blk.get("red"), dict) else {}
+    late_cards = _sum_min_buckets(yel_min, ("76-90", "91-105")) + 2 * _sum_min_buckets(red_min, ("61-75", "76-90", "91-105"))
+
+    big_blk = obj.get("biggest") if isinstance(obj.get("biggest"), dict) else {}
+    strk_blk = big_blk.get("streak") if isinstance(big_blk.get("streak"), dict) else {}
+
+    parsed_ts = {
+        "available": True,
+        "tot_gf_min": tot_gf_min,
+        "tot_ga_min": tot_ga_min,
+        "early_15_gf": early_15_gf,
+        "early_15_ga": early_15_ga,
+        "fh_min_gf": fh_min_gf,
+        "fh_min_ga": fh_min_ga,
+        "sh_min_gf": sh_min_gf,
+        "sh_min_ga": sh_min_ga,
+        "late_76_gf": late_76_gf,
+        "late_76_ga": late_76_ga,
+        "season_main_fm": season_main_fm,
+        "season_main_fm_played": season_main_fm_played,
+        "pen_scored": pen_scored,
+        "pen_missed": pen_missed,
+        "late_cards_count": late_cards,
+        "season_max_win_streak": _si(strk_blk.get("wins"), 0) or 0,
+        "season_max_lose_streak": _si(strk_blk.get("loses"), 0) or 0,
+    }
+    store.set_general(ckey, parsed_ts)
+    return parsed_ts
+
+
+def _resolve_player_sidelined_days(
+    player_id: Optional[int],
+    ref_ts: Optional[float],
+    store: RuntimeCacheStore,
+    client: Optional[ApiSportsClient],
+) -> Optional[int]:
+    """Query `/sidelined?player=<id>` to determine how many days ago the current absence started (`None` if unknown)."""
+    pid = _si(player_id, 0) or 0
+    if pid <= 0:
+        return None
+    ckey = f"sidelined_v23_{pid}"
+    cached = store.get_general(ckey, max_age_hours=72.0)
+    rows: Optional[List[Any]] = None
+    if isinstance(cached, list):
+        rows = cached
+    else:
+        rows = store.get_request_cached("/sidelined", {"player": pid})
+        if rows is None and client is not None and client.allow_network:
+            rows = client.request(
+                "/sidelined",
+                {"player": pid},
+                purpose="analysis",
+                ttl_override=86400 * 3,
+                empty_ttl_override=86400,
+            )
+        if isinstance(rows, list):
+            store.set_general(ckey, rows[:10])
+
+    if not isinstance(rows, list) or not rows:
+        return None
+
+    ref_dt = datetime.fromtimestamp(ref_ts or time.time(), tz=timezone.utc).date()
+    best_days: Optional[int] = None
+    for r in rows[:8]:
+        if not isinstance(r, dict):
+            continue
+        st_s = str(r.get("start") or "")[:10]
+        en_s = str(r.get("end") or "")[:10]
+        if len(st_s) != 10:
+            continue
+        try:
+            st_dt = datetime.strptime(st_s, "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        if st_dt > ref_dt + timedelta(days=2):
+            continue
+        if len(en_s) == 10:
+            try:
+                en_dt = datetime.strptime(en_s, "%Y-%m-%d").date()
+                if en_dt < ref_dt - timedelta(days=5):
+                    continue
+            except ValueError:
+                pass
+        diff_d = max(0, (ref_dt - st_dt).days)
+        if best_days is None or diff_d < best_days:
+            best_days = diff_d
+    return best_days
+
+
 def _evaluate_table_motivation(
     st_entry: Dict[str, Any],
     *,
@@ -1803,18 +2176,21 @@ def build_team_deep_profile(
 
     fx_raw: Any = None
     if tid > 0:
-        fx_raw = store.get_general(f"recent_fixtures_v22_{tid}", max_age_hours=24.0)
+        fx_raw = store.get_general(f"recent_fixtures_v23_{tid}", max_age_hours=24.0)
         if fx_raw is None:
-            fx_raw = store.get_request_cached("/fixtures", {"team": tid, "last": 10})
+            fx_raw = store.get_request_cached("/fixtures", {"team": tid, "last": 18})
             if isinstance(fx_raw, list):
-                store.set_general(f"recent_fixtures_v22_{tid}", fx_raw)
+                store.set_general(f"recent_fixtures_v23_{tid}", fx_raw)
         if fx_raw is None and client is not None and client.allow_network:
-            fetched_fx = client.request("/fixtures", {"team": tid, "last": 10}, purpose="analysis", ttl_override=43200)
+            fetched_fx = client.request("/fixtures", {"team": tid, "last": 18}, purpose="analysis", ttl_override=43200)
             if isinstance(fetched_fx, list):
-                store.set_general(f"recent_fixtures_v22_{tid}", fetched_fx)
+                store.set_general(f"recent_fixtures_v23_{tid}", fetched_fx)
                 fx_raw = fetched_fx
+        if fx_raw is None:
+            fx_raw = store.get_general(f"recent_fixtures_v22_{tid}", max_age_hours=24.0) or store.get_request_cached("/fixtures", {"team": tid, "last": 10})
 
     matches = _normalize_recent_fixture_list(fx_raw, before_ts=kickoff_ts)
+    deep_pool = matches[:16]
     last10 = matches[:10]
     last5 = matches[:5]
     last3 = matches[:3]
@@ -1841,6 +2217,37 @@ def build_team_deep_profile(
         )
         if st_pair_dom.get("rank"):
             dom_standings = st_pair_dom
+
+    primary_dom_lid_early = (
+        int(dom_m["league_id"])
+        if dom_m is not None
+        else (int(league_id) if (league_id and today_comp_cat == "DOMESTIC_LEAGUE") else 0)
+    )
+    primary_dom_yr_early = (
+        (_si(dom_m.get("season")) if dom_m is not None else None)
+        or _si((standings_side or {}).get("season"))
+        or int(eff_season)
+    )
+    prev_dom_standings: Dict[str, Any] = {}
+    if tid > 0 and primary_dom_lid_early > 0 and primary_dom_yr_early >= 2020:
+        prev_st_row, _ = _resolve_standings_pair(
+            primary_dom_lid_early,
+            int(primary_dom_yr_early) - 1,
+            tid,
+            None,
+            False,
+            store,
+            client=client,
+            exact_season_only=True,
+        )
+        if prev_st_row.get("rank"):
+            prev_dom_standings = prev_st_row
+
+    team_season_st: Dict[str, Any] = {}
+    if tid > 0 and primary_dom_lid_early > 0:
+        team_season_st = _resolve_team_season_statistics(
+            tid, primary_dom_lid_early, int(primary_dom_yr_early), store, client
+        )
 
     recent_lids = [m["league_id"] for m in matches if m.get("league_id")]
     st_lid = _si((standings_side or {}).get("league_id")) or _si(dom_standings.get("league_id"))
@@ -2097,7 +2504,17 @@ def build_team_deep_profile(
     checked_stat_fids: set[int] = set()
     uncached_stat_cands: List[Tuple[int, int]] = []
 
-    for idx_m, m in enumerate(last10):
+    for m_dp in deep_pool:
+        if m_dp["fixture_id"] > 0 and m_dp["fixture_id"] not in match_ctx_by_fid:
+            _, dp_same_v, dp_ot, dp_tough, dp_weak = _evaluate_match_opponent_context(m_dp)
+            match_ctx_by_fid[m_dp["fixture_id"]] = {
+                "is_venue": dp_same_v,
+                "is_tough": dp_tough,
+                "is_weak": dp_weak,
+                "opp_tier": dp_ot,
+            }
+
+    for idx_m, m in enumerate(deep_pool):
         fid = m["fixture_id"]
         if fid <= 0:
             continue
@@ -2131,19 +2548,16 @@ def build_team_deep_profile(
         else:
             same_lid = bool(league_id and m.get("league_id") == league_id)
             same_cat = m_cat == today_comp_cat
-            s_prio = 0 if (same_lid or (same_cat and m_cat in ("CONTINENTAL", "DOMESTIC_CUP", "NATIONAL_TEAM"))) else 1
+            s_prio = 0 if (idx_m < 10 and (same_lid or same_cat)) else (1 if idx_m < 10 else 2)
             uncached_stat_cands.append((s_prio, idx_m))
 
     if tid > 0 and client is not None and client.allow_network and uncached_stat_cands:
         uncached_stat_cands.sort(key=lambda pair: (pair[0], pair[1]))
         net_stat_fetches = 0
         for s_prio, idx_m in uncached_stat_cands:
-            has_any_xg = any("xg" in v["own"] for v in stat_by_fid.values())
-            if len(stat_by_fid) >= 6 and not (s_prio == 0 and not has_any_xg and len(stat_by_fid) < 8):
+            if len(stat_by_fid) >= 14 or net_stat_fetches >= 14:
                 break
-            if net_stat_fetches >= 8:
-                break
-            m = last10[idx_m]
+            m = deep_pool[idx_m]
             fid = m["fixture_id"]
             checked_stat_fids.add(fid)
             is_h = m["home_id"] == tid
@@ -2239,9 +2653,9 @@ def build_team_deep_profile(
         stat_by_fid.values(), key=lambda x: float(x.get("ts") or 0.0), reverse=True
     )
 
-    # 2-B) Competition-Aware & Stat-Guided Past Lineup Sampling across `last10` + same-comp supplement
-    combined_lu_pool: List[Dict[str, Any]] = list(last10)
-    seen_lu_fids = {m["fixture_id"] for m in last10 if m["fixture_id"] > 0}
+    # 2-B) Deep Past Lineup & Formation Matchup Sampling across `deep_pool` (16 matches) + same-comp supplement
+    combined_lu_pool: List[Dict[str, Any]] = list(deep_pool)
+    seen_lu_fids = {m["fixture_id"] for m in deep_pool if m["fixture_id"] > 0}
     for cm in comp_extra_matches:
         if cm["fixture_id"] > 0 and cm["fixture_id"] not in seen_lu_fids:
             combined_lu_pool.append(cm)
@@ -2293,8 +2707,8 @@ def build_team_deep_profile(
         for prio, idx_m in uncached_candidates:
             if prio >= 9:
                 continue
-            max_lu_calls = 5 if not lineup_by_idx else 4
-            if len(lineup_by_idx) >= 6 or net_lineup_fetches >= max_lu_calls:
+            max_lu_calls = 14 if not lineup_by_idx else 12
+            if len(lineup_by_idx) >= 15 or net_lineup_fetches >= max_lu_calls:
                 break
             if client is None or not client.allow_network:
                 break
@@ -2357,15 +2771,18 @@ def build_team_deep_profile(
                     "xg_against": (st_m_row["opp"].get("xg") if st_m_row else None),
                     "opp_tier": m_opp_t,
                 })
+            m_ts_app = float(m.get("timestamp") or 0.0)
             for sb_it in (subs_m or []):
                 sb_norm = _norm_player_name(sb_it.get("name"))
                 if not sb_norm:
                     continue
                 sb_slot = sub_appearances.setdefault(
                     sb_norm,
-                    {"name": sb_it["name"], "pos": sb_it.get("pos") or "", "bench_apps": 0},
+                    {"name": sb_it["name"], "pos": sb_it.get("pos") or "", "bench_apps": 0, "last_seen_ts": 0.0},
                 )
                 sb_slot["bench_apps"] += 1
+                if m_ts_app > float(sb_slot.get("last_seen_ts") or 0.0):
+                    sb_slot["last_seen_ts"] = m_ts_app
                 if not sb_slot["pos"] and sb_it.get("pos"):
                     sb_slot["pos"] = sb_it["pos"]
 
@@ -2376,19 +2793,21 @@ def build_team_deep_profile(
                 continue
 
             is_same_comp = bool((league_id and m.get("league_id") == league_id) or (m_cat == today_comp_cat))
+            recency_decay = 1.0 if past_lineup_samples < 8 else 0.72
             if today_comp_cat == "FRIENDLY":
-                w_start = 1.0
+                w_start = 1.0 * recency_decay
             elif is_same_comp and today_comp_cat in ("CONTINENTAL", "DOMESTIC_LEAGUE", "NATIONAL_TEAM", "DOMESTIC_CUP"):
-                w_start = 1.35
+                w_start = 1.35 * recency_decay
             elif m_cat in ("DOMESTIC_LEAGUE", "CONTINENTAL", "NATIONAL_TEAM"):
-                w_start = 1.0
+                w_start = 1.0 * recency_decay
             else:
-                w_start = 0.55
+                w_start = 0.55 * recency_decay
 
             past_lineup_samples += 1
             if is_same_comp:
                 same_comp_samples += 1
 
+            m_ts_st = float(m.get("timestamp") or 0.0)
             for slot_idx, pl_it in enumerate(sxi_m):
                 p_norm = _norm_player_name(pl_it["name"])
                 if not p_norm:
@@ -2399,13 +2818,19 @@ def build_team_deep_profile(
                         "name": pl_it["name"],
                         "pos": pl_it.get("pos") or "",
                         "starts": 0,
+                        "recent6_starts": 0,
                         "weighted_starts": 0.0,
                         "same_comp_starts": 0,
                         "fwd_starts": 0,
                         "frontline_starts": 0,
+                        "last_start_ts": 0.0,
                     },
                 )
                 slot_p["starts"] += 1
+                if past_lineup_samples <= 6:
+                    slot_p["recent6_starts"] += 1
+                if m_ts_st > float(slot_p.get("last_start_ts") or 0.0):
+                    slot_p["last_start_ts"] = m_ts_st
                 slot_p["weighted_starts"] = round(slot_p["weighted_starts"] + w_start, 3)
                 if is_same_comp:
                     slot_p["same_comp_starts"] += 1
@@ -2485,6 +2910,129 @@ def build_team_deep_profile(
 
     stat_sample_count = len(per_match_stats)
 
+    # 2-C) 1st-Half vs 2nd-Half Split Shooting & xG Extraction (`/fixtures/statistics?half=true`)
+    half_stat_rows: List[Dict[str, Dict[str, float]]] = []
+    if tid > 0 and per_match_stats:
+        net_half_fetches = 0
+        for st_row in per_match_stats[:6]:
+            hfid = int(st_row["fid"])
+            hts = float(st_row.get("ts") or 0.0)
+            h_cached = _fetch_completed_fixture_half_stats_rows(hfid, hts, store, client, allow_fetch=False)
+            if h_cached is None and client is not None and client.allow_network and net_half_fetches < 5:
+                h_cached = _fetch_completed_fixture_half_stats_rows(hfid, hts, store, client, allow_fetch=True)
+                net_half_fetches += 1
+            parsed_hf = _extract_bilateral_half_stats_for_team(h_cached, tid)
+            if parsed_hf is not None:
+                half_stat_rows.append(parsed_hf)
+
+    def _avg_half_metric(h_bucket: str, m_key: str) -> Optional[float]:
+        vals_h = [r[h_bucket][m_key] for r in half_stat_rows if m_key in r[h_bucket]]
+        return round(sum(vals_h) / len(vals_h), 2) if vals_h else None
+
+    half_stat_matches = len(half_stat_rows)
+    fh_sot_for_pg = _avg_half_metric("own_1h", "sot")
+    sh_sot_for_pg = _avg_half_metric("own_2h", "sot")
+    fh_sot_against_pg = _avg_half_metric("opp_1h", "sot")
+    sh_sot_against_pg = _avg_half_metric("opp_2h", "sot")
+    fh_xg_for_pg = _avg_half_metric("own_1h", "xg")
+    sh_xg_for_pg = _avg_half_metric("own_2h", "xg")
+    fh_xg_against_pg = _avg_half_metric("opp_1h", "xg")
+    sh_xg_against_pg = _avg_half_metric("opp_2h", "xg")
+
+    # 2-D) Per-Player Match Performance Extraction (`/fixtures/players`: Ratings, Key Passes, Tackles+Interceptions, Duels, Dribbles, Saves)
+    raw_player_perf_by_norm: Dict[str, Dict[str, Any]] = {}
+    player_stat_matches = 0
+    if tid > 0 and combined_lu_pool:
+        net_pl_fetches = 0
+        for m_pl in combined_lu_pool[:8]:
+            if str(m_pl.get("comp_category") or "") == "FRIENDLY" and today_comp_cat != "FRIENDLY":
+                continue
+            pfid = int(m_pl.get("fixture_id") or 0)
+            if pfid <= 0:
+                continue
+            pts_m = float(m_pl.get("timestamp") or 0.0)
+            pl_rows = _fetch_completed_fixture_players_rows(pfid, pts_m, store, client, allow_fetch=False)
+            if pl_rows is None and client is not None and client.allow_network and net_pl_fetches < 6 and player_stat_matches < 6:
+                pl_rows = _fetch_completed_fixture_players_rows(pfid, pts_m, store, client, allow_fetch=True)
+                net_pl_fetches += 1
+            if not isinstance(pl_rows, list) or not pl_rows:
+                continue
+            team_pl_blk = next(
+                (tb for tb in pl_rows if isinstance(tb, dict) and _si((tb.get("team") or {}).get("id"), 0) == tid),
+                None,
+            )
+            if not isinstance(team_pl_blk, dict):
+                continue
+            matched_any_pl = False
+            for p_entry in (team_pl_blk.get("players") or []):
+                if not isinstance(p_entry, dict):
+                    continue
+                p_meta = p_entry.get("player") if isinstance(p_entry.get("player"), dict) else {}
+                p_nm_s = str(p_meta.get("name") or "").strip()
+                p_nrm = _norm_player_name(p_nm_s)
+                if not p_nrm:
+                    continue
+                st_arr = p_entry.get("statistics") if isinstance(p_entry.get("statistics"), list) else []
+                if not st_arr or not isinstance(st_arr[0], dict):
+                    continue
+                st0 = st_arr[0]
+                gm0 = st0.get("games") if isinstance(st0.get("games"), dict) else {}
+                mins_pl = _si(gm0.get("minutes"), 0) or 0
+                if mins_pl <= 0:
+                    continue
+                matched_any_pl = True
+                rt_val = _sf(gm0.get("rating"))
+                pos_pl = str(gm0.get("position") or "").strip().upper()[:1]
+                ps0 = st0.get("passes") if isinstance(st0.get("passes"), dict) else {}
+                tk0 = st0.get("tackles") if isinstance(st0.get("tackles"), dict) else {}
+                dl0 = st0.get("duels") if isinstance(st0.get("duels"), dict) else {}
+                dr0 = st0.get("dribbles") if isinstance(st0.get("dribbles"), dict) else {}
+                gl0 = st0.get("goals") if isinstance(st0.get("goals"), dict) else {}
+
+                kp_v = _si(ps0.get("key"), 0) or 0
+                tkl_v = (_si(tk0.get("total"), 0) or 0) + (_si(tk0.get("interceptions"), 0) or 0) + (_si(tk0.get("blocks"), 0) or 0)
+                duel_tot = _si(dl0.get("total"), 0) or 0
+                duel_won = _si(dl0.get("won"), 0) or 0
+                drib_succ = _si(dr0.get("success"), 0) or 0
+                gk_sv = _si(gl0.get("saves"), 0) or 0
+
+                pslot = raw_player_perf_by_norm.setdefault(
+                    p_nrm,
+                    {
+                        "id": _si(p_meta.get("id"), 0) or 0,
+                        "name": p_nm_s,
+                        "pos": pos_pl,
+                        "apps": 0,
+                        "minutes": 0,
+                        "ratings": [],
+                        "key_passes": 0,
+                        "def_actions": 0,
+                        "duels_tot": 0,
+                        "duels_won": 0,
+                        "dribbles_won": 0,
+                        "gk_saves": 0,
+                        "last_played_ts": 0.0,
+                    },
+                )
+                pslot["apps"] += 1
+                pslot["minutes"] += mins_pl
+                if rt_val is not None and 3.0 <= rt_val <= 10.0:
+                    pslot["ratings"].append(rt_val)
+                pslot["key_passes"] += kp_v
+                pslot["def_actions"] += tkl_v
+                pslot["duels_tot"] += duel_tot
+                pslot["duels_won"] += duel_won
+                pslot["dribbles_won"] += drib_succ
+                pslot["gk_saves"] += gk_sv
+                if pts_m > float(pslot.get("last_played_ts") or 0.0):
+                    pslot["last_played_ts"] = pts_m
+                if not pslot["pos"] and pos_pl:
+                    pslot["pos"] = pos_pl
+            if matched_any_pl:
+                player_stat_matches += 1
+        if player_stat_matches >= 6:
+            pass
+
     # 3) Tactical Formation, Coach Bounce & Formation Shift Detection
     coach_info: Optional[Dict[str, Any]] = None
     if tid > 0:
@@ -2510,7 +3058,11 @@ def build_team_deep_profile(
         counts: Dict[str, int] = {}
         for fm, _, _, _ in formations_seq:
             counts[fm] = counts.get(fm, 0) + 1
-        primary_formation = sorted(counts.items(), key=lambda kv: kv[1], reverse=True)[0][0]
+        primary_formation = (
+            str(team_season_st.get("season_main_fm"))
+            if (team_season_st.get("season_main_fm") and int(team_season_st.get("season_main_fm_played") or 0) >= 4)
+            else sorted(counts.items(), key=lambda kv: kv[1], reverse=True)[0][0]
+        )
         if len(formations_seq) >= 3:
             latest_fm = formations_seq[0][0]
             older_fms = [x[0] for x in formations_seq[2:]]
@@ -2851,6 +3403,7 @@ def build_team_deep_profile(
     questionable_count = 0
     ace_missing = False
     missing_names: List[str] = []
+    missing_pid_by_norm: Dict[str, int] = {}
     suspended_names: List[str] = []
     questionable_names: List[str] = []
     if isinstance(injuries_side, dict):
@@ -2858,10 +3411,13 @@ def build_team_deep_profile(
         questionable_recs = injuries_side.get("questionable_records") or []
         ace_missing = bool(injuries_side.get("ace_missing"))
         dup_inj_removed = 0
-        for r in recs[:14]:
+        for r in recs[:16]:
             if isinstance(r, dict):
                 nm = str(r.get("name") or (r.get("player") or {}).get("name") or "").strip()
+                r_pid = _si(r.get("id") or (r.get("player") or {}).get("id"), 0) or 0
                 rsn_txt = f"{r.get('type') or ''} {r.get('reason') or ''}".casefold()
+                if nm and r_pid > 0:
+                    missing_pid_by_norm[_canon_pnorm(nm)] = r_pid
                 if nm and not _append_unique_player(missing_names, nm):
                     dup_inj_removed += 1
                 if nm and any(tok in rsn_txt for tok in ("suspend", "yellow", "red card", "card", "disciplinary", "ban")):
@@ -2936,7 +3492,7 @@ def build_team_deep_profile(
             efid = em["fixture_id"]
             em_ts = float(em.get("timestamp") or 0.0)
             ev_rows = _fetch_completed_fixture_goal_events(efid, em_ts, store, client, allow_fetch=False)
-            if ev_rows is None and allow_net_ev and q_ok_for_events and net_ev_fetches < 4:
+            if ev_rows is None and allow_net_ev and q_ok_for_events and net_ev_fetches < 8:
                 ev_rows = _fetch_completed_fixture_goal_events(efid, em_ts, store, client, allow_fetch=True)
                 net_ev_fetches += 1
             for ev in (ev_rows or []):
@@ -2993,6 +3549,46 @@ def build_team_deep_profile(
                         "goals": int(sc_it.get("goals") or 0),
                         "pos": str(sc_it.get("pos") or "").strip().upper()[:1],
                     }
+
+    season_assists_by_norm: Dict[str, Dict[str, Any]] = {}
+    if tid > 0:
+        primary_dom_lid_a = int(dom_m["league_id"]) if dom_m is not None else (int(league_id) if league_id else 0)
+        primary_dom_yr_a = (_si(dom_m.get("season")) if dom_m is not None else None) or eff_season
+        for ta_lid, ta_yr in ((primary_dom_lid_a, primary_dom_yr_a), (_si(league_id, 0) or 0, eff_season)):
+            if ta_lid <= 0:
+                continue
+            ta_map = _resolve_league_topassists_map(ta_lid, ta_yr, store, client)
+            for as_it in (ta_map.get(str(tid)) or []):
+                as_cn = _canon_pnorm(as_it.get("name"))
+                if not as_cn:
+                    continue
+                prev_ast = (season_assists_by_norm.get(as_cn) or {}).get("assists", -1)
+                if int(as_it.get("assists") or 0) > prev_ast:
+                    season_assists_by_norm[as_cn] = {
+                        "name": str(as_it.get("name") or "").strip(),
+                        "assists": int(as_it.get("assists") or 0),
+                        "key_passes": int(as_it.get("key_passes") or 0),
+                        "pos": str(as_it.get("pos") or "").strip().upper()[:1],
+                    }
+
+    # Canonicalize `raw_player_perf_by_norm` keys via `_canon_pnorm` so lineup/injury/player-stats align 100%
+    player_perf_by_norm: Dict[str, Dict[str, Any]] = {}
+    for raw_pn, pobj in raw_player_perf_by_norm.items():
+        cn_p = _canon_pnorm(pobj.get("name")) or raw_pn
+        dest = player_perf_by_norm.get(cn_p)
+        if dest is None:
+            player_perf_by_norm[cn_p] = dict(pobj)
+        else:
+            dest["apps"] += pobj["apps"]
+            dest["minutes"] += pobj["minutes"]
+            dest["ratings"] = list(dest["ratings"]) + list(pobj["ratings"])
+            dest["key_passes"] += pobj["key_passes"]
+            dest["def_actions"] += pobj["def_actions"]
+            dest["duels_tot"] += pobj["duels_tot"]
+            dest["duels_won"] += pobj["duels_won"]
+            dest["dribbles_won"] += pobj["dribbles_won"]
+            dest["gk_saves"] += pobj["gk_saves"]
+            dest["last_played_ts"] = max(float(dest.get("last_played_ts") or 0.0), float(pobj.get("last_played_ts") or 0.0))
 
     # 5-C) Competition-Aware Core Best-11 & Goal-Proven Ace Striker Synthesis
     pxi: Dict[str, Any] = {}
@@ -3411,6 +4007,170 @@ def build_team_deep_profile(
     expected_xi_season_goals = sum(int((season_goals_by_norm.get(n) or {}).get("goals") or 0) for n in expected_xi_norms)
     missing_season_goals = sum(int((season_goals_by_norm.get(n) or {}).get("goals") or 0) for n in missing_norms)
 
+    # 5-E) Previous-Season Status (`season - 1`), `/teams/statistics` 15-Min Dynamics, Playmaker, Ratings & `/sidelined` Fresh-vs-Long-Term Absence Split
+    prev_season_rank = _si(prev_dom_standings.get("rank"))
+    prev_season_total_teams = _si(prev_dom_standings.get("total_teams")) if prev_season_rank else None
+    prev_pl = _si(prev_dom_standings.get("played")) or 0
+    prev_pts = _si(prev_dom_standings.get("points"))
+    prev_gd = _si(prev_dom_standings.get("goals_diff"))
+    prev_season_ppg = round(prev_pts / prev_pl, 2) if (prev_pl >= 10 and prev_pts is not None) else None
+    prev_season_gd_pg = round(prev_gd / prev_pl, 2) if (prev_pl >= 10 and prev_gd is not None) else None
+
+    ts_gf_tot = int(team_season_st.get("tot_gf_min") or 0)
+    ts_ga_tot = int(team_season_st.get("tot_ga_min") or 0)
+    early_15_gf_share = round(int(team_season_st["early_15_gf"]) / ts_gf_tot, 2) if ts_gf_tot >= 6 else None
+    early_15_ga_share = round(int(team_season_st["early_15_ga"]) / ts_ga_tot, 2) if ts_ga_tot >= 6 else None
+    late_76_gf_share = round(int(team_season_st["late_76_gf"]) / ts_gf_tot, 2) if ts_gf_tot >= 6 else None
+    late_76_ga_share = round(int(team_season_st["late_76_ga"]) / ts_ga_tot, 2) if ts_ga_tot >= 6 else None
+    season_sh_gf_share = round(int(team_season_st["sh_min_gf"]) / ts_gf_tot, 2) if ts_gf_tot >= 6 else None
+    season_sh_ga_share = round(int(team_season_st["sh_min_ga"]) / ts_ga_tot, 2) if ts_ga_tot >= 6 else None
+    season_main_formation = str(team_season_st.get("season_main_fm") or "")
+    season_penalties_scored = int(team_season_st.get("pen_scored") or 0)
+    season_penalties_missed = int(team_season_st.get("pen_missed") or 0)
+
+    # Playmaker / Top Assist Creator Status (`/players/topassists` + recent match key passes/assists)
+    pm_cands: List[Tuple[Tuple[float, ...], str, str, int]] = []
+    active_squad_norms_pm = (
+        set(starter_appearances.keys())
+        | set(sub_appearances.keys())
+        | set(player_perf_by_norm.keys())
+        | set(recent_goals_by_norm.keys())
+        | missing_norms
+        | today_starter_norms
+    )
+    for pm_n in (set(season_assists_by_norm.keys()) | set(player_perf_by_norm.keys()) | set(recent_goals_by_norm.keys())):
+        if pm_n not in active_squad_norms_pm:
+            continue
+        sa_it = season_assists_by_norm.get(pm_n) or {}
+        pp_it = player_perf_by_norm.get(pm_n) or {}
+        rg_it = recent_goals_by_norm.get(pm_n) or {}
+        st_it = starter_appearances.get(pm_n) or {}
+        sea_ast = int(sa_it.get("assists") or 0)
+        rec_ast = int(rg_it.get("assists") or 0)
+        rec_kp = int(pp_it.get("key_passes") or 0)
+        sea_kp = int(sa_it.get("key_passes") or 0)
+        if sea_ast <= 0 and rec_ast <= 0 and rec_kp < 4:
+            continue
+        nm_pm = str(sa_it.get("name") or pp_it.get("name") or rg_it.get("name") or st_it.get("name") or "").strip()
+        if not nm_pm:
+            continue
+        pm_score = (
+            float(sea_ast * 3 + rec_ast * 3 + min(rec_kp, 15)),
+            float(sea_ast + rec_ast),
+            float(max(rec_kp, sea_kp)),
+            float(st_it.get("weighted_starts") or 0.0),
+        )
+        pm_cands.append((pm_score, pm_n, nm_pm, max(sea_ast, rec_ast)))
+    pm_cands.sort(key=lambda x: x[0], reverse=True)
+    top_playmaker_norm = pm_cands[0][1] if pm_cands else ""
+    top_playmaker_name = pm_cands[0][2] if pm_cands else None
+    top_playmaker_assists = pm_cands[0][3] if pm_cands else 0
+    top_playmaker_missing = bool(
+        top_playmaker_norm
+        and (
+            (confirmed_xi and top_playmaker_norm not in today_starter_norms)
+            or (not confirmed_xi and top_playmaker_norm in missing_norms)
+        )
+    )
+
+    # `/fixtures/players` XI Rating, Key-Pass Creation, Defensive Actions & Duel Win Rate
+    xi_ratings_all: List[float] = []
+    xi_kp_pg_sum = 0.0
+    xi_def_pg_sum = 0.0
+    for xn in expected_xi_norms:
+        pp = player_perf_by_norm.get(xn)
+        if not pp or pp["apps"] <= 0:
+            continue
+        if pp["ratings"]:
+            xi_ratings_all.append(sum(pp["ratings"]) / len(pp["ratings"]))
+        xi_kp_pg_sum += pp["key_passes"] / pp["apps"]
+        xi_def_pg_sum += pp["def_actions"] / pp["apps"]
+
+    miss_key_ratings: List[float] = []
+    miss_kp_pg_sum = 0.0
+    miss_def_pg_sum = 0.0
+    for mn_k in missing_norms:
+        pp_m = player_perf_by_norm.get(mn_k)
+        is_reg_m = bool(mn_k in core_norms or int((starter_appearances.get(mn_k) or {}).get("starts") or 0) >= 2)
+        if not pp_m or pp_m["apps"] <= 0:
+            continue
+        if is_reg_m and pp_m["ratings"]:
+            miss_key_ratings.append(sum(pp_m["ratings"]) / len(pp_m["ratings"]))
+        if is_reg_m:
+            miss_kp_pg_sum += pp_m["key_passes"] / pp_m["apps"]
+            miss_def_pg_sum += pp_m["def_actions"] / pp_m["apps"]
+
+    tot_duels_team = sum(int(v["duels_tot"]) for v in player_perf_by_norm.values())
+    won_duels_team = sum(int(v["duels_won"]) for v in player_perf_by_norm.values())
+    tot_drib_team = sum(int(v["dribbles_won"]) for v in player_perf_by_norm.values())
+
+    expected_xi_avg_rating = round(sum(xi_ratings_all) / len(xi_ratings_all), 2) if len(xi_ratings_all) >= 5 else None
+    missing_key_avg_rating = round(sum(miss_key_ratings) / len(miss_key_ratings), 2) if miss_key_ratings else None
+    expected_xi_key_passes_pg = round(xi_kp_pg_sum, 2) if player_stat_matches >= 2 else None
+    missing_key_passes_pg = round(miss_kp_pg_sum, 2) if player_stat_matches >= 2 else None
+    expected_xi_def_actions_pg = round(xi_def_pg_sum, 2) if player_stat_matches >= 2 else None
+    missing_def_actions_pg = round(miss_def_pg_sum, 2) if player_stat_matches >= 2 else None
+    team_duel_win_rate = round(won_duels_team / tot_duels_team, 3) if tot_duels_team >= 40 else None
+    dribbles_won_pg = round(tot_drib_team / player_stat_matches, 2) if player_stat_matches >= 2 else None
+
+    # `/sidelined` + Last-Appearance Date Split: Fresh Key Loss (<= 16 days) vs Adapted Long-Term Absence (>= 28 days / 0 recent starts)!
+    ref_ko_ts = kickoff_ts or time.time()
+    fresh_missing_names: List[str] = []
+    long_term_missing_names: List[str] = []
+    fresh_key_missing_count = 0
+    long_term_absent_count = 0
+    sidelined_calls = 0
+
+    for mn_raw in missing_names:
+        mn_cn = _canon_pnorm(mn_raw)
+        if not mn_cn:
+            continue
+        st_rec = starter_appearances.get(mn_cn) or {}
+        sb_rec = sub_appearances.get(mn_cn) or {}
+        pp_rec = player_perf_by_norm.get(mn_cn) or {}
+        last_seen_ts = max(
+            float(st_rec.get("last_start_ts") or 0.0),
+            float(sb_rec.get("last_seen_ts") or 0.0),
+            float(pp_rec.get("last_played_ts") or 0.0),
+        )
+        days_since_played = ((ref_ko_ts - last_seen_ts) / 86400.0) if (last_seen_ts > 0.0 and ref_ko_ts > last_seen_ts) else None
+        rec6_starts = int(st_rec.get("recent6_starts") or 0)
+        is_important_p = bool(
+            mn_cn in core_norms
+            or mn_cn == ace_norm
+            or mn_cn == top_playmaker_norm
+            or rec6_starts >= 2
+            or int((season_goals_by_norm.get(mn_cn) or {}).get("goals") or 0) >= 3
+            or int((season_assists_by_norm.get(mn_cn) or {}).get("assists") or 0) >= 3
+        )
+
+        sidelined_days: Optional[int] = None
+        cand_pid = missing_pid_by_norm.get(mn_cn) or int(pp_rec.get("id") or 0)
+        if cand_pid > 0 and sidelined_calls < 5 and (is_important_p or days_since_played is None):
+            sidelined_days = _resolve_player_sidelined_days(cand_pid, ref_ko_ts, store, client)
+            sidelined_calls += 1
+
+        eff_absent_days = float(sidelined_days) if sidelined_days is not None else days_since_played
+        is_long_term_out = bool(
+            (eff_absent_days is not None and eff_absent_days >= 25.0 and rec6_starts <= 1)
+            or (eff_absent_days is None and past_lineup_samples >= 6 and int(st_rec.get("starts") or 0) == 0 and int(sb_rec.get("bench_apps") or 0) == 0)
+        )
+        is_fresh_out = bool(
+            not is_long_term_out
+            and (
+                mn_cn in suspended_norms
+                or (eff_absent_days is not None and eff_absent_days <= 16.0)
+                or rec6_starts >= 3
+            )
+        )
+
+        if is_long_term_out:
+            long_term_absent_count += 1
+            long_term_missing_names.append(mn_raw)
+        elif is_fresh_out and is_important_p:
+            fresh_key_missing_count += 1
+            fresh_missing_names.append(mn_raw)
+
     return {
         "_formation_matchup_log": formation_matchup_log,
         "team_id": tid or None,
@@ -3632,6 +4392,44 @@ def build_team_deep_profile(
         "rotation_reason_ko": rotation_reason_ko,
         "rotation_reason_short": rotation_reason_short,
         "ace_starting": ace_starting,
+        "prev_season_rank": prev_season_rank,
+        "prev_season_total_teams": prev_season_total_teams,
+        "prev_season_ppg": prev_season_ppg,
+        "prev_season_gd_pg": prev_season_gd_pg,
+        "early_15_gf_share": early_15_gf_share,
+        "early_15_ga_share": early_15_ga_share,
+        "late_76_gf_share": late_76_gf_share,
+        "late_76_ga_share": late_76_ga_share,
+        "season_sh_gf_share": season_sh_gf_share,
+        "season_sh_ga_share": season_sh_ga_share,
+        "season_main_formation": season_main_formation,
+        "season_penalties_scored": season_penalties_scored,
+        "season_penalties_missed": season_penalties_missed,
+        "half_stat_matches": half_stat_matches,
+        "fh_sot_for_pg": fh_sot_for_pg,
+        "sh_sot_for_pg": sh_sot_for_pg,
+        "fh_sot_against_pg": fh_sot_against_pg,
+        "sh_sot_against_pg": sh_sot_against_pg,
+        "fh_xg_for_pg": fh_xg_for_pg,
+        "sh_xg_for_pg": sh_xg_for_pg,
+        "fh_xg_against_pg": fh_xg_against_pg,
+        "sh_xg_against_pg": sh_xg_against_pg,
+        "player_stat_matches": player_stat_matches,
+        "expected_xi_avg_rating": expected_xi_avg_rating,
+        "missing_key_avg_rating": missing_key_avg_rating,
+        "expected_xi_key_passes_pg": expected_xi_key_passes_pg,
+        "missing_key_passes_pg": missing_key_passes_pg,
+        "expected_xi_def_actions_pg": expected_xi_def_actions_pg,
+        "missing_def_actions_pg": missing_def_actions_pg,
+        "team_duel_win_rate": team_duel_win_rate,
+        "dribbles_won_pg": dribbles_won_pg,
+        "top_playmaker_name": top_playmaker_name,
+        "top_playmaker_assists": top_playmaker_assists,
+        "top_playmaker_missing": top_playmaker_missing,
+        "fresh_key_missing_count": fresh_key_missing_count,
+        "long_term_absent_count": long_term_absent_count,
+        "fresh_missing_names": fresh_missing_names[:6],
+        "long_term_missing_names": long_term_missing_names[:6],
     }
 
 
@@ -3646,6 +4444,8 @@ def _resolve_standings_pair(
     is_friendly_only: bool,
     store: RuntimeCacheStore,
     client: Optional[ApiSportsClient] = None,
+    *,
+    exact_season_only: bool = False,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Resolve League / Continental League-Phase / Group standings + exact point-zone cutoffs (`top_zone_min_pts`, `danger_zone_max_pts`)."""
     if is_friendly_only or not league_id or not (home_id or away_id):
@@ -3653,11 +4453,13 @@ def _resolve_standings_pair(
 
     lid = int(league_id)
     table_map: Optional[Dict[str, Dict[str, Any]]] = None
-    for s_try in (season, season - 1):
-        if s_try < 2020:
+    seasons_to_try = (season,) if exact_season_only else (season, season - 1)
+    for s_try in seasons_to_try:
+        if s_try < 2019:
             continue
         ckey = f"standings_v22_{lid}_{s_try}"
-        cached_map = store.get_general(ckey, max_age_hours=24.0)
+        max_h = (24.0 * 30.0) if (exact_season_only or s_try < season) else 24.0
+        cached_map = store.get_general(ckey, max_age_hours=max_h)
         if isinstance(cached_map, dict):
             if cached_map.get("_empty"):
                 continue
@@ -3825,6 +4627,7 @@ def _resolve_fixture_injuries(
                 continue
             t_id = _si((row.get("team") or {}).get("id"), 0) or 0
             pl = row.get("player") or {}
+            pid_inj = _si(pl.get("id"), 0) or 0
             nm = str(pl.get("name") or "").strip()
             tp = str(pl.get("type") or "").strip()
             rsn = str(pl.get("reason") or "").strip()
@@ -3832,7 +4635,7 @@ def _resolve_fixture_injuries(
                 continue
             tp_low = tp.casefold()
             is_questionable = ("questionable" in tp_low or "doubtful" in tp_low) and "missing" not in tp_low
-            rec_item = {"name": nm, "type": tp, "reason": rsn}
+            rec_item: Dict[str, Any] = {"id": pid_inj, "name": nm, "type": tp, "reason": rsn}
 
             if home_id and t_id == int(home_id) and nm not in seen_h:
                 seen_h.add(nm)
@@ -4289,18 +5092,24 @@ def extract_match_dossier(
     own_store = store is None
     st = store or RuntimeCacheStore()
     try:
-        # Imminent-Match & Toto-14 Quota Priority Guard:
-        # When daily remaining quota enters conservation band (`<= 2,700`), defer cold network fetches
-        # for distant matches (`> 30h` away) so today's fixtures, Toto 14, and Live Scores NEVER starve!
+        # Mode B — 24h Same-Day Full-Depth Priority + Surplus Next-Day Expansion Guard:
+        # - Reserve `1,500` calls strictly for 15s Live Scores, Settlement & Confirmed XI watchers.
+        # - Every match kicking off within 24h (`hrs_to_ko <= 24.5`) and Toto 14 receives 100% full API depth all the way down to `1,500`.
+        # - Matches >24.5h away are analyzed in full when remaining quota has surplus (`> 3,500`), and deferred on heavy weekend slates (`<= 3,500`).
         eff_client = client
+        deferred_by_sameday_priority = False
         if client is not None and client.allow_network:
             raw_ko_ts = parse_kst_timestamp(match.get("match_time") or match.get("time"))
             hrs_to_ko = ((raw_ko_ts - time.time()) / 3600.0) if raw_ko_ts is not None else 12.0
             is_toto14_item = str(match.get("id") or "").startswith("G011_") or bool(match.get("toto_match_id"))
             q_rem = client.get_quota_status()["remaining"]
             live_vault = min(max(int(API_LIVE_RESERVE or 1500), 1000), 1800)
-            if q_rem <= live_vault or (q_rem <= live_vault + 1200 and hrs_to_ko > 30.0 and not is_toto14_item):
+            sameday_surplus_gate = max(live_vault + 2000, 3500)
+            if q_rem <= live_vault:
                 eff_client = None
+            elif hrs_to_ko > 24.5 and not is_toto14_item and q_rem <= sameday_surplus_gate:
+                eff_client = None
+                deferred_by_sameday_priority = True
 
         ident = resolve_fixture_identity(match, st, client=eff_client, smart_map=smart_map)
         fid = ident["fixture_id"]
@@ -4546,7 +5355,11 @@ def extract_match_dossier(
 
         if not hid or not aid or (not h_has_form and not a_has_form):
             data_state = "DATA_PENDING"
-            data_reason = "해외 API 팀 매핑 및 양 팀 최근 전적·실전 스탯 수집 대기 중입니다."
+            data_reason = (
+                "당일(24시간 내) 경기 우선 심층분석 가동 중 — 킥오프 24시간 전 자동 풀데이터 오픈됩니다."
+                if deferred_by_sameday_priority
+                else "해외 API 팀 매핑 및 양 팀 최근 전적·실전 스탯 수집 대기 중입니다."
+            )
         elif not h_has_form or not a_has_form:
             missing_side_nm = home_ko if not h_has_form else away_ko
             data_state = "DATA_PENDING"
@@ -4587,15 +5400,17 @@ def extract_match_dossier(
         else:
             pred_alerts: List[str] = []
             for tm_nm, prof_s in ((home_ko, home_prof), (away_ko, away_prof)):
+                fresh_c = int(prof_s.get("fresh_key_missing_count") or 0)
                 miss_core = int(prof_s.get("expected_missing_core_count") or 0)
                 susp_c = int(prof_s.get("key_suspended_count") or 0)
-                if miss_core >= 3:
+                if fresh_c >= 2 or (miss_core >= 3 and fresh_c >= 1) or susp_c >= 1:
+                    cnt_show = fresh_c if fresh_c >= 2 else max(fresh_c, miss_core)
                     s_tag = f"·징계{susp_c}" if susp_c > 0 else ""
-                    pred_alerts.append(f"{tm_nm} 주전{miss_core}명결장예상{s_tag}")
+                    pred_alerts.append(f"{tm_nm} 핵심{cnt_show}명이탈{s_tag}")
             if pred_alerts:
                 lu_badge = f"🔮 예상베스트11 · {'/'.join(pred_alerts)}"
             else:
-                lu_badge = "🔮 예상베스트11·전술 분석"
+                lu_badge = "🔮 예상베스트11·심층 분석"
 
         return {
             "fixture_id": fid,
