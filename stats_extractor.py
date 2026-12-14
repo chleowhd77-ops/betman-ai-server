@@ -30,6 +30,7 @@ import math
 import re
 import sqlite3
 import time
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -102,8 +103,41 @@ def _json_loads(raw: Any) -> Any:
         return None
 
 
+_LATIN_CHAR_FOLD = str.maketrans({
+    "ø": "o", "Ø": "o", "ł": "l", "Ł": "l", "ß": "ss",
+    "æ": "ae", "Æ": "ae", "œ": "oe", "Œ": "oe", "đ": "d", "Đ": "d",
+})
+
+
+def _strip_accents_player(name: Any) -> str:
+    raw = str(name or "").translate(_LATIN_CHAR_FOLD)
+    decomposed = unicodedata.normalize("NFKD", raw)
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+
+
 def _norm_player_name(name: Any) -> str:
-    return re.sub(r"[^a-z0-9가-힣]", "", str(name or "").casefold())
+    return re.sub(r"[^a-z0-9가-힣]", "", _strip_accents_player(name).casefold())
+
+
+def _player_init_surname_key(name: Any) -> Tuple[str, bool]:
+    tokens = re.findall(r"[a-z0-9가-힣]+", _strip_accents_player(name).casefold())
+    if len(tokens) >= 2 and tokens[0][0].isalpha():
+        rest = "".join(tokens[1:])
+        if len(rest) >= 3:
+            return f"{tokens[0][0]}_{rest}", (len(tokens[0]) == 1)
+    return "", False
+
+
+def _is_same_player_alias(name_a: Any, name_b: Any) -> bool:
+    na = _norm_player_name(name_a)
+    nb = _norm_player_name(name_b)
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    ika, aba = _player_init_surname_key(name_a)
+    ikb, abb = _player_init_surname_key(name_b)
+    return bool(ika and ika == ikb and (aba or abb))
 
 
 def _table_exists(conn: Optional[sqlite3.Connection], table_name: str) -> bool:
@@ -2774,7 +2808,45 @@ def build_team_deep_profile(
         season_venue_win_rate = None
         season_venue_unbeaten_rate = None
 
-    # 5) Parse Injuries, Disciplinary Suspensions & Confirmed XI first!
+    # 5) Squad Player-Alias Resolver (merges abbreviated `O. El Hilali` & full `Omar El Hilali` into 1 player)
+    ik_to_roster: Dict[str, List[Tuple[str, bool]]] = {}
+    for p_n_k, p_obj_k in {**sub_appearances, **starter_appearances}.items():
+        ik_k, ab_k = _player_init_surname_key(p_obj_k.get("name"))
+        if ik_k:
+            slot_ik = ik_to_roster.setdefault(ik_k, [])
+            if all(ex_n != p_n_k for ex_n, _ in slot_ik):
+                slot_ik.append((p_n_k, ab_k))
+    unique_roster_ik_map: Dict[str, Tuple[str, bool]] = {
+        ik_k: n_list[0] for ik_k, n_list in ik_to_roster.items() if len(n_list) == 1
+    }
+
+    def _canon_pnorm(raw_nm: Any) -> str:
+        base_n = _norm_player_name(raw_nm)
+        if not base_n:
+            return ""
+        if base_n in starter_appearances or base_n in sub_appearances:
+            return base_n
+        ik_c, ab_c = _player_init_surname_key(raw_nm)
+        if ik_c and ik_c in unique_roster_ik_map:
+            ros_norm, ros_ab = unique_roster_ik_map[ik_c]
+            if ab_c or ros_ab:
+                return ros_norm
+        return base_n
+
+    def _append_unique_player(target_lst: List[str], cand_nm: str) -> bool:
+        clean_c = str(cand_nm or "").strip()
+        if not clean_c:
+            return False
+        c_cn = _canon_pnorm(clean_c)
+        for idx_ex, ex_nm in enumerate(target_lst):
+            if _is_same_player_alias(clean_c, ex_nm) or (c_cn and c_cn == _canon_pnorm(ex_nm)):
+                if "." in ex_nm and "." not in clean_c and len(clean_c) > len(ex_nm):
+                    target_lst[idx_ex] = clean_c
+                return False
+        target_lst.append(clean_c)
+        return True
+
+    # Parse Injuries, Disciplinary Suspensions & Confirmed XI
     inj_count = 0
     questionable_count = 0
     ace_missing = False
@@ -2784,26 +2856,27 @@ def build_team_deep_profile(
     if isinstance(injuries_side, dict):
         recs = injuries_side.get("records") or injuries_side.get("players") or []
         questionable_recs = injuries_side.get("questionable_records") or []
-        inj_count = _si(injuries_side.get("count"), len(recs)) or 0
-        questionable_count = _si(injuries_side.get("questionable_count"), len(questionable_recs)) or 0
         ace_missing = bool(injuries_side.get("ace_missing"))
+        dup_inj_removed = 0
         for r in recs[:14]:
             if isinstance(r, dict):
                 nm = str(r.get("name") or (r.get("player") or {}).get("name") or "").strip()
                 rsn_txt = f"{r.get('type') or ''} {r.get('reason') or ''}".casefold()
-                if nm and nm not in missing_names:
-                    missing_names.append(nm)
+                if nm and not _append_unique_player(missing_names, nm):
+                    dup_inj_removed += 1
                 if nm and any(tok in rsn_txt for tok in ("suspend", "yellow", "red card", "card", "disciplinary", "ban")):
-                    if nm not in suspended_names:
-                        suspended_names.append(nm)
+                    _append_unique_player(suspended_names, nm)
         for qr in questionable_recs[:8]:
             if isinstance(qr, dict):
                 qnm = str(qr.get("name") or "").strip()
-                if qnm and qnm not in questionable_names:
-                    questionable_names.append(qnm)
+                if qnm and not any(_is_same_player_alias(qnm, mn) or _canon_pnorm(qnm) == _canon_pnorm(mn) for mn in missing_names):
+                    _append_unique_player(questionable_names, qnm)
+        raw_inj_cnt = max(0, (_si(injuries_side.get("count"), len(recs)) or 0) - dup_inj_removed)
+        inj_count = max(raw_inj_cnt, len(missing_names))
+        questionable_count = len(questionable_names)
 
-    missing_norms = {_norm_player_name(nm) for nm in missing_names if _norm_player_name(nm)}
-    quest_norms = {_norm_player_name(nm) for nm in questionable_names if _norm_player_name(nm)}
+    missing_norms = {_canon_pnorm(nm) for nm in missing_names if _canon_pnorm(nm)}
+    quest_norms = {_canon_pnorm(nm) for nm in questionable_names if _canon_pnorm(nm)}
 
     confirmed_xi = False
     confirmed_formation = ""
@@ -2819,7 +2892,7 @@ def build_team_deep_profile(
             starters_list = [str(x) for x in official_lineups[str(tid)]]
         if len(starters_list) >= 11:
             confirmed_xi = True
-    today_starter_norms = {_norm_player_name(nm) for nm in starters_list if _norm_player_name(nm)}
+    today_starter_norms = {_canon_pnorm(nm) for nm in starters_list if _canon_pnorm(nm)}
 
     # 5-B) Real Goalscorer & Card Suspension/Accumulation Evidence (`/fixtures/events` + `/players/topscorers`)
     recent_goals_by_norm: Dict[str, Dict[str, Any]] = {}
@@ -2874,7 +2947,7 @@ def build_team_deep_profile(
                 ev_tp = str(ev.get("type") or "").strip().casefold()
                 det_low = str(ev.get("detail") or "").strip().casefold()
                 pl_nm = str((ev.get("player") or {}).get("name") or "").strip()
-                pl_norm = _norm_player_name(pl_nm)
+                pl_norm = _canon_pnorm(pl_nm)
 
                 if ev_tp == "goal":
                     if "missed" in det_low or "own goal" in det_low:
@@ -2883,19 +2956,20 @@ def build_team_deep_profile(
                         g_slot = recent_goals_by_norm.setdefault(pl_norm, {"name": pl_nm, "goals": 0, "assists": 0})
                         g_slot["goals"] += 1
                     as_nm = str((ev.get("assist") or {}).get("name") or "").strip()
-                    as_norm = _norm_player_name(as_nm)
+                    as_norm = _canon_pnorm(as_nm)
                     if as_norm:
                         a_slot = recent_goals_by_norm.setdefault(as_norm, {"name": as_nm, "goals": 0, "assists": 0})
                         a_slot["assists"] += 1
                 elif ev_tp == "card" and pl_norm:
                     if "red card" in det_low or "second yellow" in det_low:
                         if efid == prev_elig_fid and not confirmed_xi:
-                            if pl_nm not in suspended_names:
-                                suspended_names.append(pl_nm)
-                            if pl_nm not in missing_names:
-                                missing_names.append(pl_nm)
+                            _append_unique_player(suspended_names, pl_nm)
+                            added_new_miss = _append_unique_player(missing_names, pl_nm)
                             missing_norms.add(pl_norm)
-                            inj_count = max(inj_count, len(missing_names))
+                            if added_new_miss:
+                                inj_count = max(inj_count + 1, len(missing_names))
+                            else:
+                                inj_count = max(inj_count, len(missing_names))
                     elif "yellow" in det_low and idx_em < 5:
                         y_slot = recent_yellows_by_norm.setdefault(pl_norm, {"name": pl_nm, "yellows": 0})
                         y_slot["yellows"] += 1
@@ -2909,7 +2983,7 @@ def build_team_deep_profile(
                 continue
             ts_map = _resolve_league_topscorers_map(ts_lid, ts_yr, store, client)
             for sc_it in (ts_map.get(str(tid)) or []):
-                sc_norm = _norm_player_name(sc_it.get("name"))
+                sc_norm = _canon_pnorm(sc_it.get("name"))
                 if not sc_norm:
                     continue
                 prev_g = (season_goals_by_norm.get(sc_norm) or {}).get("goals", 0)
@@ -3044,18 +3118,18 @@ def build_team_deep_profile(
 
     core_11_raw = pxi.get("core_11") or []
     core_norms = {
-        _norm_player_name(p.get("name") if isinstance(p, dict) else p)
+        _canon_pnorm(p.get("name") if isinstance(p, dict) else p)
         for p in core_11_raw
-        if _norm_player_name(p.get("name") if isinstance(p, dict) else p)
+        if _canon_pnorm(p.get("name") if isinstance(p, dict) else p)
     }
     same_comp_norms = {
-        _norm_player_name(nm)
+        _canon_pnorm(nm)
         for nm in (pxi.get("same_comp_regulars") or [])
-        if _norm_player_name(nm)
+        if _canon_pnorm(nm)
     }
     ace_info = pxi.get("ace_striker") if isinstance(pxi.get("ace_striker"), dict) else {}
     ace_name = str(ace_info.get("name") or "").strip()
-    ace_norm = _norm_player_name(ace_name)
+    ace_norm = _canon_pnorm(ace_name)
 
     key_injuries_count = len(missing_norms & core_norms) if core_norms else 0
     if ace_norm and ace_norm in missing_norms:
@@ -3066,7 +3140,7 @@ def build_team_deep_profile(
     for cp in core_11_raw:
         if not isinstance(cp, dict):
             continue
-        cnm_n = _norm_player_name(cp.get("name"))
+        cnm_n = _canon_pnorm(cp.get("name"))
         if not cnm_n:
             continue
         st_app = starter_appearances.get(cnm_n) or {}
@@ -3321,7 +3395,7 @@ def build_team_deep_profile(
     )
     expected_xi_questionable_count = len(expected_xi_norms & quest_norms) if predicted_xi_ready else 0
 
-    suspended_norms = {_norm_player_name(nm) for nm in suspended_names if _norm_player_name(nm)}
+    suspended_norms = {_canon_pnorm(nm) for nm in suspended_names if _canon_pnorm(nm)}
     suspended_count = len(suspended_names)
     key_suspended_count = len(suspended_norms & core_norms) if core_norms else 0
 

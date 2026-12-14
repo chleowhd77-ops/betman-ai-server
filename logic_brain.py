@@ -2,7 +2,7 @@
 """D.J SPORTS ANALYTICS — Complete Full-Dossier Pure Football Causal Engine (`logic_brain.py`).
 
 Fully Drop-in Compatible with `collector.py`, `stats_extractor.py`, `market_collector.py`, and `app.py`:
-- Exports `ENGINE_VERSION` (`DJ_PURE_CAUSAL_V51`) and `analyze_full_round(...)` with exact schema parity.
+- Exports `ENGINE_VERSION` (`DJ_PURE_CAUSAL_V52`) and `analyze_full_round(...)` with exact schema parity.
 - Consumes 100-pct of collected match dossier (28), team profile (206), H2H (26), environment (5), overseas market (26),
   and Betman board items in active causal decision logic — ZERO read-and-discarded dead variables.
 - ZERO Betman/Overseas odds interference in pure expected score (`hg:ag`) derivation (Stages 1~3),
@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from market_collector import analyze_betman_board, build_offered_options, parse_kst_timestamp
 
-ENGINE_VERSION: str = "DJ_PURE_CAUSAL_V51"
+ENGINE_VERSION: str = "DJ_PURE_CAUSAL_V52"
 _PCT_CHAR: str = chr(37)
 
 
@@ -2289,8 +2289,8 @@ def _inspect_board_totals_design(
         main_tl <= 2.0
         or (u_25 > 1.0 and o_25 > 1.0 and u_25 + 0.25 <= o_25)
     )
-    bm_hcap_steam_home = bool(any("핸디승" in s for s in steam_opts) or any("핸디패" in r for r in rev_opts))
-    bm_hcap_steam_away = bool(any("핸디패" in s for s in steam_opts) or any("핸디승" in r for r in rev_opts))
+    bm_hcap_steam_home = bool(any("핸디승" in s for s in steam_opts) and not any("핸디승" in r for r in rev_opts))
+    bm_hcap_steam_away = bool(any("핸디패" in s for s in steam_opts) and not any("핸디패" in r for r in rev_opts))
 
     return {
         "main_tl": main_tl,
@@ -3597,12 +3597,12 @@ def _synthesize_5step_match(
     options = board.get("offered_options") or []
     bm_tot = _inspect_board_totals_design(board, options)
 
-    bm_steam_sides = [sd for sd, d in drift_1x2.items() if _fn(d, 0.0) <= -0.04]
-    if bm_tot["bm_hcap_steam_home"] and "home" not in bm_steam_sides:
-        bm_steam_sides.append("home")
-    if bm_tot["bm_hcap_steam_away"] and "away" not in bm_steam_sides:
-        bm_steam_sides.append("away")
     bm_rev_sides = [sd for sd, d in drift_1x2.items() if _fn(d, 0.0) >= 0.05]
+    bm_steam_sides = [sd for sd, d in drift_1x2.items() if _fn(d, 0.0) <= -0.04]
+    if bm_tot["bm_hcap_steam_home"] and "home" not in bm_steam_sides and "home" not in bm_rev_sides:
+        bm_steam_sides.append("home")
+    if bm_tot["bm_hcap_steam_away"] and "away" not in bm_steam_sides and "away" not in bm_rev_sides:
+        bm_steam_sides.append("away")
 
     if bm_oh > 1.0 and bm_oa > 1.0 and abs(bm_oh - bm_oa) >= 0.28:
         fav_side = "home" if bm_oh < bm_oa else "away"
@@ -4285,16 +4285,19 @@ def _perturbation_survival_stats(
     if not isinstance(opt, dict) or tot_1g == 0:
         return 0, tot_1g, 0, False
 
+    hp_p = synth.get("hp") or {}
+    ap_p = synth.get("ap") or {}
     open_upward = bool(
         synth.get("bilateral_firepower_clash")
-        or synth.get("totals_over_supported")
+        or synth.get("shootout_env")
         or synth.get("match_tempo_regime") == "BILATERAL_OPEN_SHOOTOUT"
+        or ((hp_p.get("open_high_tempo") or ap_p.get("open_high_tempo") or synth.get("defense_leak_clash")) and (hg + ag) >= 3)
     )
     locked_downward = bool(
         synth.get("low_tempo_locked_game")
-        or synth.get("totals_under_supported")
         or synth.get("short_rest_vs_shell_cap")
         or synth.get("match_tempo_regime") == "LOCKED_LOW_TEMPO"
+        or ((hp_p.get("controlled_low_tempo") or ap_p.get("controlled_low_tempo")) and (hg + ag) <= 2)
     )
 
     surv_1g = 0
@@ -4357,8 +4360,8 @@ def _is_valid_proto_defensive_option(
 ) -> Tuple[bool, str]:
     """Check if an open option winning on `(hg, ag)` is causally valid for `프로토 LIVE`.
 
-    - ZERO static odds height comparisons!
-    - Judges solely by pure football defense/tempo/caliber evidence, structural line placement, and opening-to-current odds movement flow (`steam`).
+    - ZERO odds height or odds movement vetoes: odds never disqualify a football-derived `프로토 LIVE` candidate.
+    - Judges strictly by pure Stage 1~3 football evidence (score, defense/firepower/caliber) and menu role.
     """
     if _fn(opt.get("decimal_odds"), 0.0) <= 1.0 or not _option_wins_on_score(opt, hg, ag):
         return False, "스코어 불일치"
@@ -4369,8 +4372,6 @@ def _is_valid_proto_defensive_option(
     tot_g = hg + ag
 
     board = synth["board"]
-    ov = synth["ov"]
-    bm_tot = synth["bm_tot"]
     hp = synth["hp"]
     ap = synth["ap"]
     dom_side = synth["dom_side"]
@@ -4383,54 +4384,39 @@ def _is_valid_proto_defensive_option(
                 return False, "보조 상위 언더 회피 배제"
             if ln >= 3.25 and tot_g >= 3 and not allow_hi_under:
                 return False, "3골+ 개방 스코어에 상위 언더 배제"
-            over_flow_active = bool(ov["tot_steam"] == "over" or bm_tot["bm_tot_steam"] == "over")
-            pitch_open_for_over = bool(hp["open_high_tempo"] or ap["open_high_tempo"] or synth.get("defense_leak_clash"))
-            if over_flow_active and pitch_open_for_over and not synth.get("low_tempo_locked_game") and not synth.get("short_rest_vs_shell_cap"):
-                return False, "오버 배당하락 흐름·개방 템포 역행 배제"
             return True, "정석 언더 방어"
         if sd == "over":
             if ln <= 1.75 and main_tline > 1.85:
                 return False, "보조 하위 1.5 오버 회피 배제"
             if ln > main_tline + 0.55 and tot_g < int(round(ln + 0.5)):
                 return False, "과도한 상위 기준점 오버 배제"
-            if synth.get("low_tempo_locked_game") and not synth.get("totals_over_supported"):
-                return False, "저템포 수비제어 흐름에 역배 오버 배제"
-            under_flow_active = bool(ov["tot_steam"] == "under" or bm_tot["bm_tot_steam"] == "under")
-            low_line_lock = bool(
-                ov["ov_low_totals_line_open"]
-                and (hp["controlled_low_tempo"] or ap["controlled_low_tempo"] or hp["solid_defense"] or ap["solid_defense"])
+            pitch_over_open = bool(
+                synth.get("bilateral_firepower_clash")
+                or synth.get("shootout_env")
+                or hp["open_high_tempo"]
+                or ap["open_high_tempo"]
+                or synth.get("defense_leak_clash")
             )
-            if (under_flow_active or low_line_lock) and not synth.get("bilateral_firepower_clash") and abs(hg - ag) <= 1:
-                return False, "언더 배당하락 흐름·수비제어 접전에 무리한 오버 배제"
+            if synth.get("low_tempo_locked_game") and not pitch_over_open:
+                return False, "저템포 수비제어 흐름에 무리한 오버 배제"
             return True, "정석 오버 관통"
         return False, "비정상 언오버"
 
     if mk == "handicap":
         if sd == "draw":
-            # Exact-margin `±핸디무` has 0 perturbation buffer -> belongs strictly to `관리자픽` decisive strikes, not `프로토 LIVE` wide defense!
             return False, "정확한 골차 핀포인트(±핸디무)는 관리자픽 전용"
         is_plus = bool((sd == "home" and ln > 0.0) or (sd == "away" and ln < 0.0))
         if not is_plus:
-            # Minus handicap in `프로토 LIVE` is never needed when `일반 승·패` is open and strictly wider!
             w_same = _opt_1x2(options, sd)
             if w_same is not None:
                 return False, "프로토 LIVE는 마핸 대신 더 넓은 일반 승·패/언오버 우선"
             return True, "기준점 마핸"
 
-        # Plus-handicap (`+1 / +2 / +3`): verify via pure football shield integrity & movement flow (ZERO static odds comparison!)
         sh_p = hp if sd == "home" else ap
-        opp_side = _opp_side(sd)
         opp_p = ap if sd == "home" else hp
-        opp_hcap_steaming = bool(
-            opp_side in ov["ah_steam_sides"]
-            or ov["ah_line_deepened_side"] == opp_side
-            or (opp_side == "home" and bm_tot["bm_hcap_steam_home"])
-            or (opp_side == "away" and bm_tot["bm_hcap_steam_away"])
-        )
         if (sd == "home" and synth.get("away_division_mismatch")) or (sd == "away" and synth.get("home_division_mismatch")):
             return False, "하부리그 체급 열세팀 플핸 방어 배제"
         if dom_side in ("home", "away") and sd != dom_side:
-            # Taking `+2/+3 플핸` on the predicted LOSING side against our predicted winner (`dom_side`) requires genuine multi-goal loss resistance & non-explosive opponent!
             if abs(ln) < 1.8:
                 return False, "우세팀 반대편 플핸 불일치"
             if (
@@ -4445,15 +4431,9 @@ def _is_valid_proto_defensive_option(
                 return False, "수비불안 열세팀 +2 플핸 배제"
             if opp_p["explosive_firepower"] or opp_p["dominant_firepower"]:
                 return False, "상대 멀티골 화력 우세 속 열세팀 +2 플핸 배제"
-            if opp_hcap_steaming:
-                return False, "상대 마핸 배당하락·기준점강화 흐름 역행 플핸 배제"
         else:
-            # When `sd == dom_side` or `hg == ag`, only exclude `abs(ln) >= 1.8` if broken defense faces dominant firepower or active opposing handicap steam
-            if abs(ln) >= 1.8:
-                if (sh_p["severe_def_collapse"] or sh_p["heavy_rotation"]) and (opp_p["dominant_firepower"] or opp_p["explosive_firepower"]):
-                    return False, "수비붕괴·상대화력 압도 구도 보조 플핸 배제"
-                if opp_hcap_steaming and (sh_p["keeper_siege_stressed"] or sh_p["leaking_defense"]):
-                    return False, "수비과부하·상대 마핸 흐름 강화 역행 플핸 배제"
+            if abs(ln) >= 1.8 and (sh_p["severe_def_collapse"] or sh_p["heavy_rotation"]) and (opp_p["dominant_firepower"] or opp_p["explosive_firepower"]):
+                return False, "수비붕괴·상대화력 압도 구도 보조 플핸 배제"
         return True, "승·무 동시방어 플핸"
 
     if mk == "1x2":
