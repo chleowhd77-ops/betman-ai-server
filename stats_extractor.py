@@ -1343,37 +1343,93 @@ def _parse_stat_array(stat_items: Sequence[Dict[str, Any]]) -> Dict[str, float]:
     return parsed
 
 
-def _extract_past_lineup_team_detail(
+def _classify_formation_family(fm_str: str) -> str:
+    """Classify formation string into structural tactical family (`BACK3_5`, `BACK4_COMPACT`, `BACK4_HIGH_ATTACK`, `UNKNOWN`)."""
+    nums = [int(x) for x in re.findall(r"\d+", str(fm_str or "").strip())]
+    if len(nums) < 3:
+        return "UNKNOWN"
+    d_cnt = nums[0]
+    a_cnt = nums[-1]
+    fm_norm = "-".join(str(x) for x in nums)
+    if d_cnt in (3, 5):
+        return "BACK3_5"
+    if d_cnt == 4:
+        if fm_norm in ("4-4-2", "4-5-1", "4-1-4-1", "4-4-1-1", "4-2-2-2") or (len(nums) == 3 and a_cnt <= 2 and nums[1] >= 4):
+            return "BACK4_COMPACT"
+        return "BACK4_HIGH_ATTACK"
+    return "UNKNOWN"
+
+
+def _extract_past_lineup_bilateral_detail(
     lu_past: Any,
     tid: int,
-) -> Tuple[str, List[Dict[str, str]]]:
-    """Extract `(formation, start_xi_list)` for `tid` from cached or raw API `/fixtures/lineups`."""
+) -> Tuple[str, List[Dict[str, str]], List[Dict[str, str]], str]:
+    """Extract `(own_formation, own_start_xi, own_substitutes, opp_formation)` from cached or raw `/fixtures/lineups` (ZERO extra API calls)."""
     if tid <= 0 or not lu_past:
-        return "", []
+        return "", [], [], ""
+    own_fmt = ""
+    opp_fmt = ""
+    own_sxi: List[Dict[str, str]] = []
+    own_subs: List[Dict[str, str]] = []
+
     if isinstance(lu_past, dict) and "details" in lu_past:
-        det_t = (lu_past.get("details") or {}).get(str(tid)) or {}
-        fmt = str(det_t.get("formation") or "").strip()
-        sxi = [
-            {
-                "name": str(r.get("name") or "").strip(),
-                "pos": str(r.get("position") or r.get("pos") or "").strip().upper()[:1],
-            }
-            for r in (det_t.get("start_xi") or [])
-            if isinstance(r, dict) and r.get("name")
-        ]
-        return fmt, sxi
+        det_map = lu_past.get("details") or {}
+        for k_tid, det_t in det_map.items():
+            if not isinstance(det_t, dict):
+                continue
+            if str(k_tid) == str(tid):
+                own_fmt = str(det_t.get("formation") or "").strip()
+                own_sxi = [
+                    {
+                        "name": str(r.get("name") or "").strip(),
+                        "pos": str(r.get("position") or r.get("pos") or "").strip().upper()[:1],
+                    }
+                    for r in (det_t.get("start_xi") or [])
+                    if isinstance(r, dict) and r.get("name")
+                ]
+                own_subs = [
+                    {
+                        "name": str(r.get("name") or "").strip(),
+                        "pos": str(r.get("position") or r.get("pos") or "").strip().upper()[:1],
+                    }
+                    for r in (det_t.get("substitutes") or [])
+                    if isinstance(r, dict) and r.get("name")
+                ]
+            elif not opp_fmt:
+                opp_fmt = str(det_t.get("formation") or "").strip()
+        return own_fmt, own_sxi, own_subs, opp_fmt
+
     if isinstance(lu_past, list):
         for lt_row in lu_past:
-            if isinstance(lt_row, dict) and _si((lt_row.get("team") or {}).get("id")) == tid:
-                fmt = str(lt_row.get("formation") or "").strip()
-                sxi = []
+            if not isinstance(lt_row, dict):
+                continue
+            row_tid = _si((lt_row.get("team") or {}).get("id"), 0) or 0
+            if row_tid == tid:
+                own_fmt = str(lt_row.get("formation") or "").strip()
                 for p in (lt_row.get("startXI") or []):
                     pl = (p.get("player") if isinstance(p, dict) else None) or {}
                     nm = str(pl.get("name") or "").strip()
                     if nm:
-                        sxi.append({"name": nm, "pos": str(pl.get("pos") or "").strip().upper()[:1]})
-                return fmt, sxi
-    return "", []
+                        own_sxi.append({"name": nm, "pos": str(pl.get("pos") or "").strip().upper()[:1]})
+                for p in (lt_row.get("substitutes") or []):
+                    pl = (p.get("player") if isinstance(p, dict) else None) or {}
+                    nm = str(pl.get("name") or "").strip()
+                    if nm:
+                        own_subs.append({"name": nm, "pos": str(pl.get("pos") or "").strip().upper()[:1]})
+            elif row_tid > 0 and not opp_fmt:
+                opp_fmt = str(lt_row.get("formation") or "").strip()
+        return own_fmt, own_sxi, own_subs, opp_fmt
+
+    return "", [], [], ""
+
+
+def _extract_past_lineup_team_detail(
+    lu_past: Any,
+    tid: int,
+) -> Tuple[str, List[Dict[str, str]]]:
+    """Backward-compatible wrapper returning `(formation, start_xi_list)`."""
+    own_fmt, own_sxi, _, _ = _extract_past_lineup_bilateral_detail(lu_past, tid)
+    return own_fmt, own_sxi
 
 
 def _check_recent_coach_change(
@@ -1991,12 +2047,15 @@ def build_team_deep_profile(
     v_slice_ga = venue_ga
     v_slice_pts = venue_pts
     nv = len(v_slice_gf)
+    venue_wins = sum(1 for p in v_slice_pts if p == 3)
+    venue_draws = sum(1 for p in v_slice_pts if p == 1)
+    venue_losses = sum(1 for p in v_slice_pts if p == 0)
     venue_scored_rate = round(sum(1 for g in v_slice_gf if g >= 1) / nv, 2) if nv > 0 else None
     venue_scored_2plus_rate = round(sum(1 for g in v_slice_gf if g >= 2) / nv, 2) if nv > 0 else None
     venue_clean_sheet_rate = round(sum(1 for g in v_slice_ga if g == 0) / nv, 2) if nv > 0 else None
     venue_conceded_2plus_rate = round(sum(1 for g in v_slice_ga if g >= 2) / nv, 2) if nv > 0 else None
-    venue_win_rate = round(sum(1 for p in v_slice_pts if p == 3) / nv, 2) if nv > 0 else None
-    venue_unbeaten_rate = round(sum(1 for p in v_slice_pts if p >= 1) / nv, 2) if nv > 0 else None
+    venue_win_rate = round(venue_wins / nv, 2) if nv > 0 else None
+    venue_unbeaten_rate = round((venue_wins + venue_draws) / nv, 2) if nv > 0 else None
 
     # 2) Full 10-Match + Same-Competition Supplement Shooting, Inside-Box, Saves & xG Recovery
     stat_by_fid: Dict[int, Dict[str, Any]] = {}
@@ -2154,7 +2213,7 @@ def build_team_deep_profile(
             combined_lu_pool.append(cm)
             seen_lu_fids.add(cm["fixture_id"])
 
-    lineup_by_idx: Dict[int, Tuple[str, List[Dict[str, str]]]] = {}
+    lineup_by_idx: Dict[int, Tuple[str, List[Dict[str, str]], List[Dict[str, str]], str]] = {}
     if tid > 0 and combined_lu_pool:
         now_lu_ts = time.time()
         uncached_candidates: List[Tuple[int, int]] = []
@@ -2171,9 +2230,9 @@ def build_team_deep_profile(
                 if isinstance(lu_cached, list):
                     store.set_general(lu_gkey, lu_cached)
             if lu_cached is not None:
-                fmt_c, sxi_c = _extract_past_lineup_team_detail(lu_cached, tid)
+                fmt_c, sxi_c, subs_c, opp_fmt_c = _extract_past_lineup_bilateral_detail(lu_cached, tid)
                 if fmt_c or sxi_c:
-                    lineup_by_idx[idx_m] = (fmt_c, sxi_c)
+                    lineup_by_idx[idx_m] = (fmt_c, sxi_c, subs_c, opp_fmt_c)
                     continue
                 # If empty `[]` on a recent (<48h) match and >=6h old, allow re-probe
                 if not is_recent_48h or (lu_age_s is not None and lu_age_s < 21600.0):
@@ -2219,12 +2278,14 @@ def build_team_deep_profile(
             net_lineup_fetches += 1
             if isinstance(fetched_lu_past, list):
                 store.set_general(f"lineups_v22_detailed_{fid}", fetched_lu_past)
-                fmt_f, sxi_f = _extract_past_lineup_team_detail(fetched_lu_past, tid)
+                fmt_f, sxi_f, subs_f, opp_fmt_f = _extract_past_lineup_bilateral_detail(fetched_lu_past, tid)
                 if fmt_f or sxi_f:
-                    lineup_by_idx[idx_m] = (fmt_f, sxi_f)
+                    lineup_by_idx[idx_m] = (fmt_f, sxi_f, subs_f, opp_fmt_f)
 
     formations_seq: List[Tuple[str, int, int, Optional[float]]] = []
+    formation_matchup_log: List[Dict[str, Any]] = []
     starter_appearances: Dict[str, Dict[str, Any]] = {}
+    sub_appearances: Dict[str, Dict[str, Any]] = {}
     past_lineup_samples = 0
     same_comp_samples = 0
     last_match_xi_norms: set[str] = set()
@@ -2240,10 +2301,39 @@ def build_team_deep_profile(
         is_h = tid > 0 and m["home_id"] == tid
         gf = m["home_goals"] if is_h else m["away_goals"]
         ga = m["away_goals"] if is_h else m["home_goals"]
-        fmt_m, sxi_m = lineup_by_idx[idx_m]
+        fmt_m, sxi_m, subs_m, opp_fmt_m = lineup_by_idx[idx_m]
 
-        if fmt_m and (m_cat != "FRIENDLY" or today_comp_cat == "FRIENDLY"):
-            formations_seq.append((fmt_m, gf, ga, own_sot_by_fid.get(m["fixture_id"])))
+        if m_cat != "FRIENDLY" or today_comp_cat == "FRIENDLY":
+            if fmt_m:
+                formations_seq.append((fmt_m, gf, ga, own_sot_by_fid.get(m["fixture_id"])))
+            if fmt_m or opp_fmt_m:
+                st_m_row = stat_by_fid.get(m["fixture_id"])
+                _, _, m_opp_t, _, _ = _evaluate_match_opponent_context(m)
+                formation_matchup_log.append({
+                    "own_fm": fmt_m,
+                    "own_family": _classify_formation_family(fmt_m),
+                    "opp_fm": opp_fmt_m,
+                    "opp_family": _classify_formation_family(opp_fmt_m),
+                    "gf": gf,
+                    "ga": ga,
+                    "pts": (3 if gf > ga else (1 if gf == ga else 0)),
+                    "sot_for": (st_m_row["own"].get("sot") if st_m_row else None),
+                    "sot_against": (st_m_row["opp"].get("sot") if st_m_row else None),
+                    "xg_for": (st_m_row["own"].get("xg") if st_m_row else None),
+                    "xg_against": (st_m_row["opp"].get("xg") if st_m_row else None),
+                    "opp_tier": m_opp_t,
+                })
+            for sb_it in (subs_m or []):
+                sb_norm = _norm_player_name(sb_it.get("name"))
+                if not sb_norm:
+                    continue
+                sb_slot = sub_appearances.setdefault(
+                    sb_norm,
+                    {"name": sb_it["name"], "pos": sb_it.get("pos") or "", "bench_apps": 0},
+                )
+                sb_slot["bench_apps"] += 1
+                if not sb_slot["pos"] and sb_it.get("pos"):
+                    sb_slot["pos"] = sb_it["pos"]
 
         if len(sxi_m) >= 11:
             if idx_m == 0 and last10 and m["fixture_id"] == last10[0]["fixture_id"]:
@@ -2654,9 +2744,13 @@ def build_team_deep_profile(
     season_venue_played = _si(split_st_src.get(f"{sv_pref}_played"))
     sv_w = _si(split_st_src.get(f"{sv_pref}_win"))
     sv_d = _si(split_st_src.get(f"{sv_pref}_draw"))
+    sv_l = _si(split_st_src.get(f"{sv_pref}_lose"))
     sv_gf = _si(split_st_src.get(f"{sv_pref}_gf"))
     sv_ga = _si(split_st_src.get(f"{sv_pref}_ga"))
     if season_venue_played and season_venue_played > 0:
+        season_venue_wins = sv_w
+        season_venue_draws = sv_d
+        season_venue_losses = sv_l
         season_venue_gf_pg = round(sv_gf / season_venue_played, 2) if sv_gf is not None else None
         season_venue_ga_pg = round(sv_ga / season_venue_played, 2) if sv_ga is not None else None
         season_venue_ppg = (
@@ -2671,17 +2765,21 @@ def build_team_deep_profile(
             else None
         )
     else:
+        season_venue_wins = None
+        season_venue_draws = None
+        season_venue_losses = None
         season_venue_gf_pg = None
         season_venue_ga_pg = None
         season_venue_ppg = None
         season_venue_win_rate = None
         season_venue_unbeaten_rate = None
 
-    # 5) Parse Injuries & Confirmed XI first so real goalscorer `ace_name` can cross-check active/injured roster vs transferred players!
+    # 5) Parse Injuries, Disciplinary Suspensions & Confirmed XI first!
     inj_count = 0
     questionable_count = 0
     ace_missing = False
     missing_names: List[str] = []
+    suspended_names: List[str] = []
     questionable_names: List[str] = []
     if isinstance(injuries_side, dict):
         recs = injuries_side.get("records") or injuries_side.get("players") or []
@@ -2689,11 +2787,15 @@ def build_team_deep_profile(
         inj_count = _si(injuries_side.get("count"), len(recs)) or 0
         questionable_count = _si(injuries_side.get("questionable_count"), len(questionable_recs)) or 0
         ace_missing = bool(injuries_side.get("ace_missing"))
-        for r in recs[:12]:
+        for r in recs[:14]:
             if isinstance(r, dict):
                 nm = str(r.get("name") or (r.get("player") or {}).get("name") or "").strip()
+                rsn_txt = f"{r.get('type') or ''} {r.get('reason') or ''}".casefold()
                 if nm and nm not in missing_names:
                     missing_names.append(nm)
+                if nm and any(tok in rsn_txt for tok in ("suspend", "yellow", "red card", "card", "disciplinary", "ban")):
+                    if nm not in suspended_names:
+                        suspended_names.append(nm)
         for qr in questionable_recs[:8]:
             if isinstance(qr, dict):
                 qnm = str(qr.get("name") or "").strip()
@@ -2719,8 +2821,17 @@ def build_team_deep_profile(
             confirmed_xi = True
     today_starter_norms = {_norm_player_name(nm) for nm in starters_list if _norm_player_name(nm)}
 
-    # 5-B) Real Goalscorer Evidence (`/fixtures/events` on scoring matches + `/players/topscorers` league table)
+    # 5-B) Real Goalscorer & Card Suspension/Accumulation Evidence (`/fixtures/events` + `/players/topscorers`)
     recent_goals_by_norm: Dict[str, Dict[str, Any]] = {}
+    recent_yellows_by_norm: Dict[str, Dict[str, Any]] = {}
+    prev_elig_fid = 0
+    if today_comp_cat in ("CONTINENTAL", "NATIONAL_TEAM") and league_id:
+        prev_elig_m = next((m for m in combined_lu_pool if m.get("league_id") == league_id and m.get("fixture_id", 0) > 0), None)
+        prev_elig_fid = int(prev_elig_m["fixture_id"]) if prev_elig_m else 0
+    elif today_comp_cat in ("DOMESTIC_LEAGUE", "DOMESTIC_CUP"):
+        prev_elig_m = next((m for m in last10 if m.get("comp_category") in ("DOMESTIC_LEAGUE", "DOMESTIC_CUP") and m.get("fixture_id", 0) > 0), None)
+        prev_elig_fid = int(prev_elig_m["fixture_id"]) if prev_elig_m else 0
+
     if tid > 0 and combined_lu_pool:
         q_ok_for_events = bool(
             client is not None
@@ -2728,20 +2839,31 @@ def build_team_deep_profile(
             and client.get_quota_status()["remaining"] > min(max(int(API_LIVE_RESERVE or 1500), 1000), 1800) + 500
         )
         net_ev_fetches = 0
-        scoring_matches: List[Tuple[int, Dict[str, Any]]] = []
+        event_target_matches: List[Tuple[int, Dict[str, Any], bool]] = []
         for idx_em, em in enumerate(combined_lu_pool[:10]):
             if str(em.get("comp_category") or "") == "FRIENDLY" and today_comp_cat != "FRIENDLY":
                 continue
+            efid_chk = int(em.get("fixture_id") or 0)
+            if efid_chk <= 0:
+                continue
             is_h_em = em["home_id"] == tid
             gf_em = em["home_goals"] if is_h_em else em["away_goals"]
-            if gf_em > 0 and em["fixture_id"] > 0:
-                scoring_matches.append((idx_em, em))
+            st_em = stat_by_fid.get(efid_chk)
+            had_red_stat = bool(st_em and st_em["own"].get("red_cards", 0.0) >= 1.0)
+            is_prev_elig = bool(efid_chk == prev_elig_fid)
+            need_net_if_uncached = bool(
+                gf_em > 0
+                or had_red_stat
+                or (is_prev_elig and st_em is None)
+            )
+            if gf_em > 0 or is_prev_elig or st_em is not None:
+                event_target_matches.append((idx_em, em, need_net_if_uncached))
 
-        for _idx_em, em in scoring_matches:
+        for idx_em, em, allow_net_ev in event_target_matches:
             efid = em["fixture_id"]
             em_ts = float(em.get("timestamp") or 0.0)
             ev_rows = _fetch_completed_fixture_goal_events(efid, em_ts, store, client, allow_fetch=False)
-            if ev_rows is None and q_ok_for_events and net_ev_fetches < 4:
+            if ev_rows is None and allow_net_ev and q_ok_for_events and net_ev_fetches < 4:
                 ev_rows = _fetch_completed_fixture_goal_events(efid, em_ts, store, client, allow_fetch=True)
                 net_ev_fetches += 1
             for ev in (ev_rows or []):
@@ -2749,21 +2871,34 @@ def build_team_deep_profile(
                     continue
                 if _si((ev.get("team") or {}).get("id"), 0) != tid:
                     continue
-                if str(ev.get("type") or "").strip().casefold() != "goal":
-                    continue
+                ev_tp = str(ev.get("type") or "").strip().casefold()
                 det_low = str(ev.get("detail") or "").strip().casefold()
-                if "missed" in det_low or "own goal" in det_low:
-                    continue
                 pl_nm = str((ev.get("player") or {}).get("name") or "").strip()
                 pl_norm = _norm_player_name(pl_nm)
-                if pl_norm:
-                    g_slot = recent_goals_by_norm.setdefault(pl_norm, {"name": pl_nm, "goals": 0, "assists": 0})
-                    g_slot["goals"] += 1
-                as_nm = str((ev.get("assist") or {}).get("name") or "").strip()
-                as_norm = _norm_player_name(as_nm)
-                if as_norm:
-                    a_slot = recent_goals_by_norm.setdefault(as_norm, {"name": as_nm, "goals": 0, "assists": 0})
-                    a_slot["assists"] += 1
+
+                if ev_tp == "goal":
+                    if "missed" in det_low or "own goal" in det_low:
+                        continue
+                    if pl_norm:
+                        g_slot = recent_goals_by_norm.setdefault(pl_norm, {"name": pl_nm, "goals": 0, "assists": 0})
+                        g_slot["goals"] += 1
+                    as_nm = str((ev.get("assist") or {}).get("name") or "").strip()
+                    as_norm = _norm_player_name(as_nm)
+                    if as_norm:
+                        a_slot = recent_goals_by_norm.setdefault(as_norm, {"name": as_nm, "goals": 0, "assists": 0})
+                        a_slot["assists"] += 1
+                elif ev_tp == "card" and pl_norm:
+                    if "red card" in det_low or "second yellow" in det_low:
+                        if efid == prev_elig_fid and not confirmed_xi:
+                            if pl_nm not in suspended_names:
+                                suspended_names.append(pl_nm)
+                            if pl_nm not in missing_names:
+                                missing_names.append(pl_nm)
+                            missing_norms.add(pl_norm)
+                            inj_count = max(inj_count, len(missing_names))
+                    elif "yellow" in det_low and idx_em < 5:
+                        y_slot = recent_yellows_by_norm.setdefault(pl_norm, {"name": pl_nm, "yellows": 0})
+                        y_slot["yellows"] += 1
 
     season_goals_by_norm: Dict[str, Dict[str, Any]] = {}
     if tid > 0:
@@ -3071,7 +3206,139 @@ def build_team_deep_profile(
                 else ("4백" if recent_formation.startswith("4-") else backline_type)
             )
 
+    # 5-D) Pre-Match Predicted Starting XI Synthesis (Formation-Matched 11 Players) & Lineup Power Retention
+    exp_fm_for_xi = confirmed_formation if (confirmed_xi and confirmed_formation) else (recent_formation or primary_formation or "4-4-2")
+    fm_digits_xi = [int(x) for x in re.findall(r"\d+", exp_fm_for_xi)]
+    def_target_xi = fm_digits_xi[0] if (len(fm_digits_xi) >= 3 and 3 <= fm_digits_xi[0] <= 5) else 4
+    att_target_xi = fm_digits_xi[-1] if (len(fm_digits_xi) >= 3 and 1 <= fm_digits_xi[-1] <= 4) else 2
+    mid_target_xi = max(2, 10 - def_target_xi - att_target_xi)
+
+    expected_xi_names: List[str] = []
+    expected_xi_norms: set[str] = set()
+    if confirmed_xi:
+        expected_xi_names = list(starters_list[:11])
+        expected_xi_norms = set(today_starter_norms)
+    elif starter_appearances or sub_appearances:
+        pool_by_norm: Dict[str, Dict[str, Any]] = {}
+        for p_norm, st_it in starter_appearances.items():
+            if p_norm in missing_norms:
+                continue
+            sg_pos = (season_goals_by_norm.get(p_norm) or {}).get("pos") or ""
+            pool_by_norm[p_norm] = {
+                "norm": p_norm,
+                "name": st_it["name"],
+                "pos": st_it.get("pos") or sg_pos or "M",
+                "healthy": (0 if p_norm in quest_norms else 1),
+                "weighted_starts": float(st_it.get("weighted_starts") or 0.0),
+                "same_comp_starts": int(st_it.get("same_comp_starts") or 0),
+                "starts": int(st_it.get("starts") or 0),
+                "frontline": int(st_it.get("frontline_starts") or 0),
+                "bench_apps": int((sub_appearances.get(p_norm) or {}).get("bench_apps") or 0),
+            }
+        for sb_norm, sb_it in sub_appearances.items():
+            if sb_norm in missing_norms or sb_norm in pool_by_norm:
+                continue
+            sg_pos = (season_goals_by_norm.get(sb_norm) or {}).get("pos") or ""
+            pool_by_norm[sb_norm] = {
+                "norm": sb_norm,
+                "name": sb_it["name"],
+                "pos": sb_it.get("pos") or sg_pos or "M",
+                "healthy": (0 if sb_norm in quest_norms else 1),
+                "weighted_starts": 0.0,
+                "same_comp_starts": 0,
+                "starts": 0,
+                "frontline": 0,
+                "bench_apps": int(sb_it.get("bench_apps") or 0),
+            }
+
+        ranked_pool = sorted(
+            pool_by_norm.values(),
+            key=lambda c: (
+                c["healthy"],
+                c["weighted_starts"],
+                c["same_comp_starts"],
+                c["starts"],
+                c["bench_apps"],
+                int((recent_goals_by_norm.get(c["norm"]) or {}).get("goals") or 0),
+            ),
+            reverse=True,
+        )
+
+        def _pick_xi(cand_obj: Dict[str, Any]) -> None:
+            expected_xi_norms.add(cand_obj["norm"])
+            expected_xi_names.append(cand_obj["name"])
+
+        for c in ranked_pool:
+            if c["pos"] == "G":
+                _pick_xi(c)
+                break
+        for c in ranked_pool:
+            if len([n for n in expected_xi_norms if (pool_by_norm.get(n) or {}).get("pos") == "D"]) >= def_target_xi:
+                break
+            if c["norm"] not in expected_xi_norms and c["pos"] == "D":
+                _pick_xi(c)
+        att_picked = 0
+        for c in ranked_pool:
+            if att_picked >= att_target_xi:
+                break
+            if c["norm"] not in expected_xi_norms and (c["pos"] == "F" or c["frontline"] > 0):
+                _pick_xi(c)
+                att_picked += 1
+        mid_picked = 0
+        for c in ranked_pool:
+            if mid_picked >= mid_target_xi or len(expected_xi_names) >= 11:
+                break
+            if c["norm"] not in expected_xi_norms and c["pos"] == "M":
+                _pick_xi(c)
+                mid_picked += 1
+        for c in ranked_pool:
+            if len(expected_xi_names) >= 11:
+                break
+            if c["norm"] not in expected_xi_norms and c["pos"] != "G":
+                _pick_xi(c)
+
+    predicted_xi_ready = bool(len(expected_xi_names) >= 11)
+    valid_reg_xi_pool = (
+        (core_norms | same_comp_norms)
+        if (today_comp_cat in ("CONTINENTAL", "NATIONAL_TEAM") and same_comp_norms)
+        else core_norms
+    )
+    if predicted_xi_ready and len(core_norms) >= 8:
+        expected_core_starters_active: Optional[int] = len(expected_xi_norms & valid_reg_xi_pool)
+        expected_missing_core_count = max(0, 11 - expected_core_starters_active)
+    else:
+        expected_core_starters_active = None
+        expected_missing_core_count = key_injuries_count
+
+    untested_backup_starters_count = (
+        sum(
+            1
+            for n in expected_xi_norms
+            if int((starter_appearances.get(n) or {}).get("starts") or 0) <= 1
+        )
+        if (predicted_xi_ready and past_lineup_samples >= 3)
+        else 0
+    )
+    expected_xi_questionable_count = len(expected_xi_norms & quest_norms) if predicted_xi_ready else 0
+
+    suspended_norms = {_norm_player_name(nm) for nm in suspended_names if _norm_player_name(nm)}
+    suspended_count = len(suspended_names)
+    key_suspended_count = len(suspended_norms & core_norms) if core_norms else 0
+
+    yellow_trouble_names = [
+        recent_yellows_by_norm[n]["name"]
+        for n in (expected_xi_norms if predicted_xi_ready else core_norms)
+        if int((recent_yellows_by_norm.get(n) or {}).get("yellows") or 0) >= 2
+    ][:6]
+    yellow_trouble_starters_count = len(yellow_trouble_names)
+
+    expected_xi_recent_goals = sum(int((recent_goals_by_norm.get(n) or {}).get("goals") or 0) for n in expected_xi_norms)
+    missing_recent_goals = sum(int((recent_goals_by_norm.get(n) or {}).get("goals") or 0) for n in missing_norms)
+    expected_xi_season_goals = sum(int((season_goals_by_norm.get(n) or {}).get("goals") or 0) for n in expected_xi_norms)
+    missing_season_goals = sum(int((season_goals_by_norm.get(n) or {}).get("goals") or 0) for n in missing_norms)
+
     return {
+        "_formation_matchup_log": formation_matchup_log,
         "team_id": tid or None,
         "name": local_name,
         "comp_category": today_comp_cat,
@@ -3232,6 +3499,53 @@ def build_team_deep_profile(
         "ace_goal_share": ace_goal_share,
         "distinct_scorers_recent": distinct_scorers_recent,
         "one_man_scoring_dependency": one_man_scoring_dependency,
+        "venue_wins": venue_wins,
+        "venue_draws": venue_draws,
+        "venue_losses": venue_losses,
+        "season_venue_wins": season_venue_wins,
+        "season_venue_draws": season_venue_draws,
+        "season_venue_losses": season_venue_losses,
+        "suspended_count": suspended_count,
+        "key_suspended_count": key_suspended_count,
+        "suspended_names": suspended_names[:6],
+        "yellow_trouble_starters_count": yellow_trouble_starters_count,
+        "yellow_trouble_names": yellow_trouble_names,
+        "predicted_xi_ready": predicted_xi_ready,
+        "expected_formation": exp_fm_for_xi,
+        "expected_xi_names": expected_xi_names[:11],
+        "expected_core_starters_active": expected_core_starters_active,
+        "expected_missing_core_count": expected_missing_core_count,
+        "untested_backup_starters_count": untested_backup_starters_count,
+        "expected_xi_questionable_count": expected_xi_questionable_count,
+        "expected_xi_recent_goals": expected_xi_recent_goals,
+        "missing_recent_goals": missing_recent_goals,
+        "expected_xi_season_goals": expected_xi_season_goals,
+        "missing_season_goals": missing_season_goals,
+        "vs_opp_fm_target": "",
+        "vs_opp_fm_family": "UNKNOWN",
+        "vs_exact_fm_matches": 0,
+        "vs_exact_fm_wins": 0,
+        "vs_exact_fm_draws": 0,
+        "vs_exact_fm_losses": 0,
+        "vs_exact_fm_gf_pg": None,
+        "vs_exact_fm_ga_pg": None,
+        "vs_opp_shape_matches": 0,
+        "vs_opp_shape_wins": 0,
+        "vs_opp_shape_draws": 0,
+        "vs_opp_shape_losses": 0,
+        "vs_opp_shape_ppg": None,
+        "vs_opp_shape_gf_pg": None,
+        "vs_opp_shape_ga_pg": None,
+        "vs_opp_shape_sot_for_pg": None,
+        "vs_opp_shape_sot_against_pg": None,
+        "vs_opp_shape_opp_tier": None,
+        "pair_shape_matches": 0,
+        "pair_shape_wins": 0,
+        "pair_shape_draws": 0,
+        "pair_shape_losses": 0,
+        "pair_shape_ppg": None,
+        "pair_shape_gf_pg": None,
+        "pair_shape_ga_pg": None,
         "missing_names": missing_names[:8],
         "questionable_names": questionable_names[:6],
         "core_11_ready": len(core_norms) >= 8,
@@ -3747,6 +4061,7 @@ def _extract_h2h_summary(
             hw = dr = aw = h_2p = a_2p = btts = tot_g = 0
             rec_tot = rec_hw = rec_dr = rec_aw = 0
             sv_tot = sv_hw = sv_dr = sv_aw = 0
+            sv_hg_sum = sv_ag_sum = 0
             u25_cnt = o25_cnt = cs_h_cnt = cs_a_cnt = 0
             ref_h2h_ts = kickoff_ts or time.time()
 
@@ -3791,6 +4106,8 @@ def _extract_h2h_summary(
 
                 if is_same_host:
                     sv_tot += 1
+                    sv_hg_sum += cur_h_g
+                    sv_ag_sum += cur_a_g
                     if cur_h_g > cur_a_g:
                         sv_hw += 1
                     elif cur_a_g > cur_h_g:
@@ -3819,6 +4136,8 @@ def _extract_h2h_summary(
                 "same_venue_home_wins": sv_hw,
                 "same_venue_draws": sv_dr,
                 "same_venue_away_wins": sv_aw,
+                "same_venue_home_gf_pg": round(sv_hg_sum / sv_tot, 2) if sv_tot > 0 else None,
+                "same_venue_away_gf_pg": round(sv_ag_sum / sv_tot, 2) if sv_tot > 0 else None,
                 "avg_goals": round(tot_g / n, 2),
                 "btts_rate": round(btts / n, 2),
                 "under25_rate": round(u25_cnt / n, 2),
@@ -3830,6 +4149,59 @@ def _extract_h2h_summary(
                 "immediate_rematch": bool(days_ago is not None and 0 < days_ago <= 14.0),
             }
     return {"available": False, "total": 0}
+
+
+def _attach_opponent_formation_matchup(own_prof: Dict[str, Any], opp_fm: str) -> None:
+    """Cross-match `own_prof`'s past formation battle log against today's opponent formation (`opp_fm`) with ZERO extra API calls."""
+    log_rows: List[Dict[str, Any]] = list(own_prof.pop("_formation_matchup_log", []) or [])
+    clean_opp_fm = str(opp_fm or "").strip()
+    opp_fam = _classify_formation_family(clean_opp_fm)
+    own_fm_today = str(own_prof.get("expected_formation") or own_prof.get("recent_formation") or own_prof.get("primary_formation") or "").strip()
+    own_fam_today = _classify_formation_family(own_fm_today)
+
+    own_prof["vs_opp_fm_target"] = clean_opp_fm
+    own_prof["vs_opp_fm_family"] = opp_fam
+    if not log_rows or opp_fam == "UNKNOWN":
+        return
+
+    exact_rows = [r for r in log_rows if clean_opp_fm and r.get("opp_fm") == clean_opp_fm]
+    if exact_rows:
+        n_ex = len(exact_rows)
+        own_prof["vs_exact_fm_matches"] = n_ex
+        own_prof["vs_exact_fm_wins"] = sum(1 for r in exact_rows if r["gf"] > r["ga"])
+        own_prof["vs_exact_fm_draws"] = sum(1 for r in exact_rows if r["gf"] == r["ga"])
+        own_prof["vs_exact_fm_losses"] = sum(1 for r in exact_rows if r["gf"] < r["ga"])
+        own_prof["vs_exact_fm_gf_pg"] = round(sum(r["gf"] for r in exact_rows) / n_ex, 2)
+        own_prof["vs_exact_fm_ga_pg"] = round(sum(r["ga"] for r in exact_rows) / n_ex, 2)
+
+    shape_rows = [r for r in log_rows if r.get("opp_family") == opp_fam]
+    if shape_rows:
+        n_sh = len(shape_rows)
+        sot_f_vals = [float(r["sot_for"]) for r in shape_rows if r.get("sot_for") is not None]
+        sot_a_vals = [float(r["sot_against"]) for r in shape_rows if r.get("sot_against") is not None]
+        tier_vals = [float(r["opp_tier"]) for r in shape_rows if r.get("opp_tier") is not None]
+        own_prof["vs_opp_shape_matches"] = n_sh
+        own_prof["vs_opp_shape_wins"] = sum(1 for r in shape_rows if r["gf"] > r["ga"])
+        own_prof["vs_opp_shape_draws"] = sum(1 for r in shape_rows if r["gf"] == r["ga"])
+        own_prof["vs_opp_shape_losses"] = sum(1 for r in shape_rows if r["gf"] < r["ga"])
+        own_prof["vs_opp_shape_ppg"] = round(sum(r["pts"] for r in shape_rows) / n_sh, 2)
+        own_prof["vs_opp_shape_gf_pg"] = round(sum(r["gf"] for r in shape_rows) / n_sh, 2)
+        own_prof["vs_opp_shape_ga_pg"] = round(sum(r["ga"] for r in shape_rows) / n_sh, 2)
+        own_prof["vs_opp_shape_sot_for_pg"] = round(sum(sot_f_vals) / len(sot_f_vals), 2) if sot_f_vals else None
+        own_prof["vs_opp_shape_sot_against_pg"] = round(sum(sot_a_vals) / len(sot_a_vals), 2) if sot_a_vals else None
+        own_prof["vs_opp_shape_opp_tier"] = round(sum(tier_vals) / len(tier_vals), 3) if tier_vals else None
+
+    if own_fam_today != "UNKNOWN":
+        pair_rows = [r for r in shape_rows if r.get("own_family") == own_fam_today]
+        if pair_rows:
+            n_pr = len(pair_rows)
+            own_prof["pair_shape_matches"] = n_pr
+            own_prof["pair_shape_wins"] = sum(1 for r in pair_rows if r["gf"] > r["ga"])
+            own_prof["pair_shape_draws"] = sum(1 for r in pair_rows if r["gf"] == r["ga"])
+            own_prof["pair_shape_losses"] = sum(1 for r in pair_rows if r["gf"] < r["ga"])
+            own_prof["pair_shape_ppg"] = round(sum(r["pts"] for r in pair_rows) / n_pr, 2)
+            own_prof["pair_shape_gf_pg"] = round(sum(r["gf"] for r in pair_rows) / n_pr, 2)
+            own_prof["pair_shape_ga_pg"] = round(sum(r["ga"] for r in pair_rows) / n_pr, 2)
 
 
 def extract_match_dossier(
@@ -3904,10 +4276,19 @@ def extract_match_dossier(
                             ]
                             if len(sxi) >= 11:
                                 teams_with_11 += 1
+                            subs_live = [
+                                {
+                                    "name": str((p.get("player") or {}).get("name") or "").strip(),
+                                    "position": str((p.get("player") or {}).get("pos") or "").strip(),
+                                }
+                                for p in (lr.get("substitutes") or [])
+                                if (p.get("player") or {}).get("name")
+                            ]
                             built_lu[str(t_id)] = [x["name"] for x in sxi]
                             built_lu["details"][str(t_id)] = {
                                 "formation": str(lr.get("formation") or "").strip(),
                                 "start_xi": sxi,
+                                "substitutes": subs_live,
                             }
                         built_lu["confirmed"] = teams_with_11 >= 2
                         built_lu["partial_confirmed"] = teams_with_11 >= 1
@@ -3943,6 +4324,11 @@ def extract_match_dossier(
             client=eff_client,
             season=season,
         )
+
+        home_exp_fm = str(home_prof.get("expected_formation") or home_prof.get("recent_formation") or home_prof.get("primary_formation") or "")
+        away_exp_fm = str(away_prof.get("expected_formation") or away_prof.get("recent_formation") or away_prof.get("primary_formation") or "")
+        _attach_opponent_formation_matchup(home_prof, away_exp_fm)
+        _attach_opponent_formation_matchup(away_prof, home_exp_fm)
 
         h2h_sum = _extract_h2h_summary(hid, aid, kts, st, client=eff_client)
 
@@ -4125,7 +4511,17 @@ def extract_match_dossier(
         elif data_state == "DATA_PENDING":
             lu_badge = "🔍 분석자료 수집 중"
         else:
-            lu_badge = "🔮 예상 선발·전술 분석"
+            pred_alerts: List[str] = []
+            for tm_nm, prof_s in ((home_ko, home_prof), (away_ko, away_prof)):
+                miss_core = int(prof_s.get("expected_missing_core_count") or 0)
+                susp_c = int(prof_s.get("key_suspended_count") or 0)
+                if miss_core >= 3:
+                    s_tag = f"·징계{susp_c}" if susp_c > 0 else ""
+                    pred_alerts.append(f"{tm_nm} 주전{miss_core}명결장예상{s_tag}")
+            if pred_alerts:
+                lu_badge = f"🔮 예상베스트11 · {'/'.join(pred_alerts)}"
+            else:
+                lu_badge = "🔮 예상베스트11·전술 분석"
 
         return {
             "fixture_id": fid,
