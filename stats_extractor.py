@@ -2255,22 +2255,31 @@ def build_team_deep_profile(
         recent_lids.insert(0, st_lid)
     own_tier = infer_team_tier(local_name, league_id=league_id, league_name=league_name, recent_league_ids=recent_lids)
 
-    cached_tables_by_lid: Dict[int, Dict[str, Dict[str, Any]]] = {}
+    cached_tables_by_lid_yr: Dict[Tuple[int, int], Dict[str, Dict[str, Any]]] = {}
 
-    def _lookup_cached_opp_standing(opp_lid: Optional[int], opp_tid: int) -> Dict[str, Any]:
-        if not opp_lid or opp_tid <= 0:
+    def _lookup_opp_standing_for_year(opp_lid: Optional[int], opp_tid: int, yr_q: int) -> Dict[str, Any]:
+        if not opp_lid or opp_tid <= 0 or yr_q < 2019:
             return {}
         lid_i = int(opp_lid)
-        if lid_i not in cached_tables_by_lid:
-            found_tbl: Dict[str, Dict[str, Any]] = {}
-            for s_yr in (int(eff_season), int(eff_season) - 1):
-                c_tbl = store.get_general(f"standings_v22_{lid_i}_{s_yr}", max_age_hours=72.0)
-                if isinstance(c_tbl, dict) and not c_tbl.get("_empty"):
-                    found_tbl = c_tbl
-                    break
-            cached_tables_by_lid[lid_i] = found_tbl
-        row_opp = cached_tables_by_lid[lid_i].get(str(opp_tid))
+        key_ly = (lid_i, yr_q)
+        if key_ly not in cached_tables_by_lid_yr:
+            c_tbl = store.get_general(f"standings_v22_{lid_i}_{yr_q}", max_age_hours=24.0 * 30.0)
+            if not (isinstance(c_tbl, dict) and not c_tbl.get("_empty")) and lid_i == primary_dom_lid_early:
+                _resolve_standings_pair(lid_i, yr_q, opp_tid, None, False, store, client=client, exact_season_only=True)
+                c_tbl = store.get_general(f"standings_v22_{lid_i}_{yr_q}", max_age_hours=24.0 * 30.0)
+            cached_tables_by_lid_yr[key_ly] = c_tbl if (isinstance(c_tbl, dict) and not c_tbl.get("_empty")) else {}
+        row_opp = cached_tables_by_lid_yr[key_ly].get(str(opp_tid))
         return row_opp if isinstance(row_opp, dict) else {}
+
+    own_cur_rk = _si((standings_side or dom_standings).get("rank"))
+    own_cur_tot = _si((standings_side or dom_standings).get("total_teams")) or 20
+    own_cur_pl = _si((standings_side or dom_standings).get("played")) or 0
+    own_prev_rk = _si(prev_dom_standings.get("rank"))
+    own_prev_tot = _si(prev_dom_standings.get("total_teams")) or 20
+    own_emp_tier = own_tier
+    if own_tier >= 0.91 and own_cur_rk and own_cur_pl >= 6 and own_cur_rk >= (own_cur_tot // 2):
+        if not own_prev_rk or own_prev_rk > (own_prev_tot // 2):
+            own_emp_tier = round(max(0.75, own_tier - 0.055), 3)
 
     def _evaluate_match_opponent_context(m_row: Dict[str, Any]) -> Tuple[bool, bool, float, bool, bool]:
         is_h_m = (tid > 0 and m_row["home_id"] == tid) or (
@@ -2282,36 +2291,77 @@ def build_team_deep_profile(
         m_lid_i = _si(m_row.get("league_id"))
         m_ln_s = str(m_row.get("league_name") or "")
         m_cat_s = str(m_row.get("comp_category") or "DOMESTIC_LEAGUE")
+        m_yr_i = _si(m_row.get("season")) or int(eff_season)
 
-        o_tier = infer_team_tier(
+        raw_o_tier = infer_team_tier(
             opp_nm_m,
             league_id=m_lid_i,
             league_name=m_ln_s,
             recent_league_ids=([int(m_lid_i)] if m_lid_i else ()),
         )
+        o_tier = raw_o_tier
         if m_cat_s == "CONTINENTAL":
             cont_floor = 0.85 if m_lid_i == 2 else (0.82 if m_lid_i == 3 else 0.79)
             o_tier = max(o_tier, cont_floor)
 
-        o_st = _lookup_cached_opp_standing(m_lid_i, opp_tid_m) if m_cat_s == "DOMESTIC_LEAGUE" else {}
+        o_st = _lookup_opp_standing_for_year(m_lid_i, opp_tid_m, m_yr_i) if m_cat_s == "DOMESTIC_LEAGUE" else {}
+        o_prev_st = _lookup_opp_standing_for_year(m_lid_i, opp_tid_m, m_yr_i - 1) if m_cat_s == "DOMESTIC_LEAGUE" else {}
+        if not o_st and o_prev_st:
+            o_st = o_prev_st
+
         o_rk = _si(o_st.get("rank"))
         o_tot = _si(o_st.get("total_teams")) or 20
+        o_pl = _si(o_st.get("played")) or 0
+        o_pts = _si(o_st.get("points"))
+        o_ppg = (o_pts / o_pl) if (o_pts is not None and o_pl >= 4) else None
+        o_prev_rk = _si(o_prev_st.get("rank"))
+        o_prev_tot = _si(o_prev_st.get("total_teams")) or o_tot
         o_top_cut = _si(o_st.get("top_cutoff_rank")) or max(3, o_tot // 4)
         o_rel_cut = _si(o_st.get("releg_start_rank")) or (o_tot - max(3, o_tot // 5) + 1)
 
-        tough_opp = bool(
-            m_cat_s == "CONTINENTAL"
-            or o_tier >= own_tier + 0.04
-            or (own_tier >= 0.90 and o_tier >= 0.94)
-            or (o_rk is not None and o_tot >= 8 and o_rk <= max(4, o_top_cut))
-        )
-        weak_opp = bool(
-            not tough_opp
-            and (
-                o_tier <= own_tier - 0.05
-                or (o_rk is not None and o_tot >= 8 and o_rk >= min(o_rel_cut, o_tot - max(3, o_tot // 5) + 1))
+        lg_base_tier = float(GLOBAL_LEAGUE_TIERS.get(int(m_lid_i), min(raw_o_tier, 0.88))) if m_lid_i else min(raw_o_tier, 0.88)
+
+        if o_rk is not None and o_tot >= 8 and o_pl >= 5:
+            is_table_top_elite = bool(o_rk <= max(4, o_tot // 5) or (o_ppg is not None and o_ppg >= 1.90))
+            is_table_bottom_weak = bool(
+                o_rk >= min(o_rel_cut, o_tot - max(3, o_tot // 4) + 1)
+                or (o_ppg is not None and o_ppg <= 1.05)
             )
-        )
+            is_fallen_big_name = bool(
+                raw_o_tier >= 0.91
+                and o_rk >= (o_tot // 2)
+                and (o_ppg is None or o_ppg <= 1.50)
+                and (not o_prev_rk or o_prev_rk >= (o_prev_tot // 2))
+            )
+            if is_table_top_elite:
+                o_tier = max(o_tier, round(lg_base_tier + 0.04, 3))
+            elif is_table_bottom_weak:
+                o_tier = min(o_tier, round(max(0.68, lg_base_tier - 0.04), 3))
+            elif is_fallen_big_name:
+                o_tier = round(max(0.74, min(raw_o_tier - 0.055, lg_base_tier)), 3)
+
+            tough_opp = bool(
+                is_table_top_elite
+                or o_rk <= max(5, o_top_cut)
+                or (o_tier >= own_emp_tier + 0.08)
+            )
+            weak_opp = bool(
+                not tough_opp
+                and (
+                    is_table_bottom_weak
+                    or (o_tier <= own_emp_tier - 0.08)
+                )
+            )
+        else:
+            tough_opp = bool(
+                m_cat_s == "CONTINENTAL"
+                or o_tier >= own_emp_tier + 0.04
+                or (own_emp_tier >= 0.90 and o_tier >= 0.94)
+            )
+            weak_opp = bool(
+                not tough_opp
+                and (o_tier <= own_emp_tier - 0.05)
+            )
         return is_h_m, is_same_v, round(o_tier, 3), tough_opp, weak_opp
 
     # 1) Recent Results, Opponent Schedule Difficulty, Venue Split, Scoring Resistance & Streaks
@@ -2333,6 +2383,12 @@ def build_team_deep_profile(
     vs_tough_gf: List[int] = []
     vs_tough_ga: List[int] = []
     vs_tough_pts: List[int] = []
+    vs_peer_gf: List[int] = []
+    vs_peer_ga: List[int] = []
+    vs_peer_pts: List[int] = []
+    vs_weak_gf: List[int] = []
+    vs_weak_ga: List[int] = []
+    vs_weak_pts: List[int] = []
     match_ctx_by_fid: Dict[int, Dict[str, Any]] = {}
 
     conceded_streak = 0
@@ -2404,6 +2460,14 @@ def build_team_deep_profile(
                 non_elite_gf.append(gf)
                 non_elite_ga.append(ga)
                 non_elite_pts.append(pts)
+                if is_weak_opp:
+                    vs_weak_gf.append(gf)
+                    vs_weak_ga.append(ga)
+                    vs_weak_pts.append(pts)
+                else:
+                    vs_peer_gf.append(gf)
+                    vs_peer_ga.append(ga)
+                    vs_peer_pts.append(pts)
 
         tier_shift = opp_tier - own_tier
         opp_adj_diffs.append((gf - ga) + tier_shift)
@@ -2476,6 +2540,20 @@ def build_team_deep_profile(
     vs_tough_gf_pg = round(sum(vs_tough_gf) / n_vt, 2) if n_vt > 0 else None
     vs_tough_ga_pg = round(sum(vs_tough_ga) / n_vt, 2) if n_vt > 0 else None
     vs_tough_ppg = round(sum(vs_tough_pts) / n_vt, 2) if n_vt > 0 else None
+
+    n_vp = len(vs_peer_gf)
+    vs_peer_wins = sum(1 for pt in vs_peer_pts if pt == 3)
+    vs_peer_draws = sum(1 for pt in vs_peer_pts if pt == 1)
+    vs_peer_losses = sum(1 for pt in vs_peer_pts if pt == 0)
+    vs_peer_gf_pg = round(sum(vs_peer_gf) / n_vp, 2) if n_vp > 0 else None
+    vs_peer_ga_pg = round(sum(vs_peer_ga) / n_vp, 2) if n_vp > 0 else None
+    vs_peer_ppg = round(sum(vs_peer_pts) / n_vp, 2) if n_vp > 0 else None
+
+    n_vw = len(vs_weak_gf)
+    vs_weak_wins = sum(1 for pt in vs_weak_pts if pt == 3)
+    vs_weak_gf_pg = round(sum(vs_weak_gf) / n_vw, 2) if n_vw > 0 else None
+    vs_weak_ga_pg = round(sum(vs_weak_ga) / n_vw, 2) if n_vw > 0 else None
+    vs_weak_ppg = round(sum(vs_weak_pts) / n_vw, 2) if n_vw > 0 else None
 
     n_ht = len(ht_gf_list)
     first_half_gf_pg = round(sum(ht_gf_list) / n_ht, 2) if n_ht > 0 else None
@@ -2888,6 +2966,12 @@ def build_team_deep_profile(
     vs_tough_xg_for_pg = _avg_filtered_metric(vs_tough_stat_rows, "own", "xg")
     vs_tough_xg_against_pg = _avg_filtered_metric(vs_tough_stat_rows, "opp", "xg")
 
+    vs_peer_stat_rows = [x for x in per_match_stats if not x.get("is_tough") and not x.get("is_weak")]
+    vs_peer_sot_for_pg = _avg_filtered_metric(vs_peer_stat_rows, "own", "sot")
+    vs_peer_sot_against_pg = _avg_filtered_metric(vs_peer_stat_rows, "opp", "sot")
+    vs_peer_xg_for_pg = _avg_filtered_metric(vs_peer_stat_rows, "own", "xg")
+    vs_peer_xg_against_pg = _avg_filtered_metric(vs_peer_stat_rows, "opp", "xg")
+
     pass_acc_vals = [
         (x["own"]["passes_acc"] / x["own"]["passes_tot"]) * 100.0
         for x in per_match_stats
@@ -3052,6 +3136,10 @@ def build_team_deep_profile(
     tactical_shift_note = ""
     shift_gf_delta = 0.0
     shift_ga_delta = 0.0
+    post_shift_matches = 0
+    post_shift_gf_pg: Optional[float] = None
+    post_shift_ga_pg: Optional[float] = None
+    post_shift_sot_pg: Optional[float] = None
 
     if formations_seq:
         recent_formation = formations_seq[0][0]
@@ -3065,17 +3153,31 @@ def build_team_deep_profile(
         )
         if len(formations_seq) >= 3:
             latest_fm = formations_seq[0][0]
-            older_fms = [x[0] for x in formations_seq[2:]]
-            if older_fms and all(of != latest_fm for of in older_fms):
-                new_rows = [x for x in formations_seq[:2] if x[0] == latest_fm]
-                old_rows = formations_seq[2:]
-                new_gf = sum(x[1] for x in new_rows) / len(new_rows)
-                old_gf = sum(x[1] for x in old_rows) / len(old_rows)
-                new_ga = sum(x[2] for x in new_rows) / len(new_rows)
-                old_ga = sum(x[2] for x in old_rows) / len(old_rows)
+            consec_new: List[Tuple[str, int, int, Optional[float]]] = []
+            for row_fm in formations_seq[:3]:
+                if row_fm[0] == latest_fm:
+                    consec_new.append(row_fm)
+                else:
+                    break
+            prior_window = formations_seq[len(consec_new) : len(consec_new) + 5]
+            prior_other = [x for x in prior_window if x[0] != latest_fm]
+            if consec_new and len(prior_window) >= 2 and len(prior_other) >= max(2, len(prior_window) - 1):
+                p_counts: Dict[str, int] = {}
+                for pf_r in prior_other:
+                    p_counts[pf_r[0]] = p_counts.get(pf_r[0], 0) + 1
+                prev_main = sorted(p_counts.items(), key=lambda kv: kv[1], reverse=True)[0][0]
+                new_gf = sum(x[1] for x in consec_new) / len(consec_new)
+                old_gf = sum(x[1] for x in prior_other) / len(prior_other)
+                new_ga = sum(x[2] for x in consec_new) / len(consec_new)
+                old_ga = sum(x[2] for x in prior_other) / len(prior_other)
+                new_sots = [float(x[3]) for x in consec_new if x[3] is not None]
                 raw_gf_delta = round(new_gf - old_gf, 2)
                 raw_ga_delta = round(new_ga - old_ga, 2)
-                prev_main = older_fms[0]
+                post_shift_matches = len(consec_new)
+                post_shift_gf_pg = round(new_gf, 2)
+                post_shift_ga_pg = round(new_ga, 2)
+                post_shift_sot_pg = round(sum(new_sots) / len(new_sots), 2) if new_sots else None
+
                 gf_meaningful = bool(
                     abs(round(new_gf, 1) - round(old_gf, 1)) >= 0.3
                     and not (round(old_gf, 1) == 0.0 and round(new_gf, 1) == 0.0)
@@ -4430,6 +4532,26 @@ def build_team_deep_profile(
         "long_term_absent_count": long_term_absent_count,
         "fresh_missing_names": fresh_missing_names[:6],
         "long_term_missing_names": long_term_missing_names[:6],
+        "vs_peer_matches": n_vp,
+        "vs_peer_wins": vs_peer_wins,
+        "vs_peer_draws": vs_peer_draws,
+        "vs_peer_losses": vs_peer_losses,
+        "vs_peer_gf_pg": vs_peer_gf_pg,
+        "vs_peer_ga_pg": vs_peer_ga_pg,
+        "vs_peer_ppg": vs_peer_ppg,
+        "vs_peer_sot_for_pg": vs_peer_sot_for_pg,
+        "vs_peer_sot_against_pg": vs_peer_sot_against_pg,
+        "vs_peer_xg_for_pg": vs_peer_xg_for_pg,
+        "vs_peer_xg_against_pg": vs_peer_xg_against_pg,
+        "vs_weak_matches": n_vw,
+        "vs_weak_wins": vs_weak_wins,
+        "vs_weak_gf_pg": vs_weak_gf_pg,
+        "vs_weak_ga_pg": vs_weak_ga_pg,
+        "vs_weak_ppg": vs_weak_ppg,
+        "post_shift_matches": post_shift_matches,
+        "post_shift_gf_pg": post_shift_gf_pg,
+        "post_shift_ga_pg": post_shift_ga_pg,
+        "post_shift_sot_pg": post_shift_sot_pg,
     }
 
 
