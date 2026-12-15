@@ -539,6 +539,16 @@ class RuntimeCacheStore:
 # ---------------------------------------------------------------------------
 # 2. Quota-Protected API-SPORTS Client (7,500/day Guard + Clean v22 Request Cache)
 # ---------------------------------------------------------------------------
+def _effective_live_reserve_vault(now_ts: Optional[float] = None) -> int:
+    """Compute time-proportional live/lineup/settlement reserve until next 00:00 UTC reset (min 300 floor)."""
+    base_vault = min(max(int(API_LIVE_RESERVE or 1500), 1000), 1800)
+    dt_utc = datetime.fromtimestamp(now_ts if now_ts is not None else time.time(), tz=timezone.utc)
+    secs_elapsed = dt_utc.hour * 3600 + dt_utc.minute * 60 + dt_utc.second
+    hrs_left = max(0.0, (86400 - secs_elapsed) / 3600.0)
+    scaled = int(round(min(float(base_vault), hrs_left * 55.0)))
+    return max(300, min(base_vault, scaled))
+
+
 class ApiSportsClient:
     """Lightweight API-SPORTS client backed by clean v22 `request_cache` & daily quota ledger."""
 
@@ -688,10 +698,10 @@ class ApiSportsClient:
         if not self.allow_network:
             return None
 
-        # 2) Strict Hard Quota Reserve (`OR` brake!) so 15s live scores & Confirmed XI watchers NEVER starve
+        # 2) Time-Proportional Hard Quota Reserve (`OR` brake!) so 15s live scores, settlement & Confirmed XI NEVER starve
         q_stat = self.get_quota_status()
         is_live_purpose = purpose in ("live", "score", "lineup")
-        live_vault = min(max(int(API_LIVE_RESERVE or 1500), 1000), 1800)
+        live_vault = _effective_live_reserve_vault(now_ts)
         min_rem_needed = 10 if purpose in ("live", "score") else (60 if purpose == "lineup" else live_vault)
         soft_cap = max(int(API_ANALYSIS_SOFT_LIMIT or 5700), API_DAILY_TOTAL_LIMIT - live_vault)
         if q_stat["remaining"] <= min_rem_needed:
@@ -1647,8 +1657,8 @@ def _resolve_league_topscorers_map(
     raw_ts = store.get_request_cached("/players/topscorers", {"league": lid, "season": yr})
     if raw_ts is None and client is not None and client.allow_network:
         q_rem = client.get_quota_status()["remaining"]
-        live_vault = min(max(int(API_LIVE_RESERVE or 1500), 1000), 1800)
-        if q_rem > live_vault + 400:
+        live_vault = _effective_live_reserve_vault()
+        if q_rem > live_vault:
             raw_ts = client.request(
                 "/players/topscorers",
                 {"league": lid, "season": yr},
@@ -1708,8 +1718,8 @@ def _resolve_league_topassists_map(
     raw_ta = store.get_request_cached("/players/topassists", {"league": lid, "season": yr})
     if raw_ta is None and client is not None and client.allow_network:
         q_rem = client.get_quota_status()["remaining"]
-        live_vault = min(max(int(API_LIVE_RESERVE or 1500), 1000), 1800)
-        if q_rem > live_vault + 300:
+        live_vault = _effective_live_reserve_vault()
+        if q_rem > live_vault:
             raw_ta = client.request(
                 "/players/topassists",
                 {"league": lid, "season": yr},
@@ -3567,7 +3577,7 @@ def build_team_deep_profile(
         q_ok_for_events = bool(
             client is not None
             and client.allow_network
-            and client.get_quota_status()["remaining"] > min(max(int(API_LIVE_RESERVE or 1500), 1000), 1800) + 500
+            and client.get_quota_status()["remaining"] > _effective_live_reserve_vault()
         )
         net_ev_fetches = 0
         event_target_matches: List[Tuple[int, Dict[str, Any], bool]] = []
@@ -4789,6 +4799,8 @@ def _search_team_via_api(
     league_ko: str,
     store: RuntimeCacheStore,
     client: Optional[ApiSportsClient],
+    *,
+    purpose: str = "analysis",
 ) -> Optional[Dict[str, Any]]:
     """Pinpoint `/teams?search=` fallback so unlisted clubs resolve official ID + original API crest URL."""
     query = str(en_name or ko_name).strip()
@@ -4801,7 +4813,7 @@ def _search_team_via_api(
 
     rows = store.get_request_cached("/teams", {"search": query})
     if rows is None and client is not None and client.allow_network:
-        rows = client.request("/teams", {"search": query}, purpose="analysis", ttl_override=86400)
+        rows = client.request("/teams", {"search": query}, purpose=purpose, ttl_override=86400)
     if not isinstance(rows, list):
         return None
 
@@ -4830,6 +4842,8 @@ def resolve_fixture_identity(
     store: RuntimeCacheStore,
     client: Optional[ApiSportsClient] = None,
     smart_map: Optional[Dict[str, Dict[str, Any]]] = None,
+    *,
+    purpose: str = "analysis",
 ) -> Dict[str, Any]:
     """Resolve verified `(fixture_id, home_id, away_id, league_id, season, original_logos, referee, venue)`."""
     home_ko = str(match.get("home") or "").strip()
@@ -4889,7 +4903,7 @@ def resolve_fixture_identity(
                 if isinstance(board, list):
                     store.set_general(f"fixtures_by_date_v22_{dk}", board)
             if board is None and client is not None and client.allow_network:
-                fetched_bd = client.request("/fixtures", {"date": dk}, purpose="analysis", ttl_override=21600)
+                fetched_bd = client.request("/fixtures", {"date": dk}, purpose=purpose, ttl_override=21600)
                 if isinstance(fetched_bd, list):
                     board = fetched_bd
                     store.set_general(f"fixtures_by_date_v22_{dk}", fetched_bd)
@@ -4968,12 +4982,12 @@ def resolve_fixture_identity(
 
     # Pinpoint `/teams?search=` fallback if any non-national club still lacks ID/logo (prevents soccerball icon!)
     if hid <= 0 and not h_stat.get("is_national"):
-        sr_h = _search_team_via_api(home_ko, h_stat["english_name"], league_ko, store, client)
+        sr_h = _search_team_via_api(home_ko, h_stat["english_name"], league_ko, store, client, purpose=purpose)
         if sr_h and sr_h.get("id"):
             hid = int(sr_h["id"])
             api_h_logo = str(sr_h.get("logo") or api_h_logo or "")
     if aid <= 0 and not a_stat.get("is_national"):
-        sr_a = _search_team_via_api(away_ko, a_stat["english_name"], league_ko, store, client)
+        sr_a = _search_team_via_api(away_ko, a_stat["english_name"], league_ko, store, client, purpose=purpose)
         if sr_a and sr_a.get("id"):
             aid = int(sr_a["id"])
             api_a_logo = str(sr_a.get("logo") or api_a_logo or "")
@@ -5219,13 +5233,14 @@ def extract_match_dossier(
         # - Every match kicking off within 24h (`hrs_to_ko <= 24.5`) and Toto 14 receives 100% full API depth all the way down to `1,500`.
         # - Matches >24.5h away are analyzed in full when remaining quota has surplus (`> 3,500`), and deferred on heavy weekend slates (`<= 3,500`).
         eff_client = client
+        hrs_to_ko = 12.0
         deferred_by_sameday_priority = False
         if client is not None and client.allow_network:
             raw_ko_ts = parse_kst_timestamp(match.get("match_time") or match.get("time"))
             hrs_to_ko = ((raw_ko_ts - time.time()) / 3600.0) if raw_ko_ts is not None else 12.0
             is_toto14_item = str(match.get("id") or "").startswith("G011_") or bool(match.get("toto_match_id"))
             q_rem = client.get_quota_status()["remaining"]
-            live_vault = min(max(int(API_LIVE_RESERVE or 1500), 1000), 1800)
+            live_vault = _effective_live_reserve_vault()
             sameday_surplus_gate = max(live_vault + 2000, 3500)
             if q_rem <= live_vault:
                 eff_client = None
@@ -5233,7 +5248,15 @@ def extract_match_dossier(
                 eff_client = None
                 deferred_by_sameday_priority = True
 
-        ident = resolve_fixture_identity(match, st, client=eff_client, smart_map=smart_map)
+        ident_client = (
+            client
+            if (eff_client is None and client is not None and client.allow_network and hrs_to_ko <= 36.0)
+            else eff_client
+        )
+        ident_purpose = "lineup" if (eff_client is None and ident_client is not None) else "analysis"
+        ident = resolve_fixture_identity(
+            match, st, client=ident_client, smart_map=smart_map, purpose=ident_purpose
+        )
         fid = ident["fixture_id"]
         hid = ident["home_id"]
         aid = ident["away_id"]

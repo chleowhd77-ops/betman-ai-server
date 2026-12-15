@@ -91,6 +91,7 @@ from market_collector import (
 from stats_extractor import (
     ApiSportsClient,
     RuntimeCacheStore,
+    _effective_live_reserve_vault,
     extract_match_dossier,
     fetch_live_and_finished_scores,
     resolve_fixture_identity,
@@ -1010,6 +1011,97 @@ def apply_smart_locks_and_build_payloads(
     dash_disk_path = (locks_path.parent / "dashboard_data.json") if locks_path else DASHBOARD_JSON_PATH
     existing_dash_doc = read_json_safe(dash_disk_path, {})
     if isinstance(existing_dash_doc, dict) and (existing_dash_doc.get("source_meta") or {}).get("engine_version") == ENGINE_VERSION:
+        for boot_p in (existing_dash_doc.get("proto") or []):
+            if not isinstance(boot_p, dict) or not boot_p.get("locked_initial_pick"):
+                continue
+            bp_pick = str(boot_p.get("raw_pick") or boot_p.get("prob_pick") or boot_p.get("pick") or "").strip()
+            if not bp_pick:
+                continue
+            bp_mid = str(boot_p.get("id") or boot_p.get("match_id") or "").strip()
+            bp_kts = boot_p.get("kickoff_ts") or parse_kst_timestamp(boot_p.get("match_time") or boot_p.get("time"))
+            bp_lkey = str(boot_p.get("ledger_id") or "").strip() or _build_proto_ledger_id(
+                bp_mid,
+                boot_p.get("home"),
+                boot_p.get("away"),
+                match_time=boot_p.get("match_time") or boot_p.get("time"),
+                kickoff_ts=bp_kts,
+                round_id=proto_round_id,
+                retained=True,
+                sport="soccer",
+            )
+            ex_pk, _ = _find_matching_lock_entry(
+                proto_locks, bp_lkey, bp_mid, boot_p.get("home"), boot_p.get("away"), bp_kts, boot_p.get("match_time")
+            )
+            if not ex_pk and bp_lkey:
+                proto_locks[bp_lkey] = {
+                    "match_id": bp_mid,
+                    "ledger_id": bp_lkey,
+                    "fixture_id": boot_p.get("api_fixture_id") or boot_p.get("fixture_id"),
+                    "home": boot_p.get("home"),
+                    "away": boot_p.get("away"),
+                    "competition": boot_p.get("league"),
+                    "match_time": boot_p.get("match_time") or boot_p.get("time") or "",
+                    "kickoff_ts": bp_kts,
+                    "raw_pick": bp_pick,
+                    "decimal_odds": boot_p.get("odd") or boot_p.get("prob_odd"),
+                    "market_key": boot_p.get("market_key"),
+                    "selection_side": boot_p.get("selection_side"),
+                    "line": boot_p.get("line"),
+                    "odds": boot_p.get("odds") or {},
+                    "gate_state": "READY",
+                    "score_grain": boot_p.get("score_grain"),
+                    "expected_score": boot_p.get("expected_score"),
+                    "stat_badge": boot_p.get("stat_badge"),
+                    "reason_ko": boot_p.get("reason") or boot_p.get("analysis_reason") or "",
+                    "lineup_confirmed": bool(boot_p.get("official_lineup_confirmed")),
+                    "partial_lineup_confirmed": bool(boot_p.get("partial_lineup_confirmed")),
+                    "engine_version": ENGINE_VERSION,
+                    "locked_at": boot_p.get("initial_pick_locked_at") or now_iso,
+                }
+
+        for boot_t3 in (existing_dash_doc.get("top3") or []):
+            if not isinstance(boot_t3, dict) or boot_t3.get("locked_initial_pick") is False:
+                continue
+            bt3_pick = str(boot_t3.get("raw_pick") or boot_t3.get("prob_pick") or boot_t3.get("pick") or "").strip()
+            if not bt3_pick:
+                continue
+            bt3_mid = str(boot_t3.get("id") or boot_t3.get("match_id") or "").strip()
+            bt3_kts = boot_t3.get("kickoff_ts") or parse_kst_timestamp(boot_t3.get("match_time") or boot_t3.get("time"))
+            bt3_lkey = str(boot_t3.get("ledger_id") or "").strip() or _build_proto_ledger_id(
+                bt3_mid,
+                boot_t3.get("home"),
+                boot_t3.get("away"),
+                match_time=boot_t3.get("match_time") or boot_t3.get("time"),
+                kickoff_ts=bt3_kts,
+                round_id=proto_round_id,
+                retained=True,
+                sport="soccer",
+            )
+            if bt3_lkey and bt3_lkey not in top3_locks:
+                top3_locks[bt3_lkey] = {
+                    "id": bt3_mid,
+                    "match_id": bt3_mid,
+                    "ledger_id": bt3_lkey,
+                    "fixture_id": boot_t3.get("api_fixture_id") or boot_t3.get("fixture_id"),
+                    "home": boot_t3.get("home"),
+                    "away": boot_t3.get("away"),
+                    "league": boot_t3.get("league"),
+                    "time": boot_t3.get("time"),
+                    "match_time": boot_t3.get("match_time") or boot_t3.get("time") or "",
+                    "kickoff_ts": bt3_kts,
+                    "raw_pick": bt3_pick,
+                    "decimal_odds": boot_t3.get("odd") or boot_t3.get("prob_odd"),
+                    "score_grain": boot_t3.get("score_grain"),
+                    "expected_score": boot_t3.get("expected_score"),
+                    "top3_rank": int(boot_t3.get("top3_rank") or 99),
+                    "stat_badge": boot_t3.get("stat_badge"),
+                    "reason": boot_t3.get("reason") or "",
+                    "official_lineup_confirmed": bool(boot_t3.get("official_lineup_confirmed")),
+                    "partial_lineup_confirmed": bool(boot_t3.get("partial_lineup_confirmed")),
+                    "engine_version": ENGINE_VERSION,
+                    "locked_at": boot_t3.get("initial_pick_locked_at") or now_iso,
+                }
+
         for idx_bt, boot_t14 in enumerate((existing_dash_doc.get("toto14") or []), start=1):
             if not isinstance(boot_t14, dict) or boot_t14.get("locked_initial_pick") is False:
                 continue
@@ -1301,6 +1393,7 @@ def apply_smart_locks_and_build_payloads(
                     "competition": res["league"],
                     "match_time": mtime,
                     "kickoff_ts": kts,
+                    "odds": {"h": pm.get("odd_h"), "d": pm.get("odd_d"), "a": pm.get("odd_a")},
                     "gate_state": "READY",
                     "score_grain": cur_pp.get("score_grain") or synth.get("score_grain"),
                     "expected_score": cur_pp.get("expected_score") or exp_sc,
@@ -1341,6 +1434,7 @@ def apply_smart_locks_and_build_payloads(
                 "competition": res["league"],
                 "match_time": mtime,
                 "kickoff_ts": kts,
+                "odds": {"h": pm.get("odd_h"), "d": pm.get("odd_d"), "a": pm.get("odd_a")},
                 "gate_state": "READY",
                 "score_grain": cur_pp.get("score_grain") or synth.get("score_grain"),
                 "expected_score": cur_pp.get("expected_score") or exp_sc,
@@ -2109,6 +2203,69 @@ def sync_predictions_to_db(
             )
             upserted += 1
 
+        # Backfill any started/archived `proto_locks` & `top3_locks` that already left Betman's active sales board
+        proto_locks_map = locks_doc.get("proto_locks") if isinstance(locks_doc.get("proto_locks"), dict) else {}
+        top3_locks_map = locks_doc.get("top3_locks") if isinstance(locks_doc.get("top3_locks"), dict) else {}
+        combined_proto_locks: List[Tuple[str, Dict[str, Any]]] = list(proto_locks_map.items()) + [
+            (k_t3, v_t3) for k_t3, v_t3 in top3_locks_map.items() if k_t3 not in proto_locks_map
+        ]
+        for k_pl, plk in combined_proto_locks:
+            if not isinstance(plk, dict):
+                continue
+            lkey_pl = str(plk.get("ledger_id") or k_pl or plk.get("match_id") or "").strip()
+            pk_pl = str(plk.get("raw_pick") or plk.get("prob_pick") or plk.get("pick") or "").strip()
+            if not lkey_pl or not pk_pl or lkey_pl in settled_ids:
+                continue
+            mp_pl = mgr_locks.get(lkey_pl) if isinstance(mgr_locks.get(lkey_pl), dict) else None
+            ev_pl = str(mp_pl.get("raw_pick") or "") if mp_pl else ""
+            odds_pl = plk.get("odds") if isinstance(plk.get("odds"), dict) else {}
+            mtime_pl = str(plk.get("match_time") or plk.get("time") or "").strip()
+            if not mtime_pl and plk.get("kickoff_ts"):
+                try:
+                    mtime_pl = datetime.fromtimestamp(float(plk["kickoff_ts"]), tz=KST).isoformat()
+                except (TypeError, ValueError, OSError):
+                    mtime_pl = ""
+            conn.execute(
+                """
+                INSERT INTO predictions (
+                    match_id, league, home_team, away_team,
+                    prob_pick, prob_pick_prob, ev_pick, ev_pick_prob,
+                    odd_h, odd_d, odd_a, ai_note, is_toto14,
+                    api_fixture_id, match_time, analysis_version
+                ) VALUES (?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, ?, 0, ?, ?, ?)
+                ON CONFLICT(match_id) DO UPDATE SET
+                    ev_pick = CASE
+                        WHEN COALESCE(predictions.ev_pick, '') = '' AND excluded.ev_pick != '' THEN excluded.ev_pick
+                        ELSE predictions.ev_pick
+                    END,
+                    api_fixture_id = CASE
+                        WHEN COALESCE(predictions.api_fixture_id, 0) <= 0 AND excluded.api_fixture_id > 0
+                        THEN excluded.api_fixture_id
+                        ELSE predictions.api_fixture_id
+                    END,
+                    match_time = CASE
+                        WHEN COALESCE(predictions.match_time, '') = '' THEN excluded.match_time
+                        ELSE predictions.match_time
+                    END
+                WHERE UPPER(COALESCE(predictions.actual_result, 'PENDING')) = 'PENDING'
+                """,
+                (
+                    lkey_pl,
+                    str(plk.get("competition") or plk.get("league") or "축구"),
+                    str(plk.get("home") or ""),
+                    str(plk.get("away") or ""),
+                    pk_pl,
+                    ev_pl,
+                    odds_pl.get("h"),
+                    odds_pl.get("d"),
+                    odds_pl.get("a"),
+                    str(plk.get("reason_ko") or plk.get("reason") or "")[:1000],
+                    int(plk.get("fixture_id") or plk.get("api_fixture_id") or 0),
+                    mtime_pl,
+                    str(plk.get("engine_version") or ENGINE_VERSION),
+                ),
+            )
+
         # Sync dedicated `manager_predictions` ledger using round-isolated `ledger_id`
         for lkey_m, mp in mgr_locks.items():
             if not isinstance(mp, dict):
@@ -2727,15 +2884,37 @@ def run_live_score_tick(
     fid_to_mids: Dict[int, List[str]] = {}
 
     proto_locks_vals = list((lk_doc.get("proto_locks") or {}).values()) if isinstance(lk_doc.get("proto_locks"), dict) else []
+    top3_locks_vals = list((lk_doc.get("top3_locks") or {}).values()) if isinstance(lk_doc.get("top3_locks"), dict) else []
     mgr_locks_vals = list((lk_doc.get("manager_locks") or {}).values()) if isinstance(lk_doc.get("manager_locks"), dict) else []
     toto14_locks_vals = list((lk_doc.get("toto14_locks") or {}).values()) if isinstance(lk_doc.get("toto14_locks"), dict) else []
+    db_pending_cards: List[Dict[str, Any]] = []
+    if pr_file.is_file():
+        try:
+            with connect_sqlite(pr_file, readonly=True) as pconn_lv:
+                tbls_lv = {str(r[0]) for r in pconn_lv.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                if "predictions" in tbls_lv:
+                    for r_lv in pconn_lv.execute(
+                        "SELECT match_id, api_fixture_id, match_time FROM predictions "
+                        "WHERE UPPER(COALESCE(actual_result, 'PENDING')) = 'PENDING' AND COALESCE(api_fixture_id, 0) > 0 "
+                        "ORDER BY id DESC LIMIT 120"
+                    ).fetchall():
+                        db_pending_cards.append({
+                            "ledger_id": str(r_lv["match_id"] or ""),
+                            "match_id": str(r_lv["match_id"] or ""),
+                            "api_fixture_id": int(r_lv["api_fixture_id"] or 0),
+                            "match_time": str(r_lv["match_time"] or ""),
+                        })
+        except Exception:
+            pass
     all_tracked_cards = (
         list(dash.get("proto") or [])
         + list(dash.get("toto14") or [])
         + list(mgr_doc.get("owner_private_slate") or [])
         + proto_locks_vals
+        + top3_locks_vals
         + mgr_locks_vals
         + toto14_locks_vals
+        + db_pending_cards
     )
     for c in all_tracked_cards:
         if not isinstance(c, dict):
@@ -2961,16 +3140,29 @@ def run_score_cycle(
     - Protects the `1,500` API live reserve on optional post-match `/fixtures/statistics` enrichment.
     """
     base_dir, rt_file, pr_file = _resolve_db_paths(out_dir, runtime_db, predictions_db)
+    lk_path_sc = base_dir / "locked_initial_picks.json"
+    lk_doc = _load_locks(lk_path_sc)
+    has_any_soccer_locks = bool(
+        lk_doc.get("proto_locks")
+        or lk_doc.get("top3_locks")
+        or lk_doc.get("manager_locks")
+        or lk_doc.get("toto14_locks")
+    )
     if not pr_file.is_file():
-        bk_sc_only: Dict[str, Any] = {}
-        try:
-            bk_sc_only = run_basketball_score_cycle(allow_network=allow_network, out_dir=base_dir)
-        except Exception as bk_err:
-            bk_sc_only = {"error": f"{type(bk_err).__name__}: {bk_err}"[:240]}
-        return {"settled": 0, "manager_settled": 0, "checked": 0, "basketball": bk_sc_only}
+        if has_any_soccer_locks:
+            init_cache_db(pr_file)
+        else:
+            bk_sc_only: Dict[str, Any] = {}
+            try:
+                bk_sc_only = run_basketball_score_cycle(allow_network=allow_network, out_dir=base_dir)
+            except Exception as bk_err:
+                bk_sc_only = {"error": f"{type(bk_err).__name__}: {bk_err}"[:240]}
+            return {"settled": 0, "manager_settled": 0, "checked": 0, "basketball": bk_sc_only}
+    else:
+        init_cache_db(pr_file)
 
-    ls_doc = read_json_safe(base_dir / "live_scores.json", {}) or {}
-    lk_doc = _load_locks(base_dir / "locked_initial_picks.json")
+    ls_path_sc = base_dir / "live_scores.json"
+    ls_doc = read_json_safe(ls_path_sc, {}) or {}
     now_ts = time.time()
 
     pending_rows: List[Dict[str, Any]] = []
@@ -2980,7 +3172,106 @@ def run_score_cycle(
 
     with connect_sqlite(pr_file, readonly=False) as init_conn:
         _ensure_manager_predictions_table(init_conn)
-        for lkey_m, mp in (lk_doc.get("manager_locks") or {}).items():
+        mgr_locks_sc = lk_doc.get("manager_locks") if isinstance(lk_doc.get("manager_locks"), dict) else {}
+        proto_locks_sc = lk_doc.get("proto_locks") if isinstance(lk_doc.get("proto_locks"), dict) else {}
+        top3_locks_sc = lk_doc.get("top3_locks") if isinstance(lk_doc.get("top3_locks"), dict) else {}
+        combined_pl_sc: List[Tuple[str, Dict[str, Any]]] = list(proto_locks_sc.items()) + [
+            (k_t3, v_t3) for k_t3, v_t3 in top3_locks_sc.items() if k_t3 not in proto_locks_sc
+        ]
+        for k_pl, plk in combined_pl_sc:
+            if not isinstance(plk, dict):
+                continue
+            lkey_pl = str(plk.get("ledger_id") or k_pl or plk.get("match_id") or "").strip()
+            pk_pl = str(plk.get("raw_pick") or plk.get("prob_pick") or plk.get("pick") or "").strip()
+            if not lkey_pl or not pk_pl:
+                continue
+            mp_pl = mgr_locks_sc.get(lkey_pl) if isinstance(mgr_locks_sc.get(lkey_pl), dict) else None
+            ev_pl = str(mp_pl.get("raw_pick") or "") if mp_pl else ""
+            odds_pl = plk.get("odds") if isinstance(plk.get("odds"), dict) else {}
+            mtime_pl = str(plk.get("match_time") or plk.get("time") or "").strip()
+            if not mtime_pl and plk.get("kickoff_ts"):
+                try:
+                    mtime_pl = datetime.fromtimestamp(float(plk["kickoff_ts"]), tz=KST).isoformat()
+                except (TypeError, ValueError, OSError):
+                    mtime_pl = ""
+            init_conn.execute(
+                """
+                INSERT INTO predictions (
+                    match_id, league, home_team, away_team,
+                    prob_pick, prob_pick_prob, ev_pick, ev_pick_prob,
+                    odd_h, odd_d, odd_a, ai_note, is_toto14,
+                    api_fixture_id, match_time, analysis_version
+                ) VALUES (?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, ?, 0, ?, ?, ?)
+                ON CONFLICT(match_id) DO UPDATE SET
+                    api_fixture_id = CASE
+                        WHEN COALESCE(predictions.api_fixture_id, 0) <= 0 AND excluded.api_fixture_id > 0
+                        THEN excluded.api_fixture_id
+                        ELSE predictions.api_fixture_id
+                    END,
+                    match_time = CASE
+                        WHEN COALESCE(predictions.match_time, '') = '' THEN excluded.match_time
+                        ELSE predictions.match_time
+                    END
+                WHERE UPPER(COALESCE(predictions.actual_result, 'PENDING')) = 'PENDING'
+                """,
+                (
+                    lkey_pl,
+                    str(plk.get("competition") or plk.get("league") or "축구"),
+                    str(plk.get("home") or ""),
+                    str(plk.get("away") or ""),
+                    pk_pl,
+                    ev_pl,
+                    odds_pl.get("h"),
+                    odds_pl.get("d"),
+                    odds_pl.get("a"),
+                    str(plk.get("reason_ko") or plk.get("reason") or "")[:1000],
+                    int(plk.get("fixture_id") or plk.get("api_fixture_id") or 0),
+                    mtime_pl,
+                    str(plk.get("engine_version") or ENGINE_VERSION),
+                ),
+            )
+
+        for k_t14, t_lk in (lk_doc.get("toto14_locks") or {}).items():
+            if not isinstance(t_lk, dict):
+                continue
+            t_mid = str(t_lk.get("id") or k_t14 or "").strip()
+            if not t_mid:
+                continue
+            if not t_mid.startswith("TOTO14_") and not t_mid.startswith("G011_"):
+                t_mid = f"TOTO14_{t_mid}"
+            t_pick = str(t_lk.get("multi_pick_label") or t_lk.get("primary_mark") or t_lk.get("pick") or "").strip()
+            if not t_pick:
+                continue
+            init_conn.execute(
+                """
+                INSERT INTO predictions (
+                    match_id, league, home_team, away_team,
+                    prob_pick, prob_pick_prob, ev_pick, ev_pick_prob,
+                    ai_note, is_toto14, api_fixture_id, match_time, analysis_version
+                ) VALUES (?, ?, ?, ?, ?, 0, ?, 0, ?, 1, ?, ?, ?)
+                ON CONFLICT(match_id) DO UPDATE SET
+                    api_fixture_id = CASE
+                        WHEN COALESCE(predictions.api_fixture_id, 0) <= 0 AND excluded.api_fixture_id > 0
+                        THEN excluded.api_fixture_id
+                        ELSE predictions.api_fixture_id
+                    END
+                WHERE UPPER(COALESCE(predictions.actual_result, 'PENDING')) = 'PENDING'
+                """,
+                (
+                    t_mid,
+                    str(t_lk.get("league") or "축구 승무패"),
+                    str(t_lk.get("home") or ""),
+                    str(t_lk.get("away") or ""),
+                    str(t_lk.get("pick") or f"일반 {t_lk.get('primary_mark')}"),
+                    t_pick,
+                    str(t_lk.get("reason_ko") or "")[:1000],
+                    int(t_lk.get("fixture_id") or 0),
+                    str(t_lk.get("time") or t_lk.get("match_time") or ""),
+                    str(t_lk.get("engine_version") or ENGINE_VERSION),
+                ),
+            )
+
+        for lkey_m, mp in mgr_locks_sc.items():
             if not isinstance(mp, dict):
                 continue
             m_id_c = str(mp.get("ledger_id") or lkey_m or mp.get("match_id") or "").strip()
@@ -3126,6 +3417,7 @@ def run_score_cycle(
                         store,
                         client=client if allow_network else None,
                         smart_map=smap,
+                        purpose="score",
                     )
                     if ident.get("fixture_id"):
                         fid = int(ident["fixture_id"])
@@ -3181,6 +3473,7 @@ def run_score_cycle(
                         store,
                         client=client if allow_network else None,
                         smart_map=smap,
+                        purpose="score",
                     )
                     if ident.get("fixture_id"):
                         fid = int(ident["fixture_id"])
@@ -3254,10 +3547,53 @@ def run_score_cycle(
                         if rh is not None and ra is not None:
                             mgr_scores_by_row_id[mrid] = (int(rh), int(ra), fid)
 
-            # Optional post-match Shots on Target / xG enrichment: strictly gated ABOVE `API_LIVE_RESERVE` (1,500)!
+                # Mirror terminal FT / VOID results from `run_score_cycle` into `live_scores.json`
+                with _LIVE_SCORES_WRITE_LOCK:
+                    cur_ls_doc = read_json_safe(ls_path_sc, {})
+                    if not isinstance(cur_ls_doc, dict):
+                        cur_ls_doc = {}
+                    ls_dirty = False
+                    mids_by_fid_sc: Dict[int, List[str]] = {}
+                    for r_any in list(pending_rows) + list(pending_mgr_rows):
+                        f_any = int(r_any.get("api_fixture_id") or 0)
+                        m_any = str(r_any.get("match_id") or "").strip()
+                        if f_any > 0 and m_any:
+                            mids_by_fid_sc.setdefault(f_any, []).append(m_any)
+                    for fid_f, s_info_f in fetched_map.items():
+                        st_sh_f = str(s_info_f.get("status") or "").upper()
+                        is_void_f = st_sh_f in _VOID_TERMINAL_SOCCER_STATUSES
+                        is_fin_f = bool(s_info_f.get("final") or is_void_f)
+                        if not is_fin_f:
+                            continue
+                        sc_fmt_f = st_sh_f if is_void_f else (s_info_f.get("live_score") or "0:0").replace(":", " : ")
+                        payload_f = {
+                            "fixture_id": fid_f,
+                            "score": sc_fmt_f,
+                            "status": st_sh_f,
+                            "elapsed": s_info_f.get("elapsed"),
+                            "is_live": False,
+                            "final": True,
+                            "cancelled": is_void_f,
+                            "regulation_home": None if is_void_f else s_info_f.get("regulation_home"),
+                            "regulation_away": None if is_void_f else s_info_f.get("regulation_away"),
+                            "regulation_score": None if is_void_f else s_info_f.get("regulation_score"),
+                            "event": _format_live_status_ko(st_sh_f, s_info_f.get("elapsed"), s_info_f.get("regulation_score")),
+                        }
+                        if cur_ls_doc.get(str(fid_f)) != payload_f:
+                            cur_ls_doc[str(fid_f)] = payload_f
+                            ls_dirty = True
+                        for m_bind in mids_by_fid_sc.get(fid_f, []):
+                            if cur_ls_doc.get(m_bind) != payload_f:
+                                cur_ls_doc[m_bind] = payload_f
+                                ls_dirty = True
+                    if ls_dirty:
+                        atomic_write_json(ls_path_sc, cur_ls_doc)
+                        ls_doc = cur_ls_doc
+
+            # Optional post-match Shots on Target / xG enrichment: gated above `_effective_live_reserve_vault()`
             if allow_network and client.allow_network:
                 rem_q = int(client.get_quota_status().get("remaining", 0))
-                live_vault = int(getattr(_cfg, "API_LIVE_RESERVE", 1500) or 1500)
+                live_vault = _effective_live_reserve_vault()
                 if rem_q > live_vault:
                     all_settled_fids = [
                         fid_s for _, (_, _, fid_s) in (list(scores_by_row_id.items()) + list(mgr_scores_by_row_id.items()))
