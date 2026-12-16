@@ -963,12 +963,12 @@ def apply_smart_locks_and_build_payloads(
     settled_ids: Optional[set[str]] = None,
     now_ts: Optional[float] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any], List[Dict[str, Any]]]:
-    """Apply round-isolated pre-kickoff XI sync & permanent kickoff locks, building active zero-percent UI payloads.
+    """Apply round-isolated permanent initial-pick locks, building active zero-percent UI payloads.
 
     - Never locks `DATA_PENDING`, `MARKET_WAIT`, `SALE_BLOCKED`, or preliminary `T3H_1X2_ONLY` (>3h pre-market).
-    - Reflects official starting XI (`PREDICTED_XI -> CONFIRMED_XI`) before kickoff so late heavy rotations or missing aces
-      never contradict the recommended pick, then freezes permanently from kickoff through LIVE play and 90m FT grading.
-    - Immediately purges `SALE_BLOCKED` or pre-kickoff cancelled fixtures from active feeds and locks.
+    - Once the first official pick is published (`READY`), freezes the pick, expected score, and causal reason
+      permanently across pre-kickoff, official XI release (updating only lineup alert badges), LIVE play, and 90m FT grading.
+    - Immediately purges explicitly `SALE_BLOCKED` pre-kickoff products while preserving normal sales-closed locks.
     """
     ref_now = now_ts if now_ts is not None else time.time()
     now_iso = datetime.fromtimestamp(ref_now, tz=timezone.utc).isoformat()
@@ -1160,7 +1160,7 @@ def apply_smart_locks_and_build_payloads(
             if isinstance(v_tr, dict) and v_tr.get("round_id") not in (None, "", t14_round_id):
                 toto14_locks.pop(k_tr, None)
 
-    # First determine which Toto 14 games are locked as-is vs newly locked/upgraded due to pre-kickoff Confirmed XI
+    # Preserve all already-locked Toto 14 games permanently (Confirmed XI updates lineup badge only, never mutates marks)
     kept_t14_locks: Dict[str, Dict[str, Any]] = {}
     used_swing_ranks: set[int] = set()
     for idx_t, r_raw in enumerate(t14_raw_rows, start=1):
@@ -1168,15 +1168,6 @@ def apply_smart_locks_and_build_payloads(
         tid_k = tid_raw or f"T14_{t14_round_id}_{r_raw.get('game_no') or idx_t}"
         prev_tlk = toto14_locks.get(tid_k)
         if not (isinstance(prev_tlk, dict) and prev_tlk.get("primary_mark")):
-            continue
-        t_dos = (((toto_dossiers or {}).get(tid_raw) if tid_raw else None) or _lookup_proto_dos_for_toto(r_raw) or {})
-        t_kts = parse_kst_timestamp(r_raw.get("match_time") or r_raw.get("time"))
-        lv_t = _resolve_live_entry(ls_map, ledger_id=tid_k, raw_mid=tid_raw, fid=r_raw.get("fixture_id") or prev_tlk.get("fixture_id"), kts=t_kts, ref_now=ref_now)
-        t_started = _is_lock_started({"kickoff_ts": t_kts, "match_time": r_raw.get("time")}, ref_now, lv_t)
-        prev_lu_r = 2 if prev_tlk.get("lineup_confirmed") else (1 if prev_tlk.get("partial_lineup_confirmed") else 0)
-        cur_lu_r = 2 if t_dos.get("lineup_confirmed") else (1 if t_dos.get("partial_lineup_confirmed") else 0)
-        if not t_started and cur_lu_r > prev_lu_r and str(t_dos.get("data_state") or "READY") != "DATA_PENDING" and r_raw.get("primary_mark"):
-            # Pre-kickoff official XI arrived: allow this unstarted game to refresh from latest 5-stage analysis!
             continue
         kept_t14_locks[tid_k] = prev_tlk
         srk_old = int(prev_tlk.get("swing_rank") or 0)
@@ -1191,7 +1182,7 @@ def apply_smart_locks_and_build_payloads(
         t_dos = (((toto_dossiers or {}).get(tid_raw) if tid_raw else None) or _lookup_proto_dos_for_toto(r_copy) or {})
         t_data_state = str(t_dos.get("data_state") or "READY")
         prev_tlk = kept_t14_locks.get(tid_k)
-        was_upgraded_xi = bool(tid_k in toto14_locks and tid_k not in kept_t14_locks)
+        was_upgraded_xi = False
 
         if prev_tlk and prev_tlk.get("primary_mark"):
             if not prev_tlk.get("fixture_id") and r_copy.get("fixture_id"):
@@ -1366,63 +1357,19 @@ def apply_smart_locks_and_build_payloads(
                 invalidated_ledger_ids.append(lkey)
             gate_state = "SALE_BLOCKED"
         elif prev_lock and prev_lock.get("raw_pick"):
-            prev_lu_rank = 2 if prev_lock.get("lineup_confirmed") else (1 if prev_lock.get("partial_lineup_confirmed") else 0)
-            cur_lu_rank = 2 if lu_confirmed else (1 if part_lu_confirmed else 0)
-            market_upgraded_pre_ko = bool(
-                not match_started
-                and prev_lock.get("gate_state") == "T3H_1X2_ONLY"
-                and gate_state == "READY"
-                and cur_pp
-                and cur_pp.get("raw_pick")
-            )
-            lineup_upgraded_pre_ko = bool(
-                not match_started
-                and cur_lu_rank > prev_lu_rank
-                and gate_state == "READY"
-                and cur_pp
-                and cur_pp.get("raw_pick")
-            )
-            if market_upgraded_pre_ko or lineup_upgraded_pre_ko:
-                lock_entry = {
-                    **cur_pp,
-                    "match_id": mid,
-                    "ledger_id": lkey,
-                    "fixture_id": res.get("fixture_id") or prev_lock.get("fixture_id"),
-                    "home": res["home"],
-                    "away": res["away"],
-                    "competition": res["league"],
-                    "match_time": mtime,
-                    "kickoff_ts": kts,
-                    "odds": {"h": pm.get("odd_h"), "d": pm.get("odd_d"), "a": pm.get("odd_a")},
-                    "gate_state": "READY",
-                    "score_grain": cur_pp.get("score_grain") or synth.get("score_grain"),
-                    "expected_score": cur_pp.get("expected_score") or exp_sc,
-                    "lambda_home": synth.get("lambda_home"),
-                    "mu_away": synth.get("mu_away"),
-                    "domain_badges": list(synth.get("domain_badges") or []),
-                    "board_intent_ko": board_intent,
-                    "lineup_confirmed": lu_confirmed,
-                    "partial_lineup_confirmed": part_lu_confirmed,
-                    "engine_version": ENGINE_VERSION,
-                    "locked_at": now_iso,
-                }
-                proto_locks[lkey] = lock_entry
-                use_pp = lock_entry
-                is_locked = True
-                locked_at = now_iso
-                pre_ko_refreshed = True
-            else:
-                if not prev_lock.get("fixture_id") and res.get("fixture_id"):
-                    prev_lock["fixture_id"] = res.get("fixture_id")
-                if kts is not None and not prev_lock.get("kickoff_ts"):
-                    prev_lock["kickoff_ts"] = kts
-                prev_lock["match_id"] = mid
-                prev_lock["ledger_id"] = lkey
-                prev_lock["lineup_confirmed"] = bool(prev_lock.get("lineup_confirmed") or lu_confirmed)
-                prev_lock["partial_lineup_confirmed"] = bool(prev_lock.get("partial_lineup_confirmed") or part_lu_confirmed)
-                use_pp = prev_lock
-                is_locked = True
-                locked_at = prev_lock.get("locked_at") or now_iso
+            if not prev_lock.get("fixture_id") and res.get("fixture_id"):
+                prev_lock["fixture_id"] = res.get("fixture_id")
+            if kts is not None and not prev_lock.get("kickoff_ts"):
+                prev_lock["kickoff_ts"] = kts
+            if not prev_lock.get("odds") and (pm.get("odd_h") or pm.get("odd_d") or pm.get("odd_a")):
+                prev_lock["odds"] = {"h": pm.get("odd_h"), "d": pm.get("odd_d"), "a": pm.get("odd_a")}
+            prev_lock["match_id"] = mid
+            prev_lock["ledger_id"] = lkey
+            prev_lock["lineup_confirmed"] = bool(prev_lock.get("lineup_confirmed") or lu_confirmed)
+            prev_lock["partial_lineup_confirmed"] = bool(prev_lock.get("partial_lineup_confirmed") or part_lu_confirmed)
+            use_pp = prev_lock
+            is_locked = True
+            locked_at = prev_lock.get("locked_at") or now_iso
         elif cur_pp and cur_pp.get("raw_pick") and gate_state == "READY":
             lock_entry = {
                 **cur_pp,
@@ -1451,11 +1398,6 @@ def apply_smart_locks_and_build_payloads(
             use_pp = lock_entry
             is_locked = True
             locked_at = now_iso
-        elif cur_pp and cur_pp.get("raw_pick") and gate_state == "T3H_1X2_ONLY":
-            # Preliminary >3h 1X2-only preview: display on card without premature lock so Handicap/Totals open upgrades cleanly!
-            use_pp = cur_pp
-            is_locked = False
-            locked_at = None
 
         t14_match = toto_by_day_pair.get(_match_pair_day_key(res["home"], res["away"], mtime, kts))
 
@@ -1681,37 +1623,40 @@ def apply_smart_locks_and_build_payloads(
         pm_t3 = pm_by_lkey.get(lkey_t3) or {}
         dos_t3 = dos_by_lkey.get(lkey_t3) or {}
 
-        # Purge pre-kickoff sale-blocked or cancelled TOP3 locks
+        # Purge ONLY explicitly sale-blocked pre-kickoff products (never purge normal T-10m sales-closed locks)
         if not started_t3 and (
             pm_t3.get("sale_blocked")
             or res_t3.get("gate_state") == "SALE_BLOCKED"
-            or (has_live_betman_board and lkey_t3 not in res_by_lkey)
         ):
             top3_locks.pop(lkey_t3, None)
             continue
 
-        base_c = active_card_by_lkey.get(lkey_t3)
-        prev_t3_lu = 2 if v_t3.get("official_lineup_confirmed") else (1 if v_t3.get("partial_lineup_confirmed") else 0)
-        cur_t3_lu = 2 if dos_t3.get("lineup_confirmed") else (1 if dos_t3.get("partial_lineup_confirmed") else 0)
-        if not started_t3 and cur_t3_lu > prev_t3_lu:
-            if not base_c or not base_c.get("locked_initial_pick") or lkey_t3 not in top3_rank_by_lkey:
-                top3_locks.pop(lkey_t3, None)
-                continue
-            v_t3.update({
-                "raw_pick": base_c.get("raw_pick"),
-                "decimal_odds": base_c.get("odd"),
-                "score_grain": base_c.get("score_grain"),
-                "expected_score": base_c.get("expected_score"),
-                "stat_badge": base_c.get("stat_badge"),
-                "reason": base_c.get("reason"),
-                "official_lineup_confirmed": bool(dos_t3.get("lineup_confirmed")),
-                "partial_lineup_confirmed": bool(dos_t3.get("partial_lineup_confirmed")),
-                "locked_at": now_iso,
-            })
+        if not v_t3.get("fixture_id") and res_t3.get("fixture_id"):
+            v_t3["fixture_id"] = res_t3.get("fixture_id")
+        v_t3["official_lineup_confirmed"] = bool(v_t3.get("official_lineup_confirmed") or dos_t3.get("lineup_confirmed"))
+        v_t3["partial_lineup_confirmed"] = bool(v_t3.get("partial_lineup_confirmed") or dos_t3.get("partial_lineup_confirmed"))
 
+        base_c = active_card_by_lkey.get(lkey_t3)
         if base_c:
+            t3_pick = v_t3.get("raw_pick")
+            t3_odd = v_t3.get("decimal_odds")
+            t3_rsn = str(v_t3.get("reason") or base_c.get("reason") or "")
             top3_cards.append({
                 **base_c,
+                "raw_pick": t3_pick,
+                "pick": t3_pick,
+                "prob_pick": t3_pick,
+                "official_pick": t3_pick,
+                "recommended_pick": t3_pick,
+                "odd": t3_odd,
+                "prob_odd": t3_odd,
+                "score_grain": v_t3.get("score_grain") or base_c.get("score_grain"),
+                "expected_score": v_t3.get("expected_score") or base_c.get("expected_score"),
+                "stat_badge": v_t3.get("stat_badge") or base_c.get("stat_badge"),
+                "reason": t3_rsn,
+                "analysis_reason": t3_rsn,
+                "locked_initial_pick": True,
+                "initial_pick_locked_at": v_t3.get("locked_at") or base_c.get("initial_pick_locked_at") or now_iso,
                 "top3_rank": int(v_t3.get("top3_rank") or 99),
                 "engine_version": ENGINE_VERSION,
                 "locked_at": v_t3.get("locked_at") or now_iso,
@@ -1827,51 +1772,13 @@ def apply_smart_locks_and_build_payloads(
         if not started_lk and (
             pm_lk.get("sale_blocked")
             or res_lk.get("gate_state") == "SALE_BLOCKED"
-            or (has_live_betman_board and lkey_lk not in res_by_lkey)
         ):
             mgr_locks.pop(lkey_lk, None)
             if lkey_lk not in invalidated_ledger_ids:
                 invalidated_ledger_ids.append(lkey_lk)
             continue
 
-        prev_m_lu = 2 if v_lk.get("official_lineup_confirmed") else (1 if v_lk.get("partial_lineup_confirmed") else 0)
-        cur_m_lu = 2 if dos_lk.get("lineup_confirmed") else (1 if dos_lk.get("partial_lineup_confirmed") else 0)
         pre_ko_mgr_refreshed = False
-
-        if not started_lk and cur_m_lu > prev_m_lu and dos_lk:
-            fresh_cand = fresh_mgr_by_lkey.get(lkey_lk) or res_lk.get("manager_candidate")
-            if isinstance(fresh_cand, dict) and fresh_cand.get("raw_pick"):
-                synth_lk = res_lk.get("synth") or {}
-                exp_lk = (synth_lk.get("summary") or {}).get("expected_score")
-                v_lk = {
-                    **v_lk,
-                    "market_key": fresh_cand["market_key"],
-                    "raw_pick": fresh_cand["raw_pick"],
-                    "label": fresh_cand["raw_pick"],
-                    "selection_side": fresh_cand["selection_side"],
-                    "line": fresh_cand.get("line"),
-                    "odd": fresh_cand["decimal_odds"],
-                    "decimal_odds": fresh_cand["decimal_odds"],
-                    "score_grain": fresh_cand.get("score_grain") or synth_lk.get("score_grain"),
-                    "expected_score": fresh_cand.get("expected_score") or exp_lk or fresh_cand.get("score_grain"),
-                    "conviction_score": fresh_cand.get("conviction_score"),
-                    "role_ko": fresh_cand.get("role_ko"),
-                    "sniper_triggers": fresh_cand.get("triggers") or [],
-                    "stat_badge": str(fresh_cand.get("stat_badge") or ""),
-                    "reason": str(fresh_cand.get("reason_ko") or ""),
-                    "precision_reason_ko": str(fresh_cand.get("reason_ko") or ""),
-                    "domain_badges": list(synth_lk.get("domain_badges") or []),
-                    "initial_pick_locked_at": now_iso,
-                    "frozen_at": now_iso,
-                }
-                pre_ko_mgr_refreshed = True
-            else:
-                # Confirmed starting XI invalidated this pre-kickoff pick (e.g. heavy rotation / missing ace): withdraw before kickoff!
-                mgr_locks.pop(lkey_lk, None)
-                if lkey_lk not in invalidated_ledger_ids:
-                    invalidated_ledger_ids.append(lkey_lk)
-                continue
-
         lu_conf_lk = bool(dos_lk.get("lineup_confirmed") or v_lk.get("official_lineup_confirmed"))
         part_conf_lk = bool(dos_lk.get("partial_lineup_confirmed") or v_lk.get("partial_lineup_confirmed"))
         sudden_lk = _build_sudden_lineup_alert(
@@ -2088,9 +1995,8 @@ def sync_predictions_to_db(
     """Persist round-isolated Proto, Manager (`manager_predictions`), and Toto14 picks into `dj_v22_predictions.db`.
 
     - Uses collision-free `ledger_id` (`G101_...`) so 3-digit game numbers never collide across rounds.
-    - Updates `PENDING` pre-kickoff rows ONLY when an official starting XI / full-market open (`_pre_ko_refreshed`)
-      upgraded the pre-kickoff pick, and NEVER mutates started or `FINISHED` rows.
-    - Purges unstarted `PENDING` rows that were withdrawn pre-kickoff due to `SALE_BLOCKED` or Confirmed XI invalidation.
+    - Permanently freezes `prob_pick`, `raw_pick`, and `ai_note` once inserted (only backfills missing metadata).
+    - Purges unstarted `PENDING` rows only when explicitly invalidated by pre-kickoff `SALE_BLOCKED`.
     """
     target_db = Path(db_path) if db_path else AI_PREDICTIONS_DB
     init_cache_db(target_db)
@@ -2142,10 +2048,7 @@ def sync_predictions_to_db(
             ev_pick = str(mp.get("raw_pick") or "") if mp else ""
             odds = card.get("odds") or {}
             kts_c = card.get("kickoff_ts") or parse_kst_timestamp(card.get("match_time") or card.get("time"))
-            allow_pre_ko_update = 1 if (
-                (card.get("_pre_ko_refreshed") or (mp and mp.get("_pre_ko_refreshed")))
-                and (kts_c is None or float(kts_c) > ref_now)
-            ) else 0
+            allow_pre_ko_update = 0
 
             conn.execute(
                 """
@@ -2277,7 +2180,7 @@ def sync_predictions_to_db(
             kts_m = mp.get("kickoff_timestamp") or mp.get("kickoff_ts") or parse_kst_timestamp(
                 mp.get("match_time") or mp.get("kickoff_at")
             )
-            allow_mgr_pre_ko = 1 if (mp.get("_pre_ko_refreshed") and (kts_m is None or float(kts_m) > ref_now)) else 0
+            allow_mgr_pre_ko = 0
             conn.execute(
                 """
                 INSERT INTO manager_predictions (
@@ -2358,7 +2261,7 @@ def sync_predictions_to_db(
             t_pick = t_row.get("multi_pick_label") or t_row.get("primary_mark") or t_row.get("pick")
             if not t_pick:
                 continue
-            allow_t14_pre_ko = 1 if (t_row.get("_pre_ko_refreshed") and (kts_t is None or float(kts_t) > ref_now)) else 0
+            allow_t14_pre_ko = 0
             conn.execute(
                 """
                 INSERT INTO predictions (
@@ -3050,7 +2953,7 @@ def run_lineup_window_check(
     predictions_db: Optional[Path] = None,
     out_dir: Optional[Path] = None,
 ) -> int:
-    """Check pre-kickoff matches (`T-65m ~ T-1m`, Proto + Toto14) for newly released starting XIs & refresh pre-KO picks."""
+    """Check pre-kickoff matches (`T-65m ~ T-1m`, Proto + Toto14) for newly released starting XIs & update lineup alert badges without mutating locked picks."""
     base_dir, rt_file, pr_file = _resolve_db_paths(out_dir, runtime_db, predictions_db)
     dash = read_json_safe(base_dir / "dashboard_data.json", {}) or {}
     cards = list(dash.get("proto") or []) + list(dash.get("toto14") or [])
@@ -4492,7 +4395,6 @@ def apply_basketball_locks_and_build_payloads(
         if not started_t3 and (
             pm_t3.get("sale_blocked")
             or res_t3.get("gate_state") == "SALE_BLOCKED"
-            or (has_live_bk_board and lkey_t3 not in res_by_lkey)
         ):
             top3_locks.pop(lkey_t3, None)
             continue
@@ -4610,7 +4512,6 @@ def apply_basketball_locks_and_build_payloads(
         if not started_lk and (
             pm_lk.get("sale_blocked")
             or res_lk.get("gate_state") == "SALE_BLOCKED"
-            or (has_live_bk_board and lkey_lk not in res_by_lkey)
         ):
             mgr_locks.pop(lkey_lk, None)
             if lkey_lk not in invalidated_bk_ids:
@@ -6175,4 +6076,4 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-# DJ_V43_EXPORT_READY
+# DJ_V43_PERMANENT_LOCK_EXPORT_READY

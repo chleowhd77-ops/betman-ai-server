@@ -1,16 +1,18 @@
 # -*- coding: utf-8 -*-
 """D.J SPORTS ANALYTICS — Pure Football Causal Engine (`logic_brain.py`).
 
-Complete Clean-Slate Unified Engine (Part 1 + Part 2 + Part 3):
-- Unpacks and connects 100-pct of collected raw team metrics (264 keys per team), H2H (26 keys),
-  environment (5 keys), dossier metadata (28 keys), and Stage-4 isolated overseas reference (26 keys).
-- ZERO arbitrary float constants, ZERO pct symbols or probability/EV formulas, ZERO `sqrt`/`exp` math,
-  ZERO club-name `tier` bias in domestic leagues, ZERO artificial goal caps, and ZERO `1-goal tempo lock`
-  scoring suppression.
-- Stages 1~3 derive the expected score strictly from active Starting-11 shares, current tactical system
-  records, and 1:1 Spear-vs-Shield confrontation (100-pct blind to betting odds).
-- Stages 4~5 connect the derived expected score directly to all open Betman options (`market_collector.py`)
-  and `collector.py` 4-slot outputs (`proto_results`, `proto_top3`, `owner_private_slate`, `toto14_slate`).
+Complete Clean-Slate Unified Engine (`DJ_PURE_CAUSAL_V3` — 8-Domain Full API Evidence & All-Option Open Edition):
+- Connects 100-pct of collected API-SPORTS data across all 8 domains:
+  1) Fought records, opponent strata (`TOUGH/PEER/WEAK`), venue extremes & multi-goal/1-goal margin habits
+  2) Bilateral Spear-vs-Shield box penetration, SOT trend, xG/xGA, clinical conversion & GK saves + blocks
+  3) 1H clean-sheet lock vs early 15m blitz & 2H surge vs 76m+ collapse
+  4) Post-shift tactical records (without erasing structural season defense), new-manager bounce & 5-style/backline clash
+  5) Fresh (<=16d) absences/suspensions/rotations strictly separated from adapted (25d+) long-term injuries, plus XI ratings, playmaker, duels & dribbles
+  6) Short-rest fatigue, tight next-match lookahead & table point-gap motivation (`TITLE_PROMOTION`, `SURVIVAL`, `DEAD_RUBBER`, `LOW`)
+  7) Same-venue H2H, 14-day immediate rematch, strict referee/PK/discipline & bad weather tempo drag
+  8) Stage-4 isolated overseas opening->latest movement across 1X2, Asian Handicap, European 3-way Handicap, Totals & RLM
+- ZERO league/club-name tier multipliers, ZERO pct symbols or probability/EV math, ZERO 100-pair averaging compression,
+  and ZERO pre-bans on `±핸디무`, `±플핸`, `-마핸`, or multi-line `언더/오버`.
 """
 from __future__ import annotations
 
@@ -22,7 +24,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from market_collector import analyze_betman_board, build_offered_options, parse_kst_timestamp
 
-ENGINE_VERSION: str = "DJ_PURE_CAUSAL_V2"
+ENGINE_VERSION: str = "DJ_PURE_CAUSAL_V3"
 _PCT_CHAR: str = chr(37)
 
 
@@ -72,6 +74,27 @@ def _clean_text(clauses: Sequence[str]) -> str:
     return ", ".join(out)
 
 
+def _norm_line_dict(raw_map: Any) -> Dict[float, Dict[str, float]]:
+    """Normalize JSON string/float line keys (`'-1.0'` or `-1.0`) into clean `Dict[float, Dict[str, float]]`."""
+    if not isinstance(raw_map, dict):
+        return {}
+    out: Dict[float, Dict[str, float]] = {}
+    for k_ln, v_sub in raw_map.items():
+        ln = _f(k_ln)
+        if ln is None or not isinstance(v_sub, dict):
+            continue
+        inner: Dict[str, float] = {}
+        for sk, sv in v_sub.items():
+            if sk == "line":
+                continue
+            fv = _f(sv)
+            if fv is not None:
+                inner[str(sk).lower()] = fv
+        if inner:
+            out[round(ln, 2)] = inner
+    return out
+
+
 # ---------------------------------------------------------------------------
 # 2. Part 1: 100-Pct Lossless Raw Data Unpacker (All 264 Team Keys + H2H + Env)
 # ---------------------------------------------------------------------------
@@ -99,7 +122,6 @@ def _extract_raw_team_record(side: str, team_ko: str, raw_prof: Dict[str, Any]) 
         "identity_resolved": identity_resolved,
         "comp_cat": str(p.get("comp_category") or "DOMESTIC_LEAGUE").upper(),
         "last_comp_cat": str(p.get("last_match_comp_category") or p.get("comp_category") or "DOMESTIC_LEAGUE").upper(),
-        "raw_tier_meta": _f(p.get("tier")),
         "matches_n": _i(p.get("matches_collected"), 0),
         "stat_n": _i(p.get("stat_matches_collected"), 0),
         "form_str": str(p.get("form_str") or "").upper(),
@@ -125,18 +147,18 @@ def _extract_raw_team_record(side: str, team_ko: str, raw_prof: Dict[str, Any]) 
         "recent": {
             "gf3": _f(p.get("gf3")),
             "ga3": _f(p.get("ga3")),
+            "gd3": (_f(p.get("gf3")) - _f(p.get("ga3"))) if (_f(p.get("gf3")) is not None and _f(p.get("ga3")) is not None) else None,
             "ppg3": _f(p.get("ppg3")),
             "gf5": _f(p.get("gf5")),
             "ga5": _f(p.get("ga5")),
+            "gd5": (_f(p.get("gf5")) - _f(p.get("ga5"))) if (_f(p.get("gf5")) is not None and _f(p.get("ga5")) is not None) else None,
             "ppg5": _f(p.get("ppg5")),
             "avg_tot_5": _f(p.get("avg_total_goals_5")),
             "gf10": _f(p.get("gf10")),
             "ga10": _f(p.get("ga10")),
+            "gd10": (_f(p.get("gf10")) - _f(p.get("ga10"))) if (_f(p.get("gf10")) is not None and _f(p.get("ga10")) is not None) else None,
             "ppg10": _f(p.get("ppg10")),
             "form_momentum": _f(p.get("form_momentum")),
-            "opp_adj_goal_diff": _f(p.get("opp_adj_goal_diff")),
-            "opp_tier5": _f(p.get("opp_tier_avg5")),
-            "opp_tier10": _f(p.get("opp_tier_avg10")),
             "tough_cnt5": _i(p.get("tough_opp_count5"), 0),
             "tough_cnt10": _i(p.get("tough_opp_count10"), 0),
             "weak_cnt5": _i(p.get("weak_opp_count5"), 0),
@@ -303,6 +325,7 @@ def _extract_raw_team_record(side: str, team_ko: str, raw_prof: Dict[str, Any]) 
                 "wins": _i(p.get("vs_exact_fm_wins"), 0),
                 "draws": _i(p.get("vs_exact_fm_draws"), 0),
                 "losses": _i(p.get("vs_exact_fm_losses"), 0),
+                "ppg": ((float(_i(p.get("vs_exact_fm_wins"), 0)) * 3.0 + float(_i(p.get("vs_exact_fm_draws"), 0))) / float(_i(p.get("vs_exact_fm_matches"), 0))) if _i(p.get("vs_exact_fm_matches"), 0) > 0 else None,
                 "gf_pg": _f(p.get("vs_exact_fm_gf_pg")),
                 "ga_pg": _f(p.get("vs_exact_fm_ga_pg")),
             },
@@ -325,7 +348,6 @@ def _extract_raw_team_record(side: str, team_ko: str, raw_prof: Dict[str, Any]) 
                 "ga_pg": _f(p.get("vs_opp_shape_ga_pg")),
                 "sot_for_pg": _f(p.get("vs_opp_shape_sot_for_pg")),
                 "sot_against_pg": _f(p.get("vs_opp_shape_sot_against_pg")),
-                "opp_tier": _f(p.get("vs_opp_shape_opp_tier")),
             },
         },
         "lineup": {
@@ -398,50 +420,62 @@ def _extract_raw_team_record(side: str, team_ko: str, raw_prof: Dict[str, Any]) 
     }
 
 
-def _competition_env_level(team: Dict[str, Any]) -> Optional[float]:
-    """Return actual opponent competition environment faced (`opp_tier_avg10` / `opp_tier_avg5` — never club fame in league)."""
-    rec = team["recent"]
-    if rec["opp_tier10"] is not None and rec["opp_tier10"] > 0:
-        return float(rec["opp_tier10"])
-    if rec["opp_tier5"] is not None and rec["opp_tier5"] > 0:
-        return float(rec["opp_tier5"])
-    return team["raw_tier_meta"]
-
-
 def _locate_opponent_stratum(own: Dict[str, Any], opp: Dict[str, Any], is_cup_intl: bool) -> str:
-    """Match today's opponent to `TOUGH / PEER / WEAK` strictly from actual standings or cross-division cup stage."""
-    if is_cup_intl:
-        own_env = _competition_env_level(own)
-        opp_env = _competition_env_level(opp)
-        if own_env is not None and opp_env is not None and own_env != opp_env:
-            return "TOUGH" if opp_env > own_env else "WEAK"
-
-    ot = opp["table"]
-    rk, tot = ot["rank"], ot["total_teams"]
-    if rk > 0 and tot > 0:
+    """Match today's opponent to `TOUGH / PEER / WEAK` strictly from fought records & standings (zero league-name tier table)."""
+    ot, mt = opp["table"], own["table"]
+    if not is_cup_intl and ot["rank"] > 0 and ot["total_teams"] > 0 and ot["total_teams"] == mt["total_teams"]:
+        rk, tot = ot["rank"], ot["total_teams"]
         if (ot["pts_to_top_zone"] is not None and ot["pts_to_top_zone"] <= 0) or (rk * 3 <= tot):
             return "TOUGH"
         if (ot["pts_above_danger_zone"] is not None and ot["pts_above_danger_zone"] <= 0) or ((tot - rk + 1) * 3 <= tot):
             return "WEAK"
         return "PEER"
 
-    prk, ptot = ot["prev_rank"], ot["prev_total"]
-    if prk > 0 and ptot > 0:
-        if prk * 3 <= ptot:
+    o_sched = opp["recent"]["tough_cnt10"] - opp["recent"]["weak_cnt10"]
+    m_sched = own["recent"]["tough_cnt10"] - own["recent"]["weak_cnt10"]
+    o_cont = (opp["last_comp_cat"] == "CONTINENTAL") or (opp["schedule"]["next_comp_category"] == "CONTINENTAL")
+    m_cont = (own["last_comp_cat"] == "CONTINENTAL") or (own["schedule"]["next_comp_category"] == "CONTINENTAL")
+    if o_cont and not m_cont and o_sched >= m_sched:
+        return "TOUGH"
+    if m_cont and not o_cont and m_sched >= o_sched:
+        return "WEAK"
+    if o_sched != m_sched:
+        o_box, m_box = opp["shooting"]["insidebox_for_pg"], own["shooting"]["insidebox_for_pg"]
+        if o_sched > m_sched and (o_box is None or m_box is None or o_box >= m_box):
             return "TOUGH"
-        if (ptot - prk + 1) * 3 <= ptot:
+        if o_sched < m_sched and (o_box is None or m_box is None or o_box <= m_box):
+            return "WEAK"
+
+    o_rt, m_rt = opp["lineup"]["expected_xi_avg_rating"], own["lineup"]["expected_xi_avg_rating"]
+    o_ppg = opp["venue"]["sv_ppg"] if opp["venue"]["sv_n"] > 0 else (ot["cur_ppg"] or opp["recent"]["ppg10"])
+    m_ppg = own["venue"]["sv_ppg"] if own["venue"]["sv_n"] > 0 else (mt["cur_ppg"] or own["recent"]["ppg10"])
+    if o_rt is not None and m_rt is not None and o_rt != m_rt:
+        if o_rt > m_rt and (o_ppg is None or m_ppg is None or o_ppg >= m_ppg):
+            return "TOUGH"
+        if o_rt < m_rt and (o_ppg is None or m_ppg is None or o_ppg <= m_ppg):
+            return "WEAK"
+
+    if o_ppg is not None and m_ppg is not None and o_ppg != m_ppg:
+        o_gd = opp["recent"]["gd10"] if opp["recent"]["gd10"] is not None else 0.0
+        m_gd = own["recent"]["gd10"] if own["recent"]["gd10"] is not None else 0.0
+        if o_ppg > m_ppg and o_gd > m_gd:
+            return "TOUGH"
+        if o_ppg < m_ppg and o_gd < m_gd:
             return "WEAK"
     return "PEER"
 
 
 def _select_active_formation_matchup(tac: Dict[str, Any]) -> Dict[str, Any]:
+    sh = tac["vs_opp_shape"]
+    sot_f = sh.get("sot_for_pg") if sh["matches"] > 0 else None
+    sot_a = sh.get("sot_against_pg") if sh["matches"] > 0 else None
     if tac["vs_exact_fm"]["matches"] > 0:
-        return {"scope": f"vs{tac['vs_opp_fm_target']}", **tac["vs_exact_fm"]}
+        return {"scope": f"vs{tac['vs_opp_fm_target']}", **tac["vs_exact_fm"], "sot_for_pg": sot_f, "sot_against_pg": sot_a}
     if tac["pair_shape"]["matches"] > 0:
-        return {"scope": f"맞포메이션({tac['vs_opp_fm_family']})", **tac["pair_shape"]}
-    if tac["vs_opp_shape"]["matches"] > 0:
-        return {"scope": f"상대계열({tac['vs_opp_fm_family']})", **tac["vs_opp_shape"]}
-    return {"scope": "표본없음", "matches": 0, "wins": 0, "draws": 0, "losses": 0, "gf_pg": None, "ga_pg": None, "ppg": None}
+        return {"scope": f"맞포메이션({tac['vs_opp_fm_family']})", **tac["pair_shape"], "sot_for_pg": sot_f, "sot_against_pg": sot_a}
+    if sh["matches"] > 0:
+        return {"scope": f"상대계열({tac['vs_opp_fm_family']})", **sh}
+    return {"scope": "표본없음", "matches": 0, "wins": 0, "draws": 0, "losses": 0, "gf_pg": None, "ga_pg": None, "ppg": None, "sot_for_pg": None, "sot_against_pg": None}
 
 
 def _extract_overseas_reference_only(ov_raw: Any) -> Dict[str, Any]:
@@ -449,43 +483,37 @@ def _extract_overseas_reference_only(ov_raw: Any) -> Dict[str, Any]:
     return {
         "available": bool(ov.get("available")),
         "bookmaker_count": _i(ov.get("bookmaker_count"), 0),
-        "odds_1x2": dict(ov.get("odds_1x2") or {}),
-        "opening_1x2": dict(ov.get("opening_1x2") or {}),
-        "fair_1x2": dict(ov.get("fair_1x2") or {}),
-        "drop_pct_1x2": dict(ov.get("drop_pct_1x2") or {}),
-        "steam_sides": list(ov.get("steam_sides") or []),
-        "reverse_drift_sides": list(ov.get("reverse_drift_sides") or []),
+        "odds_1x2": {str(k).lower(): _f(v) for k, v in (ov.get("odds_1x2") or {}).items() if _f(v) is not None},
+        "opening_1x2": {str(k).lower(): _f(v) for k, v in (ov.get("opening_1x2") or {}).items() if _f(v) is not None},
+        "fair_1x2": {str(k).lower(): _f(v) for k, v in (ov.get("fair_1x2") or {}).items() if _f(v) is not None},
+        "drop_pct_1x2": {str(k).lower(): _f(v) for k, v in (ov.get("drop_pct_1x2") or {}).items() if _f(v) is not None},
+        "steam_sides": [str(x).lower() for x in (ov.get("steam_sides") or []) if str(x).strip()],
+        "reverse_drift_sides": [str(x).lower() for x in (ov.get("reverse_drift_sides") or []) if str(x).strip()],
         "main_asian_line": _f(ov.get("main_asian_line")),
         "opening_main_asian_line": _f(ov.get("opening_main_asian_line")),
         "ah_line_shift_home": _f(ov.get("ah_line_shift_home")),
-        "ah_drop_pct": dict(ov.get("ah_drop_pct") or {}),
-        "ah_steam_sides": list(ov.get("ah_steam_sides") or []),
-        "asian_handicap_by_line": dict(ov.get("asian_handicap_by_line") or {}),
-        "fair_asian_hcap": dict(ov.get("fair_asian_hcap") or {}),
-        "euro_handicap_by_line": dict(ov.get("euro_handicap_by_line") or {}),
-        "fair_euro_hcap": dict(ov.get("fair_euro_hcap") or {}),
-        "eh_drop_pct": dict(ov.get("eh_drop_pct") or {}),
+        "ah_drop_pct": {str(k).lower(): _f(v) for k, v in (ov.get("ah_drop_pct") or {}).items() if _f(v) is not None},
+        "ah_steam_sides": [str(x).lower() for x in (ov.get("ah_steam_sides") or []) if str(x).strip()],
+        "asian_handicap_by_line": _norm_line_dict(ov.get("asian_handicap_by_line")),
+        "fair_asian_hcap": _norm_line_dict(ov.get("fair_asian_hcap")),
+        "euro_handicap_by_line": _norm_line_dict(ov.get("euro_handicap_by_line")),
+        "fair_euro_hcap": _norm_line_dict(ov.get("fair_euro_hcap")),
+        "eh_drop_pct": _norm_line_dict(ov.get("eh_drop_pct")),
         "main_totals_line": _f(ov.get("main_totals_line")),
         "opening_main_totals_line": _f(ov.get("opening_main_totals_line")),
         "totals_line_shift": _f(ov.get("totals_line_shift")),
-        "totals_by_line": dict(ov.get("totals_by_line") or {}),
-        "fair_totals": dict(ov.get("fair_totals") or {}),
-        "totals_drop_pct": dict(ov.get("totals_drop_pct") or {}),
-        "totals_drop_by_line": dict(ov.get("totals_drop_by_line") or {}),
+        "totals_by_line": _norm_line_dict(ov.get("totals_by_line")),
+        "fair_totals": _norm_line_dict(ov.get("fair_totals")),
+        "totals_drop_pct": {str(k).lower(): _f(v) for k, v in (ov.get("totals_drop_pct") or {}).items() if _f(v) is not None},
+        "totals_drop_by_line": _norm_line_dict(ov.get("totals_drop_by_line")),
         "reverse_line_movement": bool(ov.get("reverse_line_movement")),
     }
 
 
-def _build_bilateral_raw_confrontation(
-    home: str,
-    away: str,
-    league: str,
-    dossier: Dict[str, Any],
-) -> Dict[str, Any]:
+def _build_bilateral_raw_confrontation(home: str, away: str, league: str, dossier: Dict[str, Any]) -> Dict[str, Any]:
     dos = dossier if isinstance(dossier, dict) else {}
     hr = _extract_raw_team_record("home", home, dos.get("home") or {})
     ar = _extract_raw_team_record("away", away, dos.get("away") or {})
-
     is_cup_intl = bool(dos.get("is_cup_or_intl"))
     h_stratum = _locate_opponent_stratum(hr, ar, is_cup_intl)
     a_stratum = _locate_opponent_stratum(ar, hr, is_cup_intl)
@@ -550,7 +578,6 @@ def _build_bilateral_raw_confrontation(
         "kickoff_ts": dos.get("kickoff_ts"),
         "home_logo": dos.get("home_logo"),
         "away_logo": dos.get("away_logo"),
-        "tier_gap_home_minus_away": _f(dos.get("tier_gap_home_minus_away")),
         "both_shots_observed": bool(dos.get("both_shots_observed")),
         "lineup_confirmed": bool(dos.get("lineup_confirmed")),
         "partial_lineup_confirmed": bool(dos.get("partial_lineup_confirmed")),
@@ -579,11 +606,18 @@ def _build_bilateral_raw_confrontation(
 
 
 # ---------------------------------------------------------------------------
-# 3. Part 2: Starting-11 Integrity, Current-System Priority & Spear vs Shield 1:1 Engine
-#    (ZERO `1-goal tempo lock` suppression — live attacks freely punish collapsed defenses)
+# 3. Domains 1~7 Full-Evidence Ground Score Engine (Zero Averaging Compression, Zero Tier Bias)
 # ---------------------------------------------------------------------------
+_HIGH_MOTIVATION_SET = {
+    "TITLE_PROMOTION", "SURVIVAL", "TITLE_RACE", "PROMOTION_RACE", "UCL_RACE", "TOP_RACE", "RELEGATION_FIGHT",
+}
+_LOW_MOTIVATION_SET = {"DEAD_RUBBER", "LOW"}
+
+
 def _compare_pair(h_val: Optional[float], a_val: Optional[float], *, higher_is_better: bool = True) -> str:
-    if h_val is None or a_val is None or h_val == a_val:
+    if h_val is None or a_val is None:
+        return "missing"
+    if h_val == a_val:
         return "even"
     if higher_is_better:
         return "home" if h_val > a_val else "away"
@@ -591,94 +625,117 @@ def _compare_pair(h_val: Optional[float], a_val: Optional[float], *, higher_is_b
 
 
 def _compute_raw_squad_shares(team: Dict[str, Any]) -> Dict[str, Any]:
-    """Compute today's Starting-11 attacking & defensive shares from literal player/goal/key-pass/def-action counts."""
-    lu = team["lineup"]
-    only_adapted_long_term = bool(
-        not lu["confirmed_xi"]
-        and lu["injuries_count"] > 0
-        and lu["fresh_key_missing_count"] == 0
-        and lu["key_suspended_count"] == 0
-        and lu["long_term_absent_count"] > 0
-    )
-
+    """Domain 5: Separate 25d+ adapted absences from <=16d fresh absences/suspensions/rotations & connect XI quality."""
+    lu, tb = team["lineup"], team["table"]
     is_main_return = lu["rotation_context"] in ("CONTINENTAL_SQUAD_SPLIT", "MAIN_XI_RETURN", "MAIN_XI_ACTIVE")
-    xi_size = len(lu["expected_xi_names"])
+    xi_size = len(lu["expected_xi_names"]) if lu["expected_xi_names"] else 11
     tracked_core_total = (
         float(lu["expected_core_starters_active"]) + float(lu["expected_missing_core_count"])
-        if (lu["expected_core_starters_active"] is not None and (lu["expected_core_starters_active"] + lu["expected_missing_core_count"]) > 0)
-        else float(xi_size if xi_size > 0 else 11)
+        if (lu["expected_core_starters_active"] is not None and (float(lu["expected_core_starters_active"]) + float(lu["expected_missing_core_count"])) > 0)
+        else float(xi_size)
     )
 
-    if only_adapted_long_term:
-        return {
-            "att_share": 1,
-            "def_share": 1,
-            "note_ko": f"{team['team']}(주전가동·장기부상 {lu['long_term_absent_count']}명 기적응)",
-        }
+    long_n = lu["long_term_absent_count"]
+    fresh_n = lu["fresh_key_missing_count"]
+    susp_key_n = max(lu["key_suspended_count"], 1 if (lu["suspended_count"] > 0 and lu["key_suspended_count"] == 0 and lu["expected_missing_core_count"] > 0) else 0)
+    rot_drop_n = lu["rotation_count"] if (lu["confirmed_xi"] and not is_main_return) else 0
+    unadapted_n = fresh_n + susp_key_n + rot_drop_n
+
+    if unadapted_n <= 0 and long_n > 0:
+        unadapted_frac = 0.0
+    elif long_n > 0 and (unadapted_n + long_n) > 0:
+        unadapted_frac = float(unadapted_n) / float(unadapted_n + long_n)
+    else:
+        unadapted_frac = 1.0
 
     att_shares: List[float] = []
     def_shares: List[float] = []
 
-    if lu["confirmed_xi"] and tracked_core_total > 0 and not is_main_return:
-        denom = float(xi_size if xi_size > 0 else tracked_core_total)
-        active_cnt = max(1, int(denom) - lu["rotation_count"])
-        att_shares.append(float(active_cnt) / denom)
-        def_shares.append(float(active_cnt) / denom)
-    elif tracked_core_total > 0 and lu["expected_core_starters_active"] is not None:
-        verified_active = max(1, _i(lu["expected_core_starters_active"]) - lu["untested_backup_starters_count"])
-        def_shares.append(float(verified_active) / float(tracked_core_total))
-        def_missing = float(lu["def_key_missing_count"]) + (1 if lu["gk_key_missing"] else 0)
-        non_def_active = min(float(tracked_core_total), float(lu["expected_core_starters_active"]) + def_missing)
-        att_shares.append(non_def_active / float(tracked_core_total))
+    if unadapted_frac > 0.0:
+        if lu["confirmed_xi"] and not is_main_return and rot_drop_n > 0:
+            denom = float(max(1, xi_size))
+            active_cnt = max(1.0, denom - float(rot_drop_n))
+            att_shares.append(active_cnt / denom)
+            def_shares.append(active_cnt / denom)
+        elif tracked_core_total > 0 and lu["expected_core_starters_active"] is not None:
+            eff_miss_core = float(lu["expected_missing_core_count"]) * unadapted_frac
+            eff_untested = float(lu["untested_backup_starters_count"]) * unadapted_frac
+            eff_def_out = (float(lu["def_key_missing_count"]) + (1.0 if lu["gk_key_missing"] else 0.0)) * unadapted_frac
+            eff_att_out = float(lu["att_key_missing_count"]) * unadapted_frac
+            def_active = max(1.0, tracked_core_total - max(eff_def_out, eff_miss_core - eff_att_out) - eff_untested)
+            att_active = max(1.0, tracked_core_total - max(eff_att_out, eff_miss_core - eff_def_out))
+            def_shares.append(min(1.0, def_active / tracked_core_total))
+            att_shares.append(min(1.0, att_active / tracked_core_total))
 
-    rec_tot = lu["expected_xi_recent_goals"] + lu["missing_recent_goals"]
-    if rec_tot > 0:
-        att_shares.append(float(lu["expected_xi_recent_goals"]) / float(rec_tot))
+        rec_tot = lu["expected_xi_recent_goals"] + lu["missing_recent_goals"]
+        if rec_tot > 0 and lu["missing_recent_goals"] > 0:
+            att_shares.append(float(lu["expected_xi_recent_goals"]) / float(rec_tot))
 
-    sea_tot = lu["expected_xi_season_goals"] + lu["missing_season_goals"]
-    if sea_tot > 0:
-        att_shares.append(float(lu["expected_xi_season_goals"]) / float(sea_tot))
+        eff_miss_sea_g = float(lu["missing_season_goals"]) * unadapted_frac
+        sea_tot = float(lu["expected_xi_season_goals"]) + eff_miss_sea_g
+        if sea_tot > 0 and eff_miss_sea_g > 0:
+            att_shares.append(float(lu["expected_xi_season_goals"]) / sea_tot)
 
-    xi_kp = lu["expected_xi_key_passes_pg"]
-    miss_kp = lu["missing_key_passes_pg"] or 0
-    if xi_kp is not None and (xi_kp + miss_kp) > 0:
-        att_shares.append(float(xi_kp) / float(xi_kp + miss_kp))
+        xi_kp = lu["expected_xi_key_passes_pg"]
+        eff_miss_kp = float(lu["missing_key_passes_pg"] or 0.0) * unadapted_frac
+        if xi_kp is not None and (xi_kp + eff_miss_kp) > 0:
+            att_shares.append(float(xi_kp) / float(xi_kp + eff_miss_kp))
 
-    if lu["ace_missing"] and lu["ace_goal_share"] is not None:
-        rem_ace = max(0, 1 - float(lu["ace_goal_share"]))
-        att_shares.append(rem_ace)
-        if lu["one_man_scoring_dependency"]:
+        if lu["top_playmaker_missing"]:
+            pm_ast = float(lu["top_playmaker_assists"])
+            sea_gf_tot = (
+                float(tb["season_gf_pg"]) * float(tb["season_played"])
+                if (tb["season_gf_pg"] is not None and tb["season_played"] > 0)
+                else float(max(lu["expected_xi_season_goals"] + lu["missing_season_goals"], 1))
+            )
+            if pm_ast > 0 and sea_gf_tot > 0:
+                pm_share = min(pm_ast / max(sea_gf_tot, pm_ast + 1.0), 1.0) * unadapted_frac
+                att_shares.append(max(0.0, 1.0 - pm_share))
+
+        ace_is_fresh = bool(lu["ace_recent_goals"] > 0 or unadapted_frac > 0.0)
+        if lu["ace_missing"] and ace_is_fresh and lu["ace_goal_share"] is not None:
+            eff_ace_sh = float(lu["ace_goal_share"]) * (1.0 if lu["ace_recent_goals"] > 0 else unadapted_frac)
+            rem_ace = max(0.0, 1.0 - eff_ace_sh)
             att_shares.append(rem_ace)
+            if lu["one_man_scoring_dependency"] or (0 < lu["distinct_scorers_recent"] <= 2):
+                att_shares.append(rem_ace)
 
-    xi_da = lu["expected_xi_def_actions_pg"]
-    miss_da = lu["missing_def_actions_pg"] or 0
-    if xi_da is not None and (xi_da + miss_da) > 0:
-        def_shares.append(float(xi_da) / float(xi_da + miss_da))
+        xi_da = lu["expected_xi_def_actions_pg"]
+        eff_miss_da = float(lu["missing_def_actions_pg"] or 0.0) * unadapted_frac
+        if xi_da is not None and (xi_da + eff_miss_da) > 0:
+            def_shares.append(float(xi_da) / float(xi_da + eff_miss_da))
 
-    if tracked_core_total > 0:
-        def_out = float(lu["def_key_missing_count"]) + (1 if lu["gk_key_missing"] else 0)
-        if def_out > 0:
-            def_shares.append(max(1, float(tracked_core_total) - def_out) / float(tracked_core_total))
+        if lu["gk_key_missing"] and tracked_core_total > 0:
+            def_shares.append(max(1.0, tracked_core_total - 1.0) / tracked_core_total)
 
-    att_share = float(statistics.median(att_shares)) if att_shares else 1
-    def_share = float(statistics.median(def_shares)) if def_shares else 1
-    min_floor = 1 / float(max(1, int(tracked_core_total)))
-    if att_share <= 0:
-        att_share = min_floor
-    if def_share <= 0:
-        def_share = min_floor
+        xi_rt, miss_rt = lu["expected_xi_avg_rating"], lu["missing_key_avg_rating"]
+        if xi_rt is not None and miss_rt is not None and miss_rt > xi_rt > 0 and tracked_core_total > 0:
+            miss_w = min(1.0, float(unadapted_n) / tracked_core_total)
+            rt_r = (1.0 - miss_w) + miss_w * (xi_rt / miss_rt)
+            att_shares.append(rt_r)
+            def_shares.append(rt_r)
+
+    if not lu["confirmed_xi"] and lu["expected_xi_questionable_count"] > 0 and tracked_core_total > 0:
+        q_keep = max(1.0, tracked_core_total - float(lu["expected_xi_questionable_count"]) * 0.5) / tracked_core_total
+        att_shares.append(q_keep)
+        def_shares.append(q_keep)
+
+    min_floor = 1.0 / float(max(1, int(round(tracked_core_total))))
+    att_share = max(min_floor, float(statistics.median(att_shares))) if att_shares else 1.0
+    def_share = max(min_floor, float(statistics.median(def_shares))) if def_shares else 1.0
+    discipline_risk_cnt = lu["yellow_trouble_starters_count"] + team["shooting"]["red_cards_recent"]
 
     bits: List[str] = []
     if lu["confirmed_xi"]:
         bits.append("확정선발11명")
+        if lu["rotation_reason_short"]:
+            bits.append(lu["rotation_reason_short"])
+        elif rot_drop_n > 0:
+            bits.append(f"로테이션 {rot_drop_n}명")
     elif lu["predicted_xi_ready"] or lu["expected_core_starters_active"] is not None:
-        bits.append(f"예상선발 코어 {_i(lu['expected_core_starters_active']) if lu['expected_core_starters_active'] is not None else 11}명")
-    if lu["confirmed_xi"] and lu["rotation_reason_short"]:
-        bits.append(lu["rotation_reason_short"])
-    elif lu["rotation_count"] > 0 and lu["confirmed_xi"]:
-        bits.append(f"로테이션 {lu['rotation_count']}명")
-    if lu["untested_backup_starters_count"] > 0:
-        bits.append(f"미검증백업 {lu['untested_backup_starters_count']}명")
+        bits.append(f"예상선발 코어 {_i(lu['expected_core_starters_active'], 11)}명")
+    if lu["expected_xi_avg_rating"] is not None:
+        bits.append(f"평점 {lu['expected_xi_avg_rating']:.2f}")
     if lu["ace_missing"]:
         bits.append(f"주포({lu['ace_name'] or '핵심'}) 결장")
     elif lu["ace_starting"] and lu["ace_name"]:
@@ -687,24 +744,151 @@ def _compute_raw_squad_shares(team: Dict[str, Any]) -> Dict[str, Any]:
         bits.append(f"찬스메이커({lu['top_playmaker_name'] or '핵심'}) 결장")
     if lu["gk_key_missing"]:
         bits.append("주전GK 결장")
-    if lu["def_key_missing_count"] > 0:
-        bits.append(f"수비결장 {lu['def_key_missing_count']}명")
-    if lu["att_key_missing_count"] > 0:
-        bits.append(f"공격결장 {lu['att_key_missing_count']}명")
+    if unadapted_frac > 0.0 and lu["def_key_missing_count"] > 0:
+        bits.append(f"수비이탈 {lu['def_key_missing_count']}명")
     if lu["fresh_missing_names"]:
-        bits.append("신규이탈 " + ",".join(lu["fresh_missing_names"]))
+        bits.append("신규이탈 " + ",".join(lu["fresh_missing_names"][:3]))
     if lu["suspended_names"]:
-        bits.append("징계 " + ",".join(lu["suspended_names"]))
+        bits.append("징계 " + ",".join(lu["suspended_names"][:3]))
+    if long_n > 0 and unadapted_n == 0:
+        bits.append(f"장기부상 {long_n}명 기적응")
+    elif long_n > 0 and unadapted_n > 0:
+        bits.append(f"장기결장 {long_n}명 분리제외")
+    if lu["yellow_trouble_starters_count"] > 0:
+        bits.append(f"경고위험선발 {lu['yellow_trouble_starters_count']}명")
 
     return {
         "att_share": att_share,
         "def_share": def_share,
+        "unadapted_n": unadapted_n,
+        "unadapted_frac": unadapted_frac,
+        "long_term_adapted_n": long_n,
+        "is_main_return": is_main_return,
+        "xi_rating": lu["expected_xi_avg_rating"],
+        "duel_win_rate": lu["team_duel_win_rate"],
+        "dribbles_won_pg": lu["dribbles_won_pg"],
+        "xi_key_passes_pg": lu["expected_xi_key_passes_pg"],
+        "xi_def_actions_pg": lu["expected_xi_def_actions_pg"],
+        "discipline_risk_cnt": discipline_risk_cnt,
         "note_ko": f"{team['team']}(" + ("·".join(bits) if bits else "주전유지") + ")",
     }
 
 
-def _compare_all_raw_domains_1to1(conf: Dict[str, Any], h_sq: Dict[str, Any], a_sq: Dict[str, Any]) -> Dict[str, Any]:
-    """Compare all collected football domains 1:1 directly without invented threshold switches."""
+def _classify_style_tags(team: Dict[str, Any]) -> Dict[str, Any]:
+    st_txt = team["tactics"]["tactical_style"]
+    bk_txt = team["tactics"]["backline_type"]
+    fm_txt = (
+        team["tactics"]["expected_formation"]
+        or team["tactics"]["recent_formation"]
+        or team["tactics"]["primary_formation"]
+        or team["tactics"]["season_main_formation"]
+    )
+    sh = team["shooting"]
+    in_f, out_f = sh["insidebox_for_pg"], sh["outsidebox_for_pg"]
+    return {
+        "formation": fm_txt,
+        "style_ko": st_txt,
+        "is_back3": bool("3" in bk_txt or "5" in bk_txt or fm_txt.startswith(("3-", "5-"))),
+        "is_back4": bool("4" in bk_txt or fm_txt.startswith("4-")),
+        "is_sterile_poss": bool("점유비효율" in st_txt or (out_f is not None and in_f is not None and out_f >= in_f and (sh["possession_avg"] or 0.0) > 50.0)),
+        "is_dominant_poss": bool("화력압도" in st_txt),
+        "is_direct_counter": bool("직선역습" in st_txt),
+        "is_low_block": bool("수비블록" in st_txt or "잠그기" in st_txt),
+        "is_open_shootout": bool("맞불" in st_txt or "공격개방" in st_txt),
+    }
+
+
+def _evaluate_motivation_state(team: Dict[str, Any]) -> Dict[str, Any]:
+    tb = team["table"]
+    mot = tb["motivation"]
+    pts_top, pts_dng = tb["pts_to_top_zone"], tb["pts_above_danger_zone"]
+    is_high = bool(
+        mot in _HIGH_MOTIVATION_SET
+        or (pts_top is not None and 0.0 <= pts_top <= 3.0 and mot not in _LOW_MOTIVATION_SET)
+        or (pts_dng is not None and pts_dng <= 3.0 and mot not in _LOW_MOTIVATION_SET)
+    )
+    is_low = bool(mot in _LOW_MOTIVATION_SET and not is_high)
+    if mot in ("TITLE_PROMOTION", "TITLE_RACE", "PROMOTION_RACE", "UCL_RACE", "TOP_RACE"):
+        lbl = "우승·진출권사투"
+    elif mot in ("SURVIVAL", "RELEGATION_FIGHT") or (pts_dng is not None and pts_dng <= 3.0 and is_high):
+        lbl = "강등권생존사투"
+    elif mot == "DEAD_RUBBER":
+        lbl = "동기소멸"
+    elif mot == "LOW":
+        lbl = "무욕안배"
+    else:
+        lbl = "일반경쟁"
+    return {"code": mot, "is_high": is_high, "is_low": is_low, "rank_val": (2 if is_high else (0 if is_low else 1)), "label_ko": lbl}
+
+
+def _evaluate_tactical_and_schedule_dynamics(conf: Dict[str, Any], h_sq: Dict[str, Any], a_sq: Dict[str, Any]) -> Dict[str, Any]:
+    hr, ar = conf["home"], conf["away"]
+    h_st, a_st = _classify_style_tags(hr), _classify_style_tags(ar)
+    h_mot, a_mot = _evaluate_motivation_state(hr), _evaluate_motivation_state(ar)
+    hsch, asch = hr["schedule"], ar["schedule"]
+    hsh, ash = hr["shooting"], ar["shooting"]
+
+    h_box = hr["venue"]["vst_in_f"] if (hr["venue"]["vst_n"] > 0 and hr["venue"]["vst_in_f"] is not None) else hsh["insidebox_for_pg"]
+    a_box = ar["venue"]["vst_in_f"] if (ar["venue"]["vst_n"] > 0 and ar["venue"]["vst_in_f"] is not None) else ash["insidebox_for_pg"]
+    h_sot = hr["venue"]["vst_sot_f"] if (hr["venue"]["vst_n"] > 0 and hr["venue"]["vst_sot_f"] is not None) else hsh["sot_for_pg"]
+    a_sot = ar["venue"]["vst_sot_f"] if (ar["venue"]["vst_n"] > 0 and ar["venue"]["vst_sot_f"] is not None) else ash["sot_for_pg"]
+
+    sterile_side: Optional[str] = None
+    counter_punch_side: Optional[str] = None
+    if h_st["is_sterile_poss"] and (a_st["is_direct_counter"] or a_st["is_low_block"] or a_st["is_back3"]):
+        sterile_side, counter_punch_side = "home", "away"
+    elif a_st["is_sterile_poss"] and (h_st["is_direct_counter"] or h_st["is_low_block"] or h_st["is_back3"]):
+        sterile_side, counter_punch_side = "away", "home"
+    elif hsh["possession_avg"] is not None and ash["possession_avg"] is not None and h_box is not None and a_box is not None and h_sot is not None and a_sot is not None:
+        if hsh["possession_avg"] > ash["possession_avg"] and (h_box * h_sq["att_share"]) < (a_box * a_sq["att_share"]) and (h_sot * h_sq["att_share"]) <= (a_sot * a_sq["att_share"]):
+            sterile_side, counter_punch_side = "home", "away"
+        elif ash["possession_avg"] > hsh["possession_avg"] and (a_box * a_sq["att_share"]) < (h_box * h_sq["att_share"]) and (a_sot * a_sq["att_share"]) <= (h_sot * h_sq["att_share"]):
+            sterile_side, counter_punch_side = "away", "home"
+
+    mutual_low_block = bool((h_st["is_low_block"] and a_st["is_low_block"]) or (h_st["is_back3"] and a_st["is_back3"] and not h_st["is_open_shootout"] and not a_st["is_open_shootout"]))
+    mutual_open_attack = bool((h_st["is_open_shootout"] and a_st["is_open_shootout"]) or (h_st["is_open_shootout"] and a_st["is_dominant_poss"]) or (h_st["is_dominant_poss"] and a_st["is_open_shootout"]))
+
+    h_fatigued = bool(hsch["short_rest_fatigue"] and (not asch["short_rest_fatigue"] or ((asch["rest_days"] or 0.0) > (hsch["rest_days"] or 0.0))))
+    a_fatigued = bool(asch["short_rest_fatigue"] and (not hsch["short_rest_fatigue"] or ((hsch["rest_days"] or 0.0) > (asch["rest_days"] or 0.0))))
+    h_conserve = bool(hsch["tight_next_schedule"] and hsch["next_comp_category"] in ("CONTINENTAL", "DOMESTIC_CUP") and not h_mot["is_high"])
+    a_conserve = bool(asch["tight_next_schedule"] and asch["next_comp_category"] in ("CONTINENTAL", "DOMESTIC_CUP") and not a_mot["is_high"])
+
+    t_notes: List[str] = []
+    if h_st["formation"] or a_st["formation"] or h_st["style_ko"] or a_st["style_ko"]:
+        t_notes.append(f"전술 {hr['team']}({h_st['formation'] or '기본'}·{h_st['style_ko'] or '실전'}) vs {ar['team']}({a_st['formation'] or '기본'}·{a_st['style_ko'] or '실전'})")
+    if sterile_side == "home":
+        t_notes.append(f"{hr['team']} 외곽지공 대비 {ar['team']} 역습타격 상성")
+    elif sterile_side == "away":
+        t_notes.append(f"{ar['team']} 외곽지공 대비 {hr['team']} 역습타격 상성")
+    if mutual_low_block:
+        t_notes.append("양팀 수비블록 잠그기 맞물림")
+    elif mutual_open_attack:
+        t_notes.append("양팀 맞불 공격개방 상성")
+
+    return {
+        "home_style": h_st,
+        "away_style": a_st,
+        "home_motivation": h_mot,
+        "away_motivation": a_mot,
+        "sterile_side": sterile_side,
+        "counter_punch_side": counter_punch_side,
+        "mutual_low_block": mutual_low_block,
+        "mutual_open_attack": mutual_open_attack,
+        "home_fatigued": h_fatigued,
+        "away_fatigued": a_fatigued,
+        "home_lookahead_conserve": h_conserve,
+        "away_lookahead_conserve": a_conserve,
+        "tactical_note_ko": _clean_text(t_notes),
+    }
+
+
+def _compare_all_raw_domains_1to1(
+    conf: Dict[str, Any],
+    h_sq: Dict[str, Any],
+    a_sq: Dict[str, Any],
+    tac_sched: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    ts = tac_sched if isinstance(tac_sched, dict) else _evaluate_tactical_and_schedule_dynamics(conf, h_sq, a_sq)
     hr, ar = conf["home"], conf["away"]
     ht, at = hr["table"], ar["table"]
     hrec, arec = hr["recent"], ar["recent"]
@@ -712,74 +896,70 @@ def _compare_all_raw_domains_1to1(conf: Dict[str, Any], h_sq: Dict[str, Any], a_
     hsh, ash = hr["shooting"], ar["shooting"]
     hh, ah = hr["halves"], ar["halves"]
     htc, atc = hr["tactics"], ar["tactics"]
-    hlu, alu = hr["lineup"], ar["lineup"]
     hsch, asch = hr["schedule"], ar["schedule"]
     hhab, ahab = hr["habits"], ar["habits"]
     hm_rec, am_rec = conf["home_matched_stratum_rec"], conf["away_matched_stratum_rec"]
     hfm, afm = conf["home_fm_matchup"], conf["away_fm_matchup"]
     h2h, env = conf["h2h"], conf["env"]
+    hmot, amot = ts["home_motivation"], ts["away_motivation"]
 
+    same_table = bool(not conf["meta"]["is_cup_or_intl"] and ht["total_teams"] > 0 and ht["total_teams"] == at["total_teams"])
     domain_edges: Dict[str, str] = {}
-    domain_edges["table_ppg"] = _compare_pair(ht["cur_ppg"] or ht["prev_ppg"], at["cur_ppg"] or at["prev_ppg"])
-    domain_edges["table_gd"] = _compare_pair(ht["cur_gd_pg"] or ht["prev_gd_pg"], at["cur_gd_pg"] or at["prev_gd_pg"])
-
-    high_mot = {"TITLE_RACE", "PROMOTION_RACE", "UCL_RACE", "TOP_RACE", "RELEGATION_FIGHT"}
-    if ht["motivation"] in high_mot and at["motivation"] not in high_mot:
-        domain_edges["motivation"] = "home"
-    elif at["motivation"] in high_mot and ht["motivation"] not in high_mot:
-        domain_edges["motivation"] = "away"
-    elif ht["motivation"] != "DEAD_RUBBER" and at["motivation"] == "DEAD_RUBBER":
-        domain_edges["motivation"] = "home"
-    elif at["motivation"] != "DEAD_RUBBER" and ht["motivation"] == "DEAD_RUBBER":
-        domain_edges["motivation"] = "away"
-    else:
-        domain_edges["motivation"] = "even"
-
+    domain_edges["table_ppg"] = (
+        _compare_pair(ht["cur_ppg"] if ht["cur_ppg"] is not None else ht["prev_ppg"], at["cur_ppg"] if at["cur_ppg"] is not None else at["prev_ppg"])
+        if same_table
+        else _compare_pair(float(hrec["tough_cnt10"] - hrec["weak_cnt10"]), float(arec["tough_cnt10"] - arec["weak_cnt10"]))
+    )
+    domain_edges["table_gd"] = _compare_pair(ht["cur_gd_pg"] if ht["cur_gd_pg"] is not None else ht["prev_gd_pg"], at["cur_gd_pg"] if at["cur_gd_pg"] is not None else at["prev_gd_pg"]) if same_table else "missing"
+    domain_edges["motivation"] = _compare_pair(float(hmot["rank_val"]), float(amot["rank_val"]))
     domain_edges["venue_ppg"] = _compare_pair(hv["sv_ppg"] if hv["sv_n"] > 0 else hv["rv_ppg"], av["sv_ppg"] if av["sv_n"] > 0 else av["rv_ppg"])
     domain_edges["venue_unbeaten"] = _compare_pair(hv["sv_unb_r"] if hv["sv_n"] > 0 else hv["rv_unb_r"], av["sv_unb_r"] if av["sv_n"] > 0 else av["rv_unb_r"])
     domain_edges["recent_ppg5"] = _compare_pair(hrec["ppg5"], arec["ppg5"])
-    domain_edges["opp_adj_gd"] = _compare_pair(hrec["opp_adj_goal_diff"], arec["opp_adj_goal_diff"])
+    domain_edges["raw_gd10"] = _compare_pair(hrec["gd10"] if hrec["gd10"] is not None else hrec["gd5"], arec["gd10"] if arec["gd10"] is not None else arec["gd5"])
     domain_edges["momentum"] = _compare_pair(hrec["form_momentum"], arec["form_momentum"])
     domain_edges["matched_stratum_ppg"] = _compare_pair(hm_rec.get("ppg"), am_rec.get("ppg"))
     domain_edges["matched_stratum_gf"] = _compare_pair(hm_rec.get("gf_pg"), am_rec.get("gf_pg"))
+    domain_edges["multi_goal_margin"] = _compare_pair(
+        (hhab["win_2plus_rate"] - hhab["loss_2plus_rate"]) if (hhab["win_2plus_rate"] is not None and hhab["loss_2plus_rate"] is not None) else None,
+        (ahab["win_2plus_rate"] - ahab["loss_2plus_rate"]) if (ahab["win_2plus_rate"] is not None and ahab["loss_2plus_rate"] is not None) else None,
+    )
 
     h_box = hv["vst_in_f"] if (hv["vst_n"] > 0 and hv["vst_in_f"] is not None) else hsh["insidebox_for_pg"]
     a_box = av["vst_in_f"] if (av["vst_n"] > 0 and av["vst_in_f"] is not None) else ash["insidebox_for_pg"]
     h_sot = hv["vst_sot_f"] if (hv["vst_n"] > 0 and hv["vst_sot_f"] is not None) else hsh["sot_for_pg"]
     a_sot = av["vst_sot_f"] if (av["vst_n"] > 0 and av["vst_sot_f"] is not None) else ash["sot_for_pg"]
-    domain_edges["inside_box_attack"] = _compare_pair(
-        (h_box * h_sq["att_share"]) if h_box is not None else None,
-        (a_box * a_sq["att_share"]) if a_box is not None else None,
-    )
+    domain_edges["inside_box_attack"] = _compare_pair((h_box * h_sq["att_share"]) if h_box is not None else None, (a_box * a_sq["att_share"]) if a_box is not None else None)
     domain_edges["sot_creation"] = _compare_pair(
-        (h_sot * h_sq["att_share"]) if h_sot is not None else None,
-        (a_sot * a_sq["att_share"]) if a_sot is not None else None,
+        ((h_sot + (hsh["sot_trend_delta"] or 0.0) * 0.5) * h_sq["att_share"]) if h_sot is not None else None,
+        ((a_sot + (ash["sot_trend_delta"] or 0.0) * 0.5) * a_sq["att_share"]) if a_sot is not None else None,
     )
+    domain_edges["conversion_clinical"] = _compare_pair(hsh["conversion_rate"], ash["conversion_rate"])
     domain_edges["xg_balance"] = _compare_pair(
-        (hsh["xg_for_pg"] - hsh["xg_against_pg"]) if (hsh["xg_for_pg"] is not None and hsh["xg_against_pg"] is not None) else None,
-        (ash["xg_for_pg"] - ash["xg_against_pg"]) if (ash["xg_for_pg"] is not None and ash["xg_against_pg"] is not None) else None,
+        (hsh["xg_for_pg"] * h_sq["att_share"] - hsh["xg_against_pg"] / h_sq["def_share"]) if (hsh["xg_for_pg"] is not None and hsh["xg_against_pg"] is not None) else None,
+        (ash["xg_for_pg"] * a_sq["att_share"] - ash["xg_against_pg"] / a_sq["def_share"]) if (ash["xg_for_pg"] is not None and ash["xg_against_pg"] is not None) else None,
     )
-    h_stop = ((hsh["saves_pg"] or 0) + (hsh["blocked_shots_pg"] or 0)) * h_sq["def_share"] if (hsh["saves_pg"] is not None or hsh["blocked_shots_pg"] is not None) else None
-    a_stop = ((ash["saves_pg"] or 0) + (ash["blocked_shots_pg"] or 0)) * a_sq["def_share"] if (ash["saves_pg"] is not None or ash["blocked_shots_pg"] is not None) else None
+    h_stop = ((hsh["saves_pg"] or 0.0) + (hsh["blocked_shots_pg"] or 0.0)) * h_sq["def_share"] if (hsh["saves_pg"] is not None or hsh["blocked_shots_pg"] is not None) else None
+    a_stop = ((ash["saves_pg"] or 0.0) + (ash["blocked_shots_pg"] or 0.0)) * a_sq["def_share"] if (ash["saves_pg"] is not None or ash["blocked_shots_pg"] is not None) else None
     domain_edges["shot_stopping_blocks"] = _compare_pair(h_stop, a_stop)
-    domain_edges["corners_pressure"] = _compare_pair(hsh["corners_for_pg"], ash["corners_for_pg"])
+    domain_edges["corners_pressure"] = _compare_pair(
+        (hsh["corners_for_pg"] - (hsh["corners_against_pg"] or 0.0)) if hsh["corners_for_pg"] is not None else None,
+        (ash["corners_for_pg"] - (ash["corners_against_pg"] or 0.0)) if ash["corners_for_pg"] is not None else None,
+    )
 
-    sterile_side: Optional[str] = None
-    if hsh["possession_avg"] is not None and ash["possession_avg"] is not None and h_box is not None and a_box is not None and h_sot is not None and a_sot is not None:
-        if hsh["possession_avg"] > ash["possession_avg"] and (h_box * h_sq["att_share"]) < (a_box * a_sq["att_share"]) and (h_sot * h_sq["att_share"]) <= (a_sot * a_sq["att_share"]):
-            sterile_side = "home"
-        elif ash["possession_avg"] > hsh["possession_avg"] and (a_box * a_sq["att_share"]) < (h_box * h_sq["att_share"]) and (a_sot * a_sq["att_share"]) <= (h_sot * h_sq["att_share"]):
-            sterile_side = "away"
-
-    h_fm_net = (float(hfm["gf_pg"]) - float(hfm.get("ga_pg") or 0)) if (hfm["matches"] > 0 and hfm.get("gf_pg") is not None) else None
-    a_fm_net = (float(afm["gf_pg"]) - float(afm.get("ga_pg") or 0)) if (afm["matches"] > 0 and afm.get("gf_pg") is not None) else None
+    h_fm_net = (float(hfm["gf_pg"]) - float(hfm.get("ga_pg") or 0.0)) if (hfm["matches"] > 0 and hfm.get("gf_pg") is not None) else None
+    a_fm_net = (float(afm["gf_pg"]) - float(afm.get("ga_pg") or 0.0)) if (afm["matches"] > 0 and afm.get("gf_pg") is not None) else None
     domain_edges["formation_matchup"] = _compare_pair(h_fm_net, a_fm_net)
+    domain_edges["tactical_style_clash"] = ts["counter_punch_side"] if ts["counter_punch_side"] in ("home", "away") else "missing"
 
     domain_edges["squad_retention"] = _compare_pair(h_sq["att_share"] + h_sq["def_share"], a_sq["att_share"] + a_sq["def_share"])
-    domain_edges["xi_rating"] = _compare_pair(hlu["expected_xi_avg_rating"], alu["expected_xi_avg_rating"])
-    domain_edges["duel_win_rate"] = _compare_pair(hlu["team_duel_win_rate"], alu["team_duel_win_rate"])
-    domain_edges["dribbles_won"] = _compare_pair(hlu["dribbles_won_pg"], alu["dribbles_won_pg"])
-
+    domain_edges["xi_rating"] = _compare_pair(h_sq["xi_rating"], a_sq["xi_rating"])
+    domain_edges["key_pass_creation"] = _compare_pair(
+        (h_sq["xi_key_passes_pg"] * h_sq["att_share"]) if h_sq["xi_key_passes_pg"] is not None else None,
+        (a_sq["xi_key_passes_pg"] * a_sq["att_share"]) if a_sq["xi_key_passes_pg"] is not None else None,
+    )
+    domain_edges["duel_win_rate"] = _compare_pair(h_sq["duel_win_rate"], a_sq["duel_win_rate"])
+    domain_edges["dribbles_won"] = _compare_pair(h_sq["dribbles_won_pg"], a_sq["dribbles_won_pg"])
+    domain_edges["first_half_lock"] = _compare_pair(hh["ht_clean_sheet_rate"], ah["ht_clean_sheet_rate"])
     domain_edges["second_half_net"] = _compare_pair(
         (hh["sh_gf_pg"] - hh["sh_ga_pg"]) if (hh["sh_gf_pg"] is not None and hh["sh_ga_pg"] is not None) else None,
         (ah["sh_gf_pg"] - ah["sh_ga_pg"]) if (ah["sh_gf_pg"] is not None and ah["sh_ga_pg"] is not None) else None,
@@ -791,7 +971,12 @@ def _compare_all_raw_domains_1to1(conf: Dict[str, Any], h_sq: Dict[str, Any], a_
     domain_edges["rest_stamina"] = _compare_pair(hsch["rest_days"], asch["rest_days"])
     domain_edges["scoring_consistency"] = _compare_pair(hhab["scored_rate"], ahab["scored_rate"])
     domain_edges["defensive_clean_sheet"] = _compare_pair(hhab["clean_sheet_rate"], ahab["clean_sheet_rate"])
-    domain_edges["h2h_wins"] = _compare_pair(float(h2h["home_wins"]), float(h2h["away_wins"])) if (h2h["available"] and h2h["total"] > 0) else "even"
+    if h2h["available"] and h2h["same_venue_total"] > 0:
+        domain_edges["h2h_wins"] = _compare_pair(float(h2h["same_venue_home_wins"]), float(h2h["same_venue_away_wins"]))
+    elif h2h["available"] and h2h["total"] > 0:
+        domain_edges["h2h_wins"] = _compare_pair(float(h2h["home_wins"]), float(h2h["away_wins"]))
+    else:
+        domain_edges["h2h_wins"] = "missing"
 
     home_edges = [k for k, v in domain_edges.items() if v == "home"]
     away_edges = [k for k, v in domain_edges.items() if v == "away"]
@@ -799,18 +984,19 @@ def _compare_all_raw_domains_1to1(conf: Dict[str, Any], h_sq: Dict[str, Any], a_
 
     context_notes: List[str] = []
     if conf["meta"]["is_cup_or_intl"]:
-        h_env, a_env = _competition_env_level(hr), _competition_env_level(ar)
-        if h_env is not None and a_env is not None and h_env != a_env:
-            hi_nm = hr["team"] if h_env > a_env else ar["team"]
-            context_notes.append(f"컵·토너먼트 무대차({hi_nm} 상위대진 경험)")
+        h_snet, a_snet = hrec["tough_cnt10"] - hrec["weak_cnt10"], arec["tough_cnt10"] - arec["weak_cnt10"]
+        if h_snet != a_snet:
+            context_notes.append(f"컵·토너먼트 대진밀도({hr['team'] if h_snet > a_snet else ar['team']} 강팀상대경험 우위)")
     if ht["rank"] > 0 and at["rank"] > 0:
-        context_notes.append(f"순위 {hr['team']} {ht['rank']}/{ht['total_teams']}위 vs {ar['team']} {at['rank']}/{at['total_teams']}위")
-    if hv["sv_n"] > 0 or av["sv_n"] > 0:
+        context_notes.append(f"순위 {hr['team']} {ht['rank']}/{ht['total_teams']}위({hmot['label_ko']}) vs {ar['team']} {at['rank']}/{at['total_teams']}위({amot['label_ko']})")
+    elif hmot["is_high"] or amot["is_high"] or hmot["is_low"] or amot["is_low"]:
+        context_notes.append(f"동기 {hr['team']}({hmot['label_ko']}) vs {ar['team']}({amot['label_ko']})")
+    if (hv["sv_w"] + hv["sv_d"] + hv["sv_l"]) > 0 or (av["sv_w"] + av["sv_d"] + av["sv_l"]) > 0:
         context_notes.append(f"구장 {hr['team']}(홈 {hv['sv_w']}승{hv['sv_d']}무{hv['sv_l']}패) vs {ar['team']}(원정 {av['sv_w']}승{av['sv_d']}무{av['sv_l']}패)")
-    elif hv["rv_n"] > 0 or av["rv_n"] > 0:
+    elif (hv["rv_w"] + hv["rv_d"] + hv["rv_l"]) > 0 or (av["rv_w"] + av["rv_d"] + av["rv_l"]) > 0:
         context_notes.append(f"최근구장 {hr['team']}(홈 {hv['rv_w']}승{hv['rv_d']}무{hv['rv_l']}패) vs {ar['team']}(원정 {av['rv_w']}승{av['rv_d']}무{av['rv_l']}패)")
     if hsch["rest_days"] is not None and asch["rest_days"] is not None:
-        context_notes.append(f"휴식 {hr['team']} {hsch['rest_days']:.1f}일 vs {ar['team']} {asch['rest_days']:.1f}일")
+        context_notes.append(f"휴식 {hr['team']} {hsch['rest_days']:.1f}일{'·단기피로' if ts['home_fatigued'] else ''} vs {ar['team']} {asch['rest_days']:.1f}일{'·단기피로' if ts['away_fatigued'] else ''}")
     if hsch["tight_next_schedule"] and hsch["next_league_name"]:
         context_notes.append(f"{hr['team']} 차기일정({hsch['next_league_name']}) 분배")
     if asch["tight_next_schedule"] and asch["next_league_name"]:
@@ -824,23 +1010,119 @@ def _compare_all_raw_domains_1to1(conf: Dict[str, Any], h_sq: Dict[str, Any], a_
         context_notes.append(f"{hr['team']} {htc['tactical_shift_note']}")
     if atc["formation_changed"] and atc["tactical_shift_note"]:
         context_notes.append(f"{ar['team']} {atc['tactical_shift_note']}")
-    if sterile_side == "home":
-        context_notes.append(f"{hr['team']} 점유 대비 박스침투 열세 vs {ar['team']} 직선역습")
-    elif sterile_side == "away":
-        context_notes.append(f"{ar['team']} 점유 대비 박스침투 열세 vs {hr['team']} 직선역습")
+    if ts["tactical_note_ko"]:
+        context_notes.append(ts["tactical_note_ko"])
     if env["strict_referee"]:
         context_notes.append(f"엄격주심({env['referee'] or '배정'})")
     if env["bad_weather"]:
-        context_notes.append(f"기상변수({env['weather'] or '악천후'})")
+        context_notes.append(f"악천후({env['weather'] or '우천·강풍'})")
 
     return {
         "domain_edges": domain_edges,
         "home_edges": home_edges,
         "away_edges": away_edges,
         "even_domains": even_domains,
-        "sterile_side": sterile_side,
+        "sterile_side": ts["sterile_side"],
+        "tactics_schedule": ts,
         "summary_ko": _clean_text(context_notes),
     }
+
+
+def _sample_weighted_rate(items: Sequence[Tuple[Optional[float], int]]) -> Optional[float]:
+    num = 0.0
+    den = 0
+    for val, n_cnt in items:
+        if val is not None and n_cnt > 0 and math.isfinite(val):
+            capped_n = min(12, int(n_cnt))
+            num += float(val) * float(capped_n)
+            den += capped_n
+    return (num / float(den)) if den > 0 else None
+
+
+def _observed_env_goal_rate(att: Dict[str, Any], dfn: Dict[str, Any]) -> float:
+    rates: List[float] = []
+    for tm in (att, dfn):
+        tb, rc, vn, sh = tm["table"], tm["recent"], tm["venue"], tm["shooting"]
+        if tb["season_gf_pg"] is not None and tb["season_ga_pg"] is not None:
+            rates.append((tb["season_gf_pg"] + tb["season_ga_pg"]) / 2.0)
+        if rc["gf10"] is not None and rc["ga10"] is not None:
+            rates.append((rc["gf10"] + rc["ga10"]) / 2.0)
+        if rc["avg_tot_5"] is not None and rc["avg_tot_5"] > 0:
+            rates.append(rc["avg_tot_5"] / 2.0)
+        if vn["sv_n"] > 0 and vn["sv_gf"] is not None and vn["sv_ga"] is not None:
+            rates.append((vn["sv_gf"] + vn["sv_ga"]) / 2.0)
+        if sh["xg_for_pg"] is not None and sh["xg_against_pg"] is not None:
+            rates.append((sh["xg_for_pg"] + sh["xg_against_pg"]) / 2.0)
+    if not rates:
+        return 1.25
+    med = float(statistics.median(rates))
+    return med if med > 0.5 else 0.5
+
+
+def _compound_spear_vs_shield(spear: float, shield_allow: float, env_avg: float) -> float:
+    if spear <= 0.0 or shield_allow <= 0.0:
+        return 0.0
+    return (spear * shield_allow) / max(env_avg, (spear + shield_allow) / 3.5)
+
+
+def _compute_gauntlet_and_pitch_factors(
+    att: Dict[str, Any],
+    dfn: Dict[str, Any],
+    att_sq: Dict[str, Any],
+    dfn_sq: Dict[str, Any],
+    is_cup_intl: bool,
+) -> Tuple[float, float, float, float]:
+    """Translate both sides onto a single shared competition benchmark (never squaring the class gap!).
+
+    Returns `(att_gen_mult, att_strat_mult, dfn_gen_mult, dfn_strat_mult)`:
+    - General records (`gf/ga`, `sot`, `xg`) are translated to the higher-gauntlet team's stage ONCE.
+    - Already stratum-matched records (`vs_weak_gf`, `vs_tough_ga`) only take squad-retention & subtle 1v1 ball edge.
+    """
+    an, dn = max(1, att["matches_n"]), max(1, dfn["matches_n"])
+    a_cont = 2 if (att["last_comp_cat"] == "CONTINENTAL" or att["schedule"]["next_comp_category"] == "CONTINENTAL") else 0
+    d_cont = 2 if (dfn["last_comp_cat"] == "CONTINENTAL" or dfn["schedule"]["next_comp_category"] == "CONTINENTAL") else 0
+    a_gnt = max(0.55, float(an + att["recent"]["tough_cnt10"] + a_cont - att["recent"]["weak_cnt10"]) / float(an))
+    d_gnt = max(0.55, float(dn + dfn["recent"]["tough_cnt10"] + d_cont - dfn["recent"]["weak_cnt10"]) / float(dn))
+
+    # Stage translation to the stronger competition reference frame (applied ONLY to the lower-gauntlet side!)
+    if is_cup_intl and a_gnt != d_gnt:
+        if a_gnt > d_gnt:
+            stage_att = 1.0
+            stage_dfn = min(1.85, a_gnt / d_gnt)  # weaker-stage defense concedes more when facing stronger-stage attack
+        else:
+            stage_att = max(0.52, a_gnt / d_gnt)  # weaker-stage attack scores less when facing stronger-stage defense
+            stage_dfn = 1.0
+    else:
+        g_rel = a_gnt / d_gnt
+        stage_att = (3.0 + g_rel) / 4.0 if g_rel < 1.0 else 1.0
+        stage_dfn = (3.0 + g_rel) / 4.0 if g_rel > 1.0 else 1.0
+
+    # 1v1 On-Pitch Ball & Player Quality Edge (dampened around 1.0 so it refines rather than duplicates goal/xG stats)
+    pitch_ratios: List[float] = []
+    if att_sq["xi_rating"] is not None and dfn_sq["xi_rating"] is not None:
+        pitch_ratios.append((att_sq["xi_rating"] - 4.0) / max(1.5, dfn_sq["xi_rating"] - 4.0))
+    if att_sq["duel_win_rate"] and dfn_sq["duel_win_rate"] and dfn_sq["duel_win_rate"] > 0:
+        pitch_ratios.append(att_sq["duel_win_rate"] / dfn_sq["duel_win_rate"])
+    if att_sq["xi_key_passes_pg"] is not None and dfn_sq["xi_key_passes_pg"] is not None:
+        akp, dkp = att_sq["xi_key_passes_pg"] * att_sq["att_share"], dfn_sq["xi_key_passes_pg"] * dfn_sq["att_share"]
+        if (akp + dkp) > 0:
+            pitch_ratios.append((akp + (akp + dkp) / 2.0) / (akp + dkp))
+    if att_sq["dribbles_won_pg"] is not None and dfn_sq["dribbles_won_pg"] is not None:
+        adr, ddr = att_sq["dribbles_won_pg"] * att_sq["att_share"], dfn_sq["dribbles_won_pg"] * dfn_sq["att_share"]
+        if (adr + ddr) > 0:
+            pitch_ratios.append((adr + (adr + ddr) / 2.0) / (adr + ddr))
+
+    raw_pitch = float(statistics.median(pitch_ratios)) if pitch_ratios else 1.0
+    pitch_refine = (1.0 + raw_pitch) / 2.0
+
+    att_share = float(att_sq["att_share"])
+    dfn_share = float(dfn_sq["def_share"])
+    return (
+        att_share * stage_att * pitch_refine,
+        att_share * ((1.0 + pitch_refine) / 2.0),
+        stage_dfn / dfn_share,
+        1.0 / dfn_share,
+    )
 
 
 def _confront_spear_vs_shield(
@@ -853,281 +1135,315 @@ def _confront_spear_vs_shield(
     dfn_matched: Dict[str, Any],
     att_fm: Dict[str, Any],
     dfn_fm: Dict[str, Any],
+    tac_sched: Dict[str, Any],
     h2h: Dict[str, Any],
     env: Dict[str, Any],
     is_cup_intl: bool,
 ) -> Dict[str, Any]:
-    """Derive `att` goal output strictly from `att` Spear vs `dfn` Shield (Zero magic cutoffs, Zero 1-goal tempo lock)."""
-    att_share = float(att_sq["att_share"])
-    dfn_share = float(dfn_sq["def_share"])
-
-    att_env = _competition_env_level(att)
-    dfn_env = _competition_env_level(dfn)
-    stage_ratio = (att_env / dfn_env) if (is_cup_intl and att_env and dfn_env and dfn_env > 0) else 1
-
+    is_home_att = (att["side"] == "home")
+    att_share, dfn_share = float(att_sq["att_share"]), float(dfn_sq["def_share"])
     ar, dr = att["recent"], dfn["recent"]
-    att_gauntlet = (float(ar["opp_tier5"]) / float(ar["opp_tier10"])) if (ar["opp_tier5"] and ar["opp_tier10"] and ar["opp_tier10"] > 0) else 1
-    dfn_gauntlet = (float(dr["opp_tier10"]) / float(dr["opp_tier5"])) if (dr["opp_tier5"] and dr["opp_tier10"] and dr["opp_tier5"] > 0) else 1
+    av, dv = att["venue"], dfn["venue"]
+    ash, dsh = att["shooting"], dfn["shooting"]
+    ah, dh = att["halves"], dfn["halves"]
+    atc, dtc = att["tactics"], dfn["tactics"]
+    ahab, dhab = att["habits"], dfn["habits"]
+    atb, dtb = att["table"], dfn["table"]
 
-    att_scale = float(stage_ratio) * att_share
-    dfn_scale = float(stage_ratio) / dfn_share
+    env_avg = _observed_env_goal_rate(att, dfn)
+    att_mult, att_strat_mult, dfn_mult, dfn_strat_mult = _compute_gauntlet_and_pitch_factors(att, dfn, att_sq, dfn_sq, is_cup_intl)
 
-    av, ash, atc, ah, ahab = att["venue"], att["shooting"], att["tactics"], att["halves"], att["habits"]
-    dv, dsh, dtc, dh, dhab = dfn["venue"], dfn["shooting"], dfn["tactics"], dfn["halves"], dfn["habits"]
+    att_mot = tac_sched["home_motivation"] if is_home_att else tac_sched["away_motivation"]
+    dfn_mot = tac_sched["away_motivation"] if is_home_att else tac_sched["home_motivation"]
+    att_fatigued = tac_sched["home_fatigued"] if is_home_att else tac_sched["away_fatigued"]
+    dfn_fatigued = tac_sched["away_fatigued"] if is_home_att else tac_sched["home_fatigued"]
+    att_conserve = tac_sched["home_lookahead_conserve"] if is_home_att else tac_sched["away_lookahead_conserve"]
+    dfn_conserve = tac_sched["away_lookahead_conserve"] if is_home_att else tac_sched["home_lookahead_conserve"]
 
-    att_shifted = bool(atc["formation_changed"] and atc["post_shift_matches"] > 0 and atc["post_shift_gf_pg"] is not None)
-    dfn_shifted = bool(dtc["formation_changed"] and dtc["post_shift_matches"] > 0 and dtc["post_shift_ga_pg"] is not None)
+    att_shift_n = atc["post_shift_matches"] if (atc["formation_changed"] and atc["post_shift_gf_pg"] is not None) else 0
+    dfn_shift_n = dtc["post_shift_matches"] if (dtc["formation_changed"] and dtc["post_shift_ga_pg"] is not None) else 0
 
-    # 1) Current-Context Spear Records (`att`) — post-shift / new-manager records supersede stale pre-shift averages
-    att_obs: List[Tuple[str, float]] = []
-    if att_shifted:
-        att_obs.append(("전술변경후득점", float(atc["post_shift_gf_pg"]) * att_scale))
-        if ar["gf3"] is not None:
-            att_obs.append(("최근3경기득점", ar["gf3"] * att_scale * att_gauntlet))
-        if av["rv_n"] > 0 and av["rv_gf"] is not None:
-            att_obs.append(("최근구장득점", av["rv_gf"] * att_scale))
-    elif atc["is_new_manager"] and ar["gf3"] is not None:
-        att_obs.append(("신임감독최근득점", ar["gf3"] * att_scale * att_gauntlet))
-        if ar["gf5"] is not None:
-            att_obs.append(("최근5경기득점", ar["gf5"] * att_scale * att_gauntlet))
-        if av["rv_n"] > 0 and av["rv_gf"] is not None:
-            att_obs.append(("최근구장득점", av["rv_gf"] * att_scale))
-    else:
-        if av["rv_n"] > 0 and av["rv_gf"] is not None:
-            att_obs.append(("최근구장득점", av["rv_gf"] * att_scale))
-        if av["sv_n"] > 0 and av["sv_gf"] is not None:
-            att_obs.append(("시즌구장득점", av["sv_gf"] * att_scale))
-        if av["vst_n"] > 0 and av["vst_xg_f"] is not None:
-            att_obs.append(("구장xG", av["vst_xg_f"] * att_scale))
-        if ar["gf3"] is not None:
-            att_obs.append(("최근3경기득점", ar["gf3"] * att_scale * att_gauntlet))
-        if ar["gf5"] is not None:
-            att_obs.append(("최근5경기득점", ar["gf5"] * att_scale * att_gauntlet))
-        if ar["gf10"] is not None:
-            att_obs.append(("최근10경기득점", ar["gf10"] * att_scale))
-        if att["table"]["season_gf_pg"] is not None:
-            att_obs.append(("시즌득점", att["table"]["season_gf_pg"] * att_scale))
-        if ash["xg_for_pg"] is not None:
-            att_obs.append(("실전xG", ash["xg_for_pg"] * att_scale))
-        if ah["fh_gf_pg"] is not None and ah["sh_gf_pg"] is not None:
-            att_obs.append(("전후반합산득점", (ah["fh_gf_pg"] + ah["sh_gf_pg"]) * att_scale))
-        if ahab["scored_rate"] is not None and ahab["scored_2plus_rate"] is not None:
-            att_obs.append(("다득점빈도누적", (ahab["scored_rate"] + ahab["scored_2plus_rate"] + (ahab["scored_3plus_rate"] or 0)) * att_scale))
+    # Channel 1: Sample-weighted fought goal records (stratum-matched records are NOT double-scaled by stage!)
+    spear_rec = _sample_weighted_rate([
+        ((att_matched["gf_pg"] * att_strat_mult) if att_matched.get("gf_pg") is not None else None, att_matched["matches"] * 2),
+        ((atc["post_shift_gf_pg"] * att_mult) if atc["post_shift_gf_pg"] is not None else None, att_shift_n * 2),
+        ((av["sv_gf"] * att_mult) if av["sv_gf"] is not None else None, av["sv_n"]),
+        ((av["rv_gf"] * att_mult) if av["rv_gf"] is not None else None, av["rv_n"] * 2),
+        ((ar["gf3"] * att_mult) if ar["gf3"] is not None else None, 6 if atc["is_new_manager"] else 3),
+        ((ar["gf5"] * att_mult) if ar["gf5"] is not None else None, 5),
+        ((ar["gf10"] * att_mult) if ar["gf10"] is not None else None, min(8, att["matches_n"])),
+        ((atb["season_gf_pg"] * att_mult) if atb["season_gf_pg"] is not None else None, min(8, atb["season_played"])),
+        ((att_fm["gf_pg"] * att_mult) if att_fm.get("gf_pg") is not None else None, att_fm["matches"] * 2),
+    ])
+    shield_allow = _sample_weighted_rate([
+        ((dfn_matched["ga_pg"] * dfn_strat_mult) if dfn_matched.get("ga_pg") is not None else None, dfn_matched["matches"] * 2),
+        ((dtc["post_shift_ga_pg"] * dfn_mult) if dtc["post_shift_ga_pg"] is not None else None, dfn_shift_n * 2),
+        ((dv["sv_ga"] * dfn_mult) if dv["sv_ga"] is not None else None, dv["sv_n"]),
+        ((dv["rv_ga"] * dfn_mult) if dv["rv_ga"] is not None else None, dv["rv_n"] * 2),
+        ((dr["ga3"] * dfn_mult) if dr["ga3"] is not None else None, 6 if dtc["is_new_manager"] else 3),
+        ((dr["ga5"] * dfn_mult) if dr["ga5"] is not None else None, 5),
+        ((dr["ga10"] * dfn_mult) if dr["ga10"] is not None else None, min(8, dfn["matches_n"])),
+        ((dtb["season_ga_pg"] * dfn_mult) if dtb["season_ga_pg"] is not None else None, min(8, dtb["season_played"])),
+        ((dfn_fm["ga_pg"] * dfn_mult) if dfn_fm.get("ga_pg") is not None else None, dfn_fm["matches"] * 2),
+    ])
 
-    if att_matched["matches"] > 0:
-        if att_matched.get("gf_pg") is not None:
-            att_obs.append((f"동일급상대({att_matched['matches']}전)득점", float(att_matched["gf_pg"]) * att_scale))
-        if att_matched.get("xg_for_pg") is not None and not att_shifted:
-            att_obs.append(("동일급상대xG", float(att_matched["xg_for_pg"]) * att_scale))
-    if att_fm["matches"] > 0 and att_fm.get("gf_pg") is not None:
-        att_obs.append((f"{att_fm['scope']}득점", float(att_fm["gf_pg"]) * att_scale))
+    if spear_rec is None:
+        spear_rec = env_avg * att_mult
+    if shield_allow is None:
+        shield_allow = env_avg * dfn_mult
+    ch_record = _compound_spear_vs_shield(spear_rec, shield_allow, env_avg)
 
-    # 2) Current-Context Shield Records (`dfn`) — post-shift / new-manager records supersede stale pre-shift averages
-    dfn_obs: List[Tuple[str, float]] = []
-    if dfn_shifted:
-        dfn_obs.append(("상대전술변경후실점", float(dtc["post_shift_ga_pg"]) * dfn_scale))
-        if dr["ga3"] is not None:
-            dfn_obs.append(("상대최근3경기실점", dr["ga3"] * dfn_scale * dfn_gauntlet))
-        if dv["rv_n"] > 0 and dv["rv_ga"] is not None:
-            dfn_obs.append(("상대최근구장실점", dv["rv_ga"] * dfn_scale))
-    elif dtc["is_new_manager"] and dr["ga3"] is not None:
-        dfn_obs.append(("상대신임감독실점", dr["ga3"] * dfn_scale * dfn_gauntlet))
-        if dr["ga5"] is not None:
-            dfn_obs.append(("상대최근5경기실점", dr["ga5"] * dfn_scale * dfn_gauntlet))
-        if dv["rv_n"] > 0 and dv["rv_ga"] is not None:
-            dfn_obs.append(("상대최근구장실점", dv["rv_ga"] * dfn_scale))
-    else:
-        if dv["rv_n"] > 0 and dv["rv_ga"] is not None:
-            dfn_obs.append(("상대최근구장실점", dv["rv_ga"] * dfn_scale))
-        if dv["sv_n"] > 0 and dv["sv_ga"] is not None:
-            dfn_obs.append(("상대시즌구장실점", dv["sv_ga"] * dfn_scale))
-        if dv["vst_n"] > 0 and dv["vst_xg_a"] is not None:
-            dfn_obs.append(("상대구장xGA", dv["vst_xg_a"] * dfn_scale))
-        if dr["ga3"] is not None:
-            dfn_obs.append(("상대최근3경기실점", dr["ga3"] * dfn_scale * dfn_gauntlet))
-        if dr["ga5"] is not None:
-            dfn_obs.append(("상대최근5경기실점", dr["ga5"] * dfn_scale * dfn_gauntlet))
-        if dr["ga10"] is not None:
-            dfn_obs.append(("상대최근10경기실점", dr["ga10"] * dfn_scale))
-        if dfn["table"]["season_ga_pg"] is not None:
-            dfn_obs.append(("상대시즌실점", dfn["table"]["season_ga_pg"] * dfn_scale))
-        if dsh["xg_against_pg"] is not None:
-            dfn_obs.append(("상대실전xGA", dsh["xg_against_pg"] * dfn_scale))
-        if dh["fh_ga_pg"] is not None and dh["sh_ga_pg"] is not None:
-            dfn_obs.append(("상대전후반합산실점", (dh["fh_ga_pg"] + dh["sh_ga_pg"]) * dfn_scale))
-        if dhab["clean_sheet_rate"] is not None and dhab["conceded_2plus_rate"] is not None:
-            dfn_obs.append(("상대다실점빈도누적", ((1 - dhab["clean_sheet_rate"]) + dhab["conceded_2plus_rate"] + (dhab["conceded_3plus_rate"] or 0)) * dfn_scale))
+    # Channel 2: Box Penetration, SOT Trend, xG (no double box-scaling on xG!), Conversion vs Saves + Blocks
+    sot_f_eff = _sample_weighted_rate([
+        ((atc["post_shift_sot_pg"] * att_mult) if atc["post_shift_sot_pg"] is not None else None, att_shift_n * 2),
+        ((av["vst_sot_f"] * att_mult) if av["vst_sot_f"] is not None else None, av["vst_n"] * 2),
+        ((att_matched["sot_for_pg"] * att_strat_mult) if att_matched.get("sot_for_pg") is not None else None, att_matched["matches"] * 2),
+        ((att_fm["sot_for_pg"] * att_mult) if att_fm.get("sot_for_pg") is not None else None, att_fm["matches"]),
+        ((ash["sot_for_pg"] * att_mult) if ash["sot_for_pg"] is not None else None, max(1, att["stat_n"])),
+    ])
+    if sot_f_eff is not None and ash["sot_trend_delta"] is not None:
+        sot_f_eff = max(0.0, sot_f_eff + (ash["sot_trend_delta"] * att_share) / 2.0)
 
-    if dfn_matched["matches"] > 0:
-        if dfn_matched.get("ga_pg") is not None:
-            dfn_obs.append((f"상대동일급허용({dfn_matched['matches']}전)", float(dfn_matched["ga_pg"]) * dfn_scale))
-        if dfn_matched.get("xg_against_pg") is not None and not dfn_shifted:
-            dfn_obs.append(("상대동일급xGA", float(dfn_matched["xg_against_pg"]) * dfn_scale))
-    if dfn_fm["matches"] > 0 and dfn_fm.get("ga_pg") is not None:
-        dfn_obs.append((f"상대{dfn_fm['scope']}실점", float(dfn_fm["ga_pg"]) * dfn_scale))
+    sot_a_eff = _sample_weighted_rate([
+        ((dv["vst_sot_a"] * dfn_mult) if dv["vst_sot_a"] is not None else None, dv["vst_n"] * 2),
+        ((dfn_matched["sot_against_pg"] * dfn_strat_mult) if dfn_matched.get("sot_against_pg") is not None else None, dfn_matched["matches"] * 2),
+        ((dfn_fm["sot_against_pg"] * dfn_mult) if dfn_fm.get("sot_against_pg") is not None else None, dfn_fm["matches"]),
+        ((dsh["sot_against_pg"] * dfn_mult) if dsh["sot_against_pg"] is not None else None, max(1, dfn["stat_n"])),
+    ])
 
-    if not att_obs:
-        att_obs.append(("기본공격", 1 * att_scale))
-    if not dfn_obs:
-        dfn_obs.append(("기본수비", 1 * dfn_scale))
+    in_f = av["vst_in_f"] if (av["vst_n"] > 0 and av["vst_in_f"] is not None) else ash["insidebox_for_pg"]
+    out_f, in_a, out_a = ash["outsidebox_for_pg"], dsh["insidebox_against_pg"], dsh["outsidebox_against_pg"]
+    box_ratio = 1.0
+    if in_f is not None and out_f is not None and (in_f + out_f) > 0:
+        att_box_sh = in_f / (in_f + out_f)
+        dfn_box_sh = (in_a / (in_a + out_a)) if (in_a is not None and out_a is not None and (in_a + out_a) > 0) else att_box_sh
+        box_ratio = (2.0 + att_box_sh + dfn_box_sh) / 3.0
 
-    # 3) Direct Pitch Confrontation Channels (SOT vs Keeper, Inside-Box vs Box Defense, H2H)
-    direct_obs: List[Tuple[str, float]] = []
-    live_sot_f = (
-        atc["post_shift_sot_pg"]
-        if (att_shifted and atc["post_shift_sot_pg"] is not None)
-        else (av["vst_sot_f"] if (av["vst_n"] > 0 and av["vst_sot_f"] is not None) else ash["sot_for_pg"])
-    )
-    live_sot_a = dv["vst_sot_a"] if (dv["vst_n"] > 0 and dv["vst_sot_a"] is not None) else dsh["sot_against_pg"]
-    dfn_ref_ga = (
-        float(dtc["post_shift_ga_pg"])
-        if dfn_shifted
-        else float(statistics.median([v for v in (dv["rv_ga"], dr["ga3"], dr["ga5"], dfn["table"]["season_ga_pg"]) if v is not None and v >= 0] or [1]))
-    )
+    xg_f_eff = _sample_weighted_rate([
+        ((av["vst_xg_f"] * att_mult) if av["vst_xg_f"] is not None else None, av["vst_n"] * 2),
+        ((att_matched["xg_for_pg"] * att_strat_mult) if att_matched.get("xg_for_pg") is not None else None, att_matched["matches"] * 2),
+        ((ash["xg_for_pg"] * att_mult) if ash["xg_for_pg"] is not None else None, max(1, att["stat_n"])),
+    ])
+    xg_a_eff = _sample_weighted_rate([
+        ((dv["vst_xg_a"] * dfn_mult) if dv["vst_xg_a"] is not None else None, dv["vst_n"] * 2),
+        ((dfn_matched["xg_against_pg"] * dfn_strat_mult) if dfn_matched.get("xg_against_pg") is not None else None, dfn_matched["matches"] * 2),
+        ((dsh["xg_against_pg"] * dfn_mult) if dsh["xg_against_pg"] is not None else None, max(1, dfn["stat_n"])),
+    ])
 
-    if live_sot_f is not None and ash["conversion_rate"] is not None:
-        direct_obs.append(("유효슈팅x결정력", max(0, live_sot_f * ash["conversion_rate"] * att_scale)))
+    shot_channels: List[Tuple[str, float]] = []
+    if xg_f_eff is not None and xg_a_eff is not None:
+        shot_channels.append(("실전xG대xGA", _compound_spear_vs_shield(xg_f_eff, xg_a_eff, env_avg)))
+    elif xg_f_eff is not None:
+        shot_channels.append(("실전xG타격", xg_f_eff))
 
-    if live_sot_f is not None:
-        if not dfn["lineup"]["gk_key_missing"] and dsh["saves_pg"] is not None and (dfn_ref_ga + dsh["saves_pg"]) > 0:
-            gk_allow = dfn_ref_ga / (dfn_ref_ga + dsh["saves_pg"])
-            direct_obs.append(("유효슈팅대키퍼선방", max(0, live_sot_f * gk_allow * att_scale / dfn_share)))
-        elif live_sot_a is not None and live_sot_a > 0:
-            direct_obs.append(("유효슈팅대실점허용", max(0, live_sot_f * (dfn_ref_ga / live_sot_a) * att_scale / dfn_share)))
+    if sot_f_eff is not None:
+        raw_sot_env = ((ash["sot_for_pg"] or sot_f_eff) + (dsh["sot_against_pg"] or sot_f_eff)) / 2.0
+        live_sot = _compound_spear_vs_shield(sot_f_eff, sot_a_eff, max(1.5, raw_sot_env)) if (sot_a_eff is not None and sot_a_eff > 0) else sot_f_eff
+        raw_ga_ref = dtb["season_ga_pg"] if (dtb["season_ga_pg"] is not None and dtb["season_ga_pg"] > 0) else (dr["ga10"] or env_avg)
+        eff_saves = (0.0 if dfn["lineup"]["gk_key_missing"] else (dsh["saves_pg"] or 0.0)) * dfn_share
+        eff_blocks = (dsh["blocked_shots_pg"] or 0.0) * dfn_share
+        wall_denom = raw_ga_ref + eff_saves + (eff_blocks / 4.0)
+        wall_leak = (raw_ga_ref / wall_denom) if wall_denom > 0 else (1.0 / 3.0)
+        conv_rate = ash["conversion_rate"] if ash["conversion_rate"] is not None else wall_leak
+        finish_rate = ((conv_rate + wall_leak) / 2.0) * box_ratio
+        corner_goals = 0.0
+        if ash["corners_for_pg"] is not None and dsh["corners_against_pg"] is not None:
+            c_for = (ash["corners_for_pg"] + dsh["corners_against_pg"]) / 2.0
+            c_agn = ((ash["corners_against_pg"] or c_for) + (dsh["corners_for_pg"] or c_for)) / 2.0
+            if c_for > c_agn and (c_for + c_agn) > 0:
+                corner_goals = ((c_for - c_agn) / (c_for + c_agn)) * env_avg * 0.4 * att_share
+        shot_channels.append(("박스·유효슈팅대선방블록", max(0.0, live_sot * finish_rate + corner_goals)))
 
-    live_in_f = av["vst_in_f"] if (av["vst_n"] > 0 and av["vst_in_f"] is not None) else ash["insidebox_for_pg"]
-    if live_in_f is not None and dsh["insidebox_against_pg"] is not None and dsh["insidebox_against_pg"] > 0:
-        direct_obs.append(("박스침투대박스실점", max(0, live_in_f * (dfn_ref_ga / dsh["insidebox_against_pg"]) * att_scale / dfn_share)))
+    ch_shot = float(statistics.mean([v for _, v in shot_channels])) if shot_channels else None
 
+    # Channel 3: 1H Lock vs Early 15m Blitz + 2H Surge vs 76m+ Collapse & Schedule Energy
+    ch_halves: Optional[float] = None
+    if ah["fh_gf_pg"] is not None and ah["sh_gf_pg"] is not None and dh["fh_ga_pg"] is not None and dh["sh_ga_pg"] is not None:
+        fh_sp = (_sample_weighted_rate([(ah["fh_gf_pg"], ah["ht_matches"]), (ah["fh_xg_for_pg"], ah["half_stat_matches"])]) or ah["fh_gf_pg"]) * att_mult
+        fh_sh = (_sample_weighted_rate([(dh["fh_ga_pg"], dh["ht_matches"]), (dh["fh_xg_against_pg"], dh["half_stat_matches"])]) or dh["fh_ga_pg"]) * dfn_mult
+        sh_sp = (_sample_weighted_rate([(ah["sh_gf_pg"], ah["ht_matches"]), (ah["sh_xg_for_pg"], ah["half_stat_matches"])]) or ah["sh_gf_pg"]) * att_mult
+        sh_sh = (_sample_weighted_rate([(dh["sh_ga_pg"], dh["ht_matches"]), (dh["sh_xg_against_pg"], dh["half_stat_matches"])]) or dh["sh_ga_pg"]) * dfn_mult
+        fh_base = _compound_spear_vs_shield(fh_sp, fh_sh, max(0.4, env_avg / 2.0))
+        sh_base = _compound_spear_vs_shield(sh_sp, sh_sh, max(0.4, env_avg / 2.0))
+        if dh["ht_clean_sheet_rate"] is not None:
+            early_push = ((ah["early_15_gf_share"] or 0.0) + (dh["early_15_ga_share"] or 0.0)) / 2.0
+            fh_base *= max(0.55, 1.0 - (dh["ht_clean_sheet_rate"] * dfn_share - early_push) / 3.0)
+        surge_sh = float(ah["sh_surge_cnt"]) / float(max(1, ah["ht_matches"]))
+        coll_sh = float(dh["sh_collapse_cnt"]) / float(max(1, dh["ht_matches"]))
+        late_sh = ((ah["late_76_gf_share"] or 0.0) + (dh["late_76_ga_share"] or 0.0)) / 2.0
+        sh_mult = 1.0 + (surge_sh + coll_sh) / 3.5 + (late_sh / 5.0 if (surge_sh > 0 or coll_sh > 0 or dfn_fatigued) else 0.0)
+        if dfn_fatigued and not att_fatigued:
+            sh_mult += 1.0 / 7.0
+        elif att_fatigued and not dfn_fatigued:
+            sh_mult -= 1.0 / 8.0
+        if att_mot["is_high"] and not dfn_mot["is_high"]:
+            sh_mult += 1.0 / 9.0
+        elif att_mot["is_low"] and dfn_mot["is_high"]:
+            sh_mult -= 1.0 / 8.0
+        if att_conserve and not dfn_conserve:
+            sh_mult -= 1.0 / 8.0
+        elif dfn_conserve and not att_conserve:
+            sh_mult += 1.0 / 10.0
+        ch_halves = max(0.0, fh_base + sh_base * max(0.55, sh_mult))
+
+    core_goals = _sample_weighted_rate([
+        (ch_shot, max(4, att["stat_n"]) if ch_shot is not None else 0),
+        (ch_record, max(4, att["matches_n"])),
+        (ch_halves, max(3, ah["ht_matches"]) if ch_halves is not None else 0),
+    ])
+    if core_goals is None:
+        core_goals = ch_record
+
+    h2h_items: List[Tuple[Optional[float], int]] = []
     if h2h["available"] and h2h["total"] > 0:
-        sv_key = "same_venue_home_gf_pg" if att["side"] == "home" else "same_venue_away_gf_pg"
+        sv_key = "same_venue_home_gf_pg" if is_home_att else "same_venue_away_gf_pg"
         if h2h["same_venue_total"] > 0 and h2h.get(sv_key) is not None:
-            direct_obs.append(("맞대결동일구장득점", max(0, float(h2h[sv_key]) * att_share / dfn_share)))
+            h2h_items.append((float(h2h[sv_key]) * att_share / dfn_share, min(3, h2h["same_venue_total"])))
         if h2h["immediate_rematch"] and h2h["last_score_for_current_pair"]:
             m_sc = re.match(r"^\s*(\d+)\s*[:\-]\s*(\d+)\s*$", h2h["last_score_for_current_pair"])
             if m_sc:
-                lg_val = float(m_sc.group(1) if att["side"] == "home" else m_sc.group(2))
-                direct_obs.append(("즉각리턴매치직전득점", max(0, lg_val * att_share / dfn_share)))
+                lg_v = float(m_sc.group(1) if is_home_att else m_sc.group(2))
+                h2h_items.append((lg_v * att_share / dfn_share, 2))
+        dfn_h2h_cs = h2h["away_clean_sheet_rate"] if is_home_att else h2h["home_clean_sheet_rate"]
+        if h2h["avg_goals"] is not None and h2h["total"] >= 2:
+            w_cnt = h2h["home_wins"] if is_home_att else h2h["away_wins"]
+            side_sh = (float(w_cnt) + float(h2h["draws"]) / 2.0) / float(h2h["total"])
+            cs_damp = (1.0 - float(dfn_h2h_cs) / 3.0) if dfn_h2h_cs is not None else 1.0
+            h2h_items.append((h2h["avg_goals"] * side_sh * cs_damp, 1))
 
-    # 4) Pure Spear-vs-Shield Confrontation (ONLY 0-goal blank Spear & 0-goal lockdown Shield boundaries; NO 1-goal tempo cap!)
-    att_vals = [float(v) for _, v in att_obs]
-    dfn_vals = [float(v) for _, v in dfn_obs]
-    med_att = float(statistics.median(att_vals))
-    med_dfn = float(statistics.median(dfn_vals))
+    h2h_ref = _sample_weighted_rate(h2h_items)
+    if h2h_ref is not None:
+        h2h_wt = min(3, h2h["same_venue_total"] + (2 if h2h["immediate_rematch"] else 1))
+        base_wt = max(6, att["matches_n"])
+        core_goals = (core_goals * float(base_wt) + h2h_ref * float(h2h_wt)) / float(base_wt + h2h_wt)
 
-    zero_spear = (_round_goals(med_att) == 0)
-    zero_shield_locks_sub1 = (_round_goals(med_dfn) == 0 and med_att < 1)
+    tac_mult = 1.0
+    if tac_sched["sterile_side"] == att["side"]:
+        tac_mult -= 1.0 / 8.0
+    elif tac_sched["counter_punch_side"] == att["side"]:
+        tac_mult += 1.0 / 9.0
+    if tac_sched["mutual_low_block"]:
+        tac_mult -= 1.0 / 9.0
+    elif tac_sched["mutual_open_attack"]:
+        tac_mult += 1.0 / 9.0
 
-    paired_vals: List[float] = []
-    for a_v in att_vals:
-        for d_v in dfn_vals:
-            if d_v <= a_v:
-                paired_vals.append(d_v if zero_shield_locks_sub1 else (a_v + d_v) / 2)
-            else:
-                paired_vals.append(a_v if zero_spear else (a_v + d_v) / 2)
+    multi_habit = (
+        (ahab["win_2plus_rate"] or 0.0) + (ahab["scored_2plus_rate"] or 0.0) + (ahab["scored_3plus_rate"] or 0.0)
+        + (dhab["loss_2plus_rate"] or 0.0) + (dhab["conceded_2plus_rate"] or 0.0) + (dhab["conceded_3plus_rate"] or 0.0)
+    ) / 6.0
+    lock_habit = (
+        (ahab["failed_to_score_rate"] or 0.0)
+        + (1.0 - (av["rv_sc_r"] if av["rv_sc_r"] is not None else (ahab["scored_rate"] if ahab["scored_rate"] is not None else 1.0)))
+        + (dhab["clean_sheet_rate"] or 0.0)
+        + (dv["rv_cs_r"] if dv["rv_cs_r"] is not None else (dhab["clean_sheet_rate"] or 0.0))
+    ) / 4.0
+    if core_goals > env_avg and multi_habit > lock_habit:
+        tac_mult += (multi_habit - lock_habit) / 4.0
+    elif core_goals < env_avg and lock_habit > multi_habit:
+        tac_mult -= (lock_habit - multi_habit) / 4.0
+    if ahab["scored_streak"] >= 4 and dhab["conceded_streak"] >= 4:
+        tac_mult += 1.0 / 18.0
+    core_goals *= max(0.5, tac_mult)
 
-    bounded_direct: List[float] = []
-    for _, p_v in direct_obs:
-        if zero_shield_locks_sub1:
-            bounded_direct.append(min(p_v, med_dfn))
-        elif zero_spear:
-            bounded_direct.append(min(p_v, med_att))
-        else:
-            bounded_direct.append(p_v)
+    if env["strict_referee"] or dfn_sq["discipline_risk_cnt"] >= 2:
+        sea_p = float(max(1, atb["season_played"] or att["matches_n"]))
+        pen_pg = max(0.0, float(ash["penalties_scored"]) - float(ash["penalties_missed"]) / 2.0) / sea_p
+        foul_r = (dsh["fouls_pg"] / ash["fouls_pg"]) if (dsh["fouls_pg"] and ash["fouls_pg"] and ash["fouls_pg"] > 0) else 1.0
+        disc_add = (float(dfn_sq["discipline_risk_cnt"]) / float(max(10, dfn["matches_n"]))) * (env_avg / 4.0)
+        core_goals += pen_pg * foul_r + (disc_add if env["strict_referee"] else disc_add / 2.0)
 
-    pool = paired_vals + bounded_direct
-    if env["strict_referee"] and att["table"]["season_played"] > 0 and ash["penalties_scored"] > 0:
-        pen_pg = float(ash["penalties_scored"]) / float(att["table"]["season_played"])
-        foul_r = (float(dsh["fouls_pg"]) / float(ash["fouls_pg"])) if (dsh["fouls_pg"] and ash["fouls_pg"] and ash["fouls_pg"] > 0) else 1
-        pool.append(float(statistics.median(pool)) + pen_pg * foul_r)
+    if env["bad_weather"]:
+        pass_share = (ash["pass_acc_pct"] / 100.0) if (ash["pass_acc_pct"] is not None and ash["pass_acc_pct"] > 0) else (3.0 / 4.0)
+        core_goals *= (1.0 - pass_share / 7.0)
 
-    center_g = float(statistics.median(pool))
-    s_pool = sorted(pool)
-    q1_g = s_pool[len(s_pool) // 4]
-    q3_g = s_pool[(3 * len(s_pool)) // 4]
+    center_g = max(0.0, core_goals)
+    zero_spear = (_round_goals(spear_rec) == 0 and (ch_shot is None or _round_goals(ch_shot) == 0))
+    zero_shield_locked = (_round_goals(shield_allow) == 0 and _round_goals(center_g) == 0)
 
-    mode_tag = "무득점빈공" if zero_spear else ("상대방패무실점제어" if zero_shield_locks_sub1 else "창방정면대조")
+    obs_components: List[Tuple[str, float]] = [("실전전적·구장결", round(ch_record, 2))]
+    if ch_shot is not None:
+        obs_components.append(("박스·슈팅·xG대선방블록", round(ch_shot, 2)))
+    if ch_halves is not None:
+        obs_components.append(("전후반·76분+체력결", round(ch_halves, 2)))
+    if h2h_ref is not None:
+        obs_components.append(("맞대결구장·리턴결", round(h2h_ref, 2)))
+
+    comp_vals = [v for _, v in obs_components] + [round(center_g, 2)]
+    mode_tag = "무득점빈공" if zero_spear else ("상대방패무실점제어" if zero_shield_locked else ("화력압도·방패붕괴" if _round_goals(center_g) >= 3 else "창방정면대조"))
 
     return {
-        "att_obs": att_obs,
-        "dfn_obs": dfn_obs,
-        "direct_obs": direct_obs,
-        "med_att": round(med_att, 2),
-        "med_dfn": round(med_dfn, 2),
+        "att_obs": obs_components,
+        "dfn_obs": [("상대방패실전허용", round(shield_allow, 2))],
+        "direct_obs": shot_channels,
+        "med_att": round(spear_rec, 2),
+        "med_dfn": round(shield_allow, 2),
         "center_goals": round(center_g, 2),
-        "q1_goals": round(q1_g, 2),
-        "q3_goals": round(q3_g, 2),
+        "q1_goals": round(min(comp_vals), 2),
+        "q3_goals": round(max(comp_vals), 2),
         "rounded_goals": _round_goals(center_g),
         "zero_spear": zero_spear,
-        "zero_shield_locked": zero_shield_locks_sub1,
+        "zero_shield_locked": zero_shield_locked,
+        "one_goal_habit": ahab["one_goal_margin_rate"],
         "mode_tag": mode_tag,
     }
 
 
-def _derive_causal_ground_score(
-    home: str,
-    away: str,
-    league: str,
-    dossier: Dict[str, Any],
-) -> Dict[str, Any]:
-    """Master Stage 1~3 Ground Score Derivation (100-pct odds-blind, zero club-name bias, zero artificial suppression)."""
+def _derive_causal_ground_score(home: str, away: str, league: str, dossier: Dict[str, Any]) -> Dict[str, Any]:
+    """Master Stage 1~3 Ground Score Derivation (100-pct odds-blind, zero club-name tier table, zero artificial cap)."""
     conf = _build_bilateral_raw_confrontation(home, away, league, dossier)
     hr, ar = conf["home"], conf["away"]
     is_cup_intl = bool(conf["meta"]["is_cup_or_intl"])
 
     h_sq = _compute_raw_squad_shares(hr)
     a_sq = _compute_raw_squad_shares(ar)
-    dom_cmp = _compare_all_raw_domains_1to1(conf, h_sq, a_sq)
+    tac_sched = _evaluate_tactical_and_schedule_dynamics(conf, h_sq, a_sq)
+    dom_cmp = _compare_all_raw_domains_1to1(conf, h_sq, a_sq, tac_sched)
 
     h_ev = _confront_spear_vs_shield(
-        hr, ar,
-        att_sq=h_sq, dfn_sq=a_sq,
+        hr, ar, att_sq=h_sq, dfn_sq=a_sq,
         att_matched=conf["home_matched_stratum_rec"], dfn_matched=conf["away_matched_stratum_rec"],
         att_fm=conf["home_fm_matchup"], dfn_fm=conf["away_fm_matchup"],
-        h2h=conf["h2h"], env=conf["env"], is_cup_intl=is_cup_intl,
+        tac_sched=tac_sched, h2h=conf["h2h"], env=conf["env"], is_cup_intl=is_cup_intl,
     )
     a_ev = _confront_spear_vs_shield(
-        ar, hr,
-        att_sq=a_sq, dfn_sq=h_sq,
+        ar, hr, att_sq=a_sq, dfn_sq=h_sq,
         att_matched=conf["away_matched_stratum_rec"], dfn_matched=conf["home_matched_stratum_rec"],
         att_fm=conf["away_fm_matchup"], dfn_fm=conf["home_fm_matchup"],
-        h2h=conf["h2h"], env=conf["env"], is_cup_intl=is_cup_intl,
+        tac_sched=tac_sched, h2h=conf["h2h"], env=conf["env"], is_cup_intl=is_cup_intl,
     )
 
     ch, ca = h_ev["center_goals"], a_ev["center_goals"]
     hg, ag = h_ev["rounded_goals"], a_ev["rounded_goals"]
 
-    # False-draw tie-break ONLY if both sides rounded to the exact same integer despite >= 1 rounded goal gap
     if hg == ag and _round_goals(abs(ch - ca)) >= 1:
         if ch > ca:
             up_err = abs(float(hg + 1) - ch) + abs(float(ag) - ca)
-            dn_err = (abs(float(hg) - ch) + abs(float(ag - 1) - ca)) if ag > 0 else up_err + 1
+            dn_err = (abs(float(hg) - ch) + abs(float(ag - 1) - ca)) if ag > 0 else up_err + 1.0
             hg, ag = (hg + 1, ag) if up_err <= dn_err else (hg, ag - 1)
         else:
             up_err = abs(float(hg) - ch) + abs(float(ag + 1) - ca)
-            dn_err = (abs(float(hg - 1) - ch) + abs(float(ag) - ca)) if hg > 0 else up_err + 1
+            dn_err = (abs(float(hg - 1) - ch) + abs(float(ag) - ca)) if hg > 0 else up_err + 1.0
             hg, ag = (hg, ag + 1) if up_err <= dn_err else (hg - 1, ag)
 
     neighbors: List[Tuple[float, Tuple[int, int]]] = []
-    for dh, da in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-        sh, sa = hg + dh, ag + da
+    for dh_i, da_i in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        sh, sa = hg + dh_i, ag + da_i
         if sh < 0 or sa < 0:
             continue
-        if dh > 0 and (h_ev["zero_spear"] or h_ev["zero_shield_locked"]):
+        if dh_i > 0 and (h_ev["zero_spear"] or h_ev["zero_shield_locked"]):
             continue
-        if da > 0 and (a_ev["zero_spear"] or a_ev["zero_shield_locked"]):
+        if da_i > 0 and (a_ev["zero_spear"] or a_ev["zero_shield_locked"]):
             continue
-        dist = abs(float(sh) - ch) + abs(float(sa) - ca)
-        neighbors.append((round(dist, 4), (sh, sa)))
-    if (hg, ag) == (1, 1) and (ch + ca) <= 2:
+        neighbors.append((round(abs(float(sh) - ch) + abs(float(sa) - ca), 4), (sh, sa)))
+    if (hg, ag) == (1, 1) and (ch + ca) <= 2.0:
         neighbors.append((round(ch + ca, 4), (0, 0)))
+    elif (hg, ag) == (0, 0) and (ch + ca) >= 1.0:
+        neighbors.append((round(abs(1.0 - ch) + abs(1.0 - ca), 4), (1, 1)))
     neighbors.sort(key=lambda x: x[0])
 
-    scenario_scores: List[Tuple[int, int]] = [(hg, ag)] + [sc for _, sc in neighbors]
-
     trace_ko = (
-        f"{hr['team']}(창 {h_ev['med_att']:.2f} 대 방패 {h_ev['med_dfn']:.2f} -> {ch:.2f}골[{h_ev['mode_tag']}]) vs "
-        f"{ar['team']}(창 {a_ev['med_att']:.2f} 대 방패 {a_ev['med_dfn']:.2f} -> {ca:.2f}골[{a_ev['mode_tag']}]) "
+        f"{hr['team']}(창 {h_ev['med_att']:.2f}·방패허용 {h_ev['med_dfn']:.2f} -> {ch:.2f}골[{h_ev['mode_tag']}]) vs "
+        f"{ar['team']}(창 {a_ev['med_att']:.2f}·방패허용 {a_ev['med_dfn']:.2f} -> {ca:.2f}골[{a_ev['mode_tag']}]) "
         f"-> 예상 스코어 {hg}:{ag}"
     )
 
@@ -1135,23 +1451,17 @@ def _derive_causal_ground_score(
         "confrontation": conf,
         "home_squad": h_sq,
         "away_squad": a_sq,
+        "tactics_schedule": tac_sched,
         "domain_comparison": dom_cmp,
         "home_eval": h_ev,
         "away_eval": a_ev,
         "hg": hg,
         "ag": ag,
-        "scenario_scores": scenario_scores,
+        "scenario_scores": [(hg, ag)] + [sc for _, sc in neighbors],
         "trace_ko": trace_ko,
     }
 
 
-# ---------------------------------------------------------------------------
-# 4. Part 3: Fearless Score-Direct Betman Option Connection & `collector.py` Full Round Engine
-#    - Proto LIVE: Odds-blind widest path covering expected score + 1-goal variations (main totals line, no reverse escape)
-#    - Manager TOP 10: Excludes totals; backs exact outcome side (`home`/`draw`/`away`) of expected score at highest open odds
-#      (`3:0` -> `-2 핸디승`, `2:0` -> `-1 핸디승` or `역배 일반 승`, `1:2` -> `일반 패`, `1:1` -> `일반 무`, zero `-1` compromise)
-#    - Toto 14: Expected score direct `승 / 무 / 패` + top-3 narrowest goal-gap swing double-marks (zero public `vote`)
-# ---------------------------------------------------------------------------
 _DOMAIN_KO_LABELS: Dict[str, str] = {
     "table_ppg": "시즌승점우위",
     "table_gd": "시즌득실우위",
@@ -1159,20 +1469,25 @@ _DOMAIN_KO_LABELS: Dict[str, str] = {
     "venue_ppg": "구장승점우위",
     "venue_unbeaten": "구장무패강세",
     "recent_ppg5": "최근흐름우위",
-    "opp_adj_gd": "상대보정득실우위",
+    "raw_gd10": "실전득실차우위",
     "momentum": "최근상승세",
     "matched_stratum_ppg": "동일급수전적우위",
     "matched_stratum_gf": "동일급수화력우위",
+    "multi_goal_margin": "다득점완승결우위",
     "inside_box_attack": "박스침투우위",
     "sot_creation": "유효슈팅우위",
+    "conversion_clinical": "골결정력우위",
     "xg_balance": "기대득실우위",
     "shot_stopping_blocks": "선방·블록우위",
     "corners_pressure": "세트피스압박우위",
     "formation_matchup": "맞포메이션상성우위",
+    "tactical_style_clash": "전술스타일상성우위",
     "squad_retention": "선발전력유지우위",
     "xi_rating": "선발평점우위",
+    "key_pass_creation": "찬스메이킹우위",
     "duel_win_rate": "경합승률우위",
     "dribbles_won": "돌파창출우위",
+    "first_half_lock": "전반잠그기안정",
     "second_half_net": "후반전뒷심우위",
     "late_76_net": "막판집중력우위",
     "rest_stamina": "휴식일체력우위",
@@ -1226,6 +1541,39 @@ def _is_strict_hit_subset(opt_narrow: Dict[str, Any], opt_wide: Dict[str, Any], 
     return strictly_wider
 
 
+def _build_local_score_neighborhood(
+    hg: int,
+    ag: int,
+    ch: float,
+    ca: float,
+    h_ev: Dict[str, Any],
+    a_ev: Dict[str, Any],
+) -> List[Tuple[int, int]]:
+    """Build realistic nearby score neighborhood around `(hg, ag)` & `(ch, ca)` including +2 dominant surge & diagonal variations."""
+    cands: List[Tuple[float, Tuple[int, int]]] = []
+    seen_sc: set[Tuple[int, int]] = {(hg, ag)}
+
+    h_hi = hg + (2 if (ch > float(hg) + 0.15 or (hg - ag) >= 2) else 1)
+    a_hi = ag + (2 if (ca > float(ag) + 0.15 or (ag - hg) >= 2) else 1)
+
+    for sh in range(max(0, hg - 1), h_hi + 1):
+        for sa in range(max(0, ag - 1), a_hi + 1):
+            if (sh, sa) in seen_sc:
+                continue
+            if abs(sh - hg) + abs(sa - ag) > 2:
+                continue
+            if sh > hg and (h_ev["zero_spear"] or h_ev["zero_shield_locked"]):
+                continue
+            if sa > ag and (a_ev["zero_spear"] or a_ev["zero_shield_locked"]):
+                continue
+            seen_sc.add((sh, sa))
+            dist = abs(float(sh) - ch) + abs(float(sa) - ca)
+            cands.append((round(dist, 4), (sh, sa)))
+
+    cands.sort(key=lambda x: x[0])
+    return [(hg, ag)] + [sc for _, sc in cands[:6]]
+
+
 def _build_domain_badges(dom_cmp: Dict[str, Any], hg: int, ag: int) -> Tuple[List[str], int, int]:
     h_edges = dom_cmp["home_edges"]
     a_edges = dom_cmp["away_edges"]
@@ -1247,11 +1595,25 @@ def _build_domain_badges(dom_cmp: Dict[str, Any], hg: int, ag: int) -> Tuple[Lis
     return badges, len(aligned_keys), opp_cnt
 
 
-def _check_market_flow_reference(opt: Dict[str, Any], board: Dict[str, Any], ov_ref: Dict[str, Any]) -> Tuple[int, str]:
-    """Read Stage-4 Betman & overseas market movement strictly as an isolated reference (never alters Stage 1~3 score)."""
+def _check_market_flow_reference(
+    opt: Dict[str, Any],
+    board: Dict[str, Any],
+    ov_ref: Dict[str, Any],
+    hg: int,
+    ag: int,
+) -> Tuple[int, str]:
+    """Domain 8: Cross-verify Betman & ALL 26 Overseas indicators (1X2, Asian/Euro Handicap, Totals, RLM) without altering Stage 1~3 score."""
     align_delta = 0
     notes: List[str] = []
 
+    mk = str(opt.get("market_key") or "")
+    sd = str(opt.get("selection_side") or "").lower()
+    ln = _f(opt.get("line"))
+    ln_k = round(ln, 2) if ln is not None else None
+    dec_odd = _f(opt.get("decimal_odds")) or 0.0
+    board_fav = str(board.get("board_fav") or "").lower()
+
+    # 1) Domestic Betman opening -> latest movement
     if opt.get("betman_steam_drop"):
         align_delta += 1
         notes.append(f"베트맨 {opt['raw_pick']} 배당하락 지지({opt.get('opening_odds')}->{opt['decimal_odds']})")
@@ -1259,20 +1621,186 @@ def _check_market_flow_reference(opt: Dict[str, Any], board: Dict[str, Any], ov_
         align_delta -= 1
         notes.append(f"베트맨 {opt['raw_pick']} 배당상승 변동({opt.get('opening_odds')}->{opt['decimal_odds']})")
 
+    # 2) Full Overseas Bookmaker Flow (1X2 + Asian 2-Way + European 3-Way + Totals + RLM + Domestic Honey Price)
     if ov_ref.get("available"):
-        sd = str(opt.get("selection_side") or "").lower()
-        st_sides = [str(x).lower() for x in (ov_ref.get("steam_sides") or [])]
-        rv_sides = [str(x).lower() for x in (ov_ref.get("reverse_drift_sides") or [])]
-        if sd in st_sides:
-            align_delta += 1
-            notes.append("해외 오즈메이커 동방향 하락 지지")
-        elif sd in rv_sides:
-            align_delta -= 1
-            notes.append("해외 오즈메이커 역주행 경고")
+        bk_n = ov_ref.get("bookmaker_count") or 0
+        st_1x2 = ov_ref.get("steam_sides") or []
+        rv_1x2 = ov_ref.get("reverse_drift_sides") or []
+        drop_1x2 = ov_ref.get("drop_pct_1x2") or {}
+        odds_1x2 = ov_ref.get("odds_1x2") or {}
+        open_1x2 = ov_ref.get("opening_1x2") or {}
+        fair_1x2 = ov_ref.get("fair_1x2") or {}
+
+        main_ah = ov_ref.get("main_asian_line")
+        open_ah = ov_ref.get("opening_main_asian_line")
+        ah_shift = ov_ref.get("ah_line_shift_home")
+        ah_steam = ov_ref.get("ah_steam_sides") or []
+        ah_drop = ov_ref.get("ah_drop_pct") or {}
+        ah_by_ln = ov_ref.get("asian_handicap_by_line") or {}
+        fair_ah = ov_ref.get("fair_asian_hcap") or {}
+
+        eh_by_ln = ov_ref.get("euro_handicap_by_line") or {}
+        fair_eh = ov_ref.get("fair_euro_hcap") or {}
+        eh_drop_ln = ov_ref.get("eh_drop_pct") or {}
+
+        main_tot = ov_ref.get("main_totals_line")
+        open_tot = ov_ref.get("opening_main_totals_line")
+        tot_shift = ov_ref.get("totals_line_shift")
+        tot_by_ln = ov_ref.get("totals_by_line") or {}
+        fair_tot = ov_ref.get("fair_totals") or {}
+        tot_drop = ov_ref.get("totals_drop_pct") or {}
+        tot_drop_ln = ov_ref.get("totals_drop_by_line") or {}
+        has_rlm = bool(ov_ref.get("reverse_line_movement"))
+
+        ah_deepened_home = bool((open_ah is not None and main_ah is not None and main_ah < open_ah) or (ah_shift is not None and ah_shift < 0))
+        ah_softened_away = bool((open_ah is not None and main_ah is not None and main_ah > open_ah) or (ah_shift is not None and ah_shift > 0))
+
+        if mk == "1x2":
+            op_o, cu_o, fr_o = open_1x2.get(sd), odds_1x2.get(sd), fair_1x2.get(sd)
+            if sd in st_1x2 or (op_o is not None and cu_o is not None and cu_o < op_o and (drop_1x2.get(sd) or 0.0) > 0):
+                align_delta += 1
+                if op_o is not None and cu_o is not None and cu_o < op_o:
+                    notes.append(f"해외 1X2 오프닝 대비 배당하락 지지({op_o:.2f}->{cu_o:.2f})")
+                else:
+                    notes.append("해외 1X2 동방향 배당하락 지지")
+            elif sd in rv_1x2:
+                align_delta -= 1
+                notes.append("해외 1X2 배당상승 역주행 경고")
+
+            if sd == "home" and (ah_deepened_home or "home" in ah_steam):
+                align_delta += 1
+                if open_ah is not None and main_ah is not None and main_ah != open_ah:
+                    notes.append(f"해외 아시안핸디 홈기준점 강화({open_ah:g}->{main_ah:g})")
+                else:
+                    notes.append("해외 아시안핸디 홈자금 유입")
+            elif sd == "away" and (ah_softened_away or "away" in ah_steam):
+                align_delta += 1
+                if open_ah is not None and main_ah is not None and main_ah != open_ah:
+                    notes.append(f"해외 아시안핸디 원정지지 이동({open_ah:g}->{main_ah:g})")
+                else:
+                    notes.append("해외 아시안핸디 원정자금 유입")
+            elif sd == "draw" and main_ah is not None and abs(main_ah) <= 0.25:
+                align_delta += 1
+                notes.append(f"해외 아시안 주력기준점({main_ah:g}) 백중세 무승부 결 부합")
+
+            if has_rlm:
+                if board_fav == sd:
+                    align_delta -= 1
+                    notes.append("해외 정배 역주행(RLM) 과열 경고")
+                else:
+                    align_delta += 1
+                    notes.append("해외 정배 역주행(RLM) 역배·무승부 균열 포착")
+
+            ref_ov = cu_o if cu_o is not None else fr_o
+            if ref_ov is not None and dec_odd >= ref_ov and dec_odd > 1.0:
+                align_delta += 1
+                notes.append(f"국내배당 해외시세({ref_ov:.2f}) 상회 가치 구간")
+
+        elif mk == "handicap" and ln_k is not None:
+            eh_row = eh_by_ln.get(ln_k) or {}
+            eh_fr_row = fair_eh.get(ln_k) or {}
+            eh_dr_row = eh_drop_ln.get(ln_k) or {}
+            ah_row = ah_by_ln.get(ln_k) or {}
+            ah_fr_row = fair_ah.get(ln_k) or {}
+
+            if sd in ("home", "away"):
+                eh_d_val = eh_dr_row.get(sd)
+                if (eh_d_val is not None and eh_d_val > 0) or (sd in ah_steam) or ((ah_drop.get(sd) or 0.0) > 0 and ((sd == "home" and ln_k < 0) or (sd == "away" and ln_k > 0))):
+                    align_delta += 1
+                    notes.append(f"해외 핸디캡({ln_k:g}) 동방향 배당하락 지지")
+                if sd == "home" and ah_deepened_home:
+                    align_delta += 1
+                    if open_ah is not None and main_ah is not None and main_ah != open_ah:
+                        notes.append(f"해외 아시안 주력핸디 홈강화({open_ah:g}->{main_ah:g})")
+                elif sd == "away" and ah_softened_away:
+                    align_delta += 1
+                    if open_ah is not None and main_ah is not None and main_ah != open_ah:
+                        notes.append(f"해외 아시안 주력핸디 원정저항 이동({open_ah:g}->{main_ah:g})")
+
+                # Opposing deep favorite minus line (e.g. `홈 -2 핸디패` on `1:0 / 2:1`) backed by favorite RLM/drift
+                if sd == "away" and ln_k <= -2.0 and (has_rlm or "home" in rv_1x2 or ah_softened_away):
+                    align_delta += 1
+                    notes.append("해외 대승정배 거품약화·플핸저항 일치")
+                elif sd == "home" and ln_k >= 2.0 and (has_rlm or "away" in rv_1x2 or ah_deepened_home):
+                    align_delta += 1
+                    notes.append("해외 원정대승 거품약화·홈플핸저항 일치")
+
+                ref_hc_ov = eh_row.get(sd) or ah_row.get(sd) or eh_fr_row.get(sd) or ah_fr_row.get(sd)
+                if ref_hc_ov is not None and dec_odd >= ref_hc_ov:
+                    align_delta += 1
+                    notes.append(f"국내 핸디배당 해외시세({ref_hc_ov:.2f}) 상회 가치")
+
+            elif sd == "draw":
+                # `±핸디무`: check European 3-way draw drop + Asian main line exact-margin pin!
+                eh_draw_drop = eh_dr_row.get("draw")
+                if eh_draw_drop is not None and eh_draw_drop > 0:
+                    align_delta += 1
+                    notes.append(f"해외 유러피언 3택({ln_k:g}) 핸디무 배당하락 지지")
+                if main_ah is not None and abs(main_ah - ln_k) <= 0.5:
+                    align_delta += 1
+                    notes.append(f"해외 아시안 주력기준점({main_ah:g})과 정확히 {abs(hg - ag)}골차 격차 일치")
+                if (ln_k < 0 and ("home" in rv_1x2 or ah_softened_away)) or (ln_k > 0 and ("away" in rv_1x2 or ah_deepened_home)):
+                    align_delta += 1
+                    notes.append("해외 다득점 마핸 저항 유입(1~2골차 접전 지지)")
+                ref_eh_d = eh_row.get("draw") or eh_fr_row.get("draw")
+                if ref_eh_d is not None and dec_odd >= ref_eh_d:
+                    align_delta += 1
+                    notes.append(f"국내 핸디무 배당 해외시세({ref_eh_d:.2f}) 상회 가치")
+
+        elif mk == "totals" and ln_k is not None:
+            t_row = tot_by_ln.get(ln_k) or {}
+            t_fr_row = fair_tot.get(ln_k) or {}
+            t_dr_row = tot_drop_ln.get(ln_k) or {}
+            opp_sd = "under" if sd == "over" else "over"
+
+            if sd == "over" and ((open_tot is not None and main_tot is not None and main_tot > open_tot) or (tot_shift is not None and tot_shift > 0)):
+                align_delta += 1
+                notes.append(f"해외 언오버 주력기준점 상향 오버지지({open_tot if open_tot is not None else ln_k:g}->{main_tot if main_tot is not None else ln_k:g})")
+            elif sd == "under" and ((open_tot is not None and main_tot is not None and main_tot < open_tot) or (tot_shift is not None and tot_shift < 0)):
+                align_delta += 1
+                notes.append(f"해외 언오버 주력기준점 하향 언더지지({open_tot if open_tot is not None else ln_k:g}->{main_tot if main_tot is not None else ln_k:g})")
+
+            line_dr = t_dr_row.get(sd) if t_dr_row.get(sd) is not None else tot_drop.get(sd)
+            opp_dr = t_dr_row.get(opp_sd) if t_dr_row.get(opp_sd) is not None else tot_drop.get(opp_sd)
+            if line_dr is not None and line_dr > 0:
+                align_delta += 1
+                notes.append(f"해외 {ln_k:g} {'오버' if sd == 'over' else '언더'} 배당하락 지지")
+            elif opp_dr is not None and opp_dr > 0 and (line_dr is not None and line_dr < 0):
+                align_delta -= 1
+                notes.append("해외 언오버 역방향 배당흐름 참고")
+
+            if main_tot is not None and ((sd == "over" and float(hg + ag) > main_tot) or (sd == "under" and float(hg + ag) < main_tot)):
+                notes.append(f"해외 주력기준점({main_tot:g}{f'·북메이커{bk_n}개사' if bk_n > 0 else ''}) 부합")
+
+            ref_tot_ov = t_row.get(sd) or t_fr_row.get(sd)
+            if ref_tot_ov is not None and dec_odd >= ref_tot_ov:
+                align_delta += 1
+                notes.append(f"국내 언오버배당 해외시세({ref_tot_ov:.2f}) 상회 가치")
 
     if not notes and board.get("intent_ko"):
         notes.append(str(board["intent_ko"]))
     return align_delta, _clean_text(notes)
+
+
+def _is_lopsided_formality_1x2_chalk(opt: Dict[str, Any], offered: Sequence[Dict[str, Any]]) -> bool:
+    """Detect non-competitive 1X2 formality chalk (e.g. `1.08 vs 9.90` where opposite 1X2 price is >= 6x picked 1X2 price)."""
+    if str(opt.get("market_key") or "") != "1x2":
+        return False
+    sd = str(opt.get("selection_side") or "")
+    if sd not in ("home", "away"):
+        return False
+    my_odd = _f(opt.get("decimal_odds"))
+    if my_odd is None or my_odd <= 0:
+        return True
+    opp_sd = "away" if sd == "home" else "home"
+    opp_odds = [
+        float(o["decimal_odds"])
+        for o in offered
+        if o.get("market_key") == "1x2" and o.get("selection_side") == opp_sd and _f(o.get("decimal_odds"))
+    ]
+    if not opp_odds:
+        return False
+    return (opp_odds[0] / my_odd) >= 6.0
 
 
 def _analyze_single_proto_match(
@@ -1282,7 +1810,7 @@ def _analyze_single_proto_match(
     *,
     now_ts: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Run Stages 1~3 causal score derivation, then connect Stage 4~5 Proto LIVE & Manager options without fear."""
+    """Run Stages 1~3 causal score derivation, then connect Stage 4~5 Proto LIVE & Manager options with ALL options open."""
     ref_now = int(now_ts) if now_ts is not None else int(time.time())
     home_nm = str(pm.get("home") or dos.get("home_ko") or "홈팀").strip()
     away_nm = str(pm.get("away") or dos.get("away_ko") or "원정팀").strip()
@@ -1303,6 +1831,7 @@ def _analyze_single_proto_match(
     ch, ca = hev["center_goals"], aev["center_goals"]
     exp_score_str = f"{hg}:{ag}"
 
+    local_grid = _build_local_score_neighborhood(hg, ag, ch, ca, hev, aev)
     badges, aligned_cnt, opp_cnt = _build_domain_badges(dom_cmp, hg, ag)
     net_domain_edge = aligned_cnt - opp_cnt
 
@@ -1312,7 +1841,7 @@ def _analyze_single_proto_match(
         "mu_away": ca,
         "domain_badges": badges,
         "summary": {"expected_score": exp_score_str},
-        "scenario_scores": [f"{sh}:{sa}" for sh, sa in ground["scenario_scores"]],
+        "scenario_scores": [f"{sh}:{sa}" for sh, sa in local_grid],
         "trace_ko": ground["trace_ko"],
         "context_ko": dom_cmp["summary_ko"],
     }
@@ -1388,25 +1917,32 @@ def _analyze_single_proto_match(
         and int(kts) > (ref_now + 3 * 3600)
     )
     gate_state = "T3H_1X2_ONLY" if only_1x2_pre_open else "READY"
+    max_g = max(6, hg + 2, ag + 2)
 
-    step_scores = list(ground["scenario_scores"])
-    main_tl = board.get("main_totals_line")
-    max_g = max(5, hg + 2, ag + 2)
-
-    # 1) Proto LIVE Selection:
-    # - Must hit expected score `(hg, ag)`
-    # - Totals uses main_totals_line (no auxiliary cushion escape); Handicap does not bet against a >=2-goal leader
-    # - Strictly subset-dominated narrower options (e.g. `일반 승` when `홈 +1 핸디승` is open) yield to the wider superset
+    # -----------------------------------------------------------------------
+    # 1) Proto LIVE & Today's TOP 3 Selection (Odds-Blind Widest & Safest Coherent Path):
+    # - Opens ALL offered lines (`일반 승·무·패`, all `±핸디승·무·패`, all `언더/오버` lines — no main-line-only totals ban!)
+    # - Enforces unidirectional coherence with `(hg, ag)` & `(ch, ca)` so `예상 3:0` never pairs with `-4.5 핸디패` or `3.5 언더`,
+    #   while narrow `1:0` / `2:1` scrapes freely evaluate `-2 핸디패`, `+1 핸디승`, `일반 승`, `2.5 언더`, `3.5 언더`!
+    # -----------------------------------------------------------------------
     proto_cands: List[Dict[str, Any]] = []
     for o in offered:
         if not _option_hits_score(o, hg, ag):
             continue
-        if o["market_key"] == "totals" and main_tl is not None and float(o["line"]) != float(main_tl):
-            continue
-        if o["market_key"] == "handicap":
-            if (hg - ag) >= 2 and o["selection_side"] == "away":
+        mk_o = o["market_key"]
+        sd_o = o["selection_side"]
+        ln_o = _f(o.get("line"))
+        if mk_o == "handicap":
+            # Never bet against a team we ourselves forecast to win by >= 2 goals (`2:0 / 3:0 / 4:0 / 5:0`)
+            if (hg - ag) >= 2 and sd_o == "away":
                 continue
-            if (ag - hg) >= 2 and o["selection_side"] == "home":
+            if (ag - hg) >= 2 and sd_o == "home":
+                continue
+        elif mk_o == "totals" and ln_o is not None:
+            # Unidirectional totals coherence: Under requires genuine cushion below line; Over requires continuous sum above line
+            if sd_o == "under" and not ((float(hg + ag) < ln_o) and ((ch + ca) + 0.45 <= ln_o or (hg == ag and float(hg + ag) < ln_o and (ch + ca) <= ln_o))):
+                continue
+            if sd_o == "over" and not ((float(hg + ag) > ln_o) and ((ch + ca) >= ln_o - 0.15)):
                 continue
         proto_cands.append(o)
 
@@ -1418,22 +1954,22 @@ def _analyze_single_proto_match(
         if not any(o2["option_id"] != o["option_id"] and _is_strict_hit_subset(o, o2, max_g) for o2 in proto_cands)
     ] or proto_cands
 
-    def _proto_sort_key(o: Dict[str, Any]) -> Tuple[int, int, float]:
-        hits = [sc for sc in step_scores if _option_hits_score(o, sc[0], sc[1])]
-        avg_dist = sum(abs(float(sh) - ch) + abs(float(sa) - ca) for sh, sa in hits) / float(max(1, len(hits)))
+    def _proto_sort_key(o: Dict[str, Any]) -> Tuple[int, float, int]:
+        hits = [sc for sc in local_grid if _option_hits_score(o, sc[0], sc[1])]
+        prox_cover = sum(1.0 / (1.0 + abs(float(sh) - ch) + abs(float(sa) - ca)) for sh, sa in hits)
         draw_sym = 1 if (hg == ag and o["market_key"] == "totals") else 0
-        return (len(hits), draw_sym, -round(avg_dist, 4))
+        return (len(hits), round(prox_cover, 4), draw_sym)
 
     non_dominated.sort(key=_proto_sort_key, reverse=True)
     p_opt = non_dominated[0]
-    p_step_hits = [f"{sh}:{sa}" for sh, sa in step_scores if _option_hits_score(p_opt, sh, sa)]
-    p_align_delta, p_mkt_note = _check_market_flow_reference(p_opt, board, conf["overseas_ref_only"])
+    p_step_hits = [f"{sh}:{sa}" for sh, sa in local_grid if _option_hits_score(p_opt, sh, sa)]
+    p_align_delta, p_mkt_note = _check_market_flow_reference(p_opt, board, conf["overseas_ref_only"], hg, ag)
 
     stat_badge = f"예상 {exp_score_str} · 항목우위 {aligned_cnt}대{opp_cnt}"
     proto_reason = _clean_text([
         dom_cmp["summary_ko"],
         ground["trace_ko"],
-        f"열린 선택지 중 {p_opt['raw_pick']}이 중심·인접 1골 변수({', '.join(p_step_hits)})를 가장 넓게 포괄",
+        f"열린 전 선택지 중 {p_opt['raw_pick']}이 예상 스코어·인접 변수({', '.join(p_step_hits)})를 가장 넓고 안전하게 포괄",
         p_mkt_note,
     ])
 
@@ -1453,49 +1989,80 @@ def _analyze_single_proto_match(
         "mu_away": ca,
     }
 
-    # 2) Manager Pick Selection (Fearless Score-Direct Strike — Zero Totals, Zero `-1` Compromise):
-    # - Backs the exact outcome side `winner_side` (`home` / `draw` / `away`) of `(hg, ag)`
-    # - Directly selects the highest-odds option backing `winner_side` that hits `(hg, ag)`
-    winner_side = "home" if hg > ag else ("away" if ag > hg else "draw")
+    # -----------------------------------------------------------------------
+    # 2) Manager Pick Selection (100-Pct Open Across `1X2` + ALL `±핸디승·무·패` Lines — Zero Pre-Ban!):
+    # - Excludes ONLY `totals` (menu identity) and non-competitive formality 1X2 chalk (`1.08배` when no handicap strike hits)
+    # - Opens `일반 승·무·패`, `-1/-2/-3/-4.5 마핸`, `±핸디무` (`홈 -1 핸디무`, `홈 -2 핸디무`, `홈 +1 핸디무`),
+    #   and opposing plus-side high-value handicap (`홈 -2 핸디패` on `1:0 / 2:1`) on 100-pct equal footing!
+    # - Ranks every hitting option by `(net_return) * (continuous_neighborhood_proximity) * (market_flow_support)`
+    #   so exact-margin squeezes strike `±핸디무` / `-2 핸디패` while surging multi-goal edges strike `-1/-2/-3/-4.5 마핸` or `역배 단통`!
+    # -----------------------------------------------------------------------
     mgr_pool = [
         o for o in offered
         if o.get("market_key") != "totals"
-        and o.get("selection_side") == winner_side
         and _option_hits_score(o, hg, ag)
+        and not _is_lopsided_formality_1x2_chalk(o, offered)
+    ]
+    # Also do not let an extreme tail opposite handicap (e.g. `홈 -4.5 핸디패 1.18배` on `3:0`) enter when we forecast >=2-goal win for the leader
+    mgr_pool = [
+        o for o in mgr_pool
+        if not (
+            o.get("market_key") == "handicap"
+            and (((hg - ag) >= 2 and o.get("selection_side") == "away") or ((ag - hg) >= 2 and o.get("selection_side") == "home"))
+        )
     ]
 
     mgr_candidate: Optional[Dict[str, Any]] = None
     if gate_state == "READY" and mgr_pool:
-        mgr_pool.sort(key=lambda o: float(o["decimal_odds"]), reverse=True)
-        m_opt = mgr_pool[0]
-        m_align_delta, m_mkt_note = _check_market_flow_reference(m_opt, board, conf["overseas_ref_only"])
+        scored_mgr: List[Tuple[float, float, int, str, Dict[str, Any]]] = []
+        one_goal_bonus = ((hev.get("one_goal_habit") or 0.0) + (aev.get("one_goal_habit") or 0.0)) / 2.0
 
-        # Check if Betman priced this side as a deep multi-goal blowout (`DEEP_HOME_MINUS_OPEN` / `DEEP_AWAY_MINUS_OPEN`)
-        # while our ground confrontation only produced a narrow 1-goal scrape (compressed favorite 1X2 juice -> deprioritize in TOP 10)
-        compressed_blowout_1x2 = bool(
-            abs(hg - ag) == 1
-            and m_opt["market_key"] == "1x2"
-            and (
-                (winner_side == "home" and board.get("regime") == "DEEP_HOME_MINUS_OPEN")
-                or (winner_side == "away" and board.get("regime") == "DEEP_AWAY_MINUS_OPEN")
+        for cand_o in mgr_pool:
+            m_al, m_nt = _check_market_flow_reference(cand_o, board, conf["overseas_ref_only"], hg, ag)
+            prox_sum = sum(
+                1.0 / (1.0 + abs(float(sh) - ch) + abs(float(sa) - ca))
+                for sh, sa in local_grid
+                if _option_hits_score(cand_o, sh, sa)
             )
-        )
-        # Pure transparent ordering value for `collector.py` TOP 10 sort (`net_domain_edge + m_align_delta`, minus compressed penalty)
-        conviction_val = (net_domain_edge + m_align_delta) if not compressed_blowout_1x2 else (net_domain_edge + m_align_delta - len( dom_cmp["domain_edges"] ))
+            # When teams exhibit strong 1-goal close-game habit and continuous margin sits within 1-goal band, reinforce exact `±핸디무` fit
+            if cand_o.get("market_key") == "handicap" and cand_o.get("selection_side") == "draw":
+                t_diff = -float(_f(cand_o.get("line")) or 0.0)
+                if abs((ch - ca) - t_diff) <= 0.30 and abs(t_diff) == 1.0 and one_goal_bonus > 0:
+                    prox_sum *= (1.0 + one_goal_bonus / 3.0)
 
-        if m_opt["market_key"] == "handicap":
-            role_ko = "다득점 깊은 마핸 직격" if abs(_i(m_opt.get("line"), 1)) >= 2 else "완승 마핸 승부처"
-        elif winner_side == "draw":
+            net_ret = max(0.0, float(cand_o["decimal_odds"]) - 1.0)
+            mkt_support = max(0.55, 1.0 + 0.15 * float(m_al))
+            strike_val = net_ret * prox_sum * mkt_support
+            scored_mgr.append((round(strike_val, 4), float(cand_o["decimal_odds"]), m_al, m_nt, cand_o))
+
+        scored_mgr.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        best_strike_val, _, m_align_delta, m_mkt_note, m_opt = scored_mgr[0]
+
+        winner_side = "home" if hg > ag else ("away" if ag > hg else "draw")
+        m_mk = str(m_opt.get("market_key") or "")
+        m_sd = str(m_opt.get("selection_side") or "")
+        m_ln = _f(m_opt.get("line"))
+
+        if m_mk == "handicap" and m_sd == "draw":
+            role_ko = f"정밀 {abs(hg - ag)}골차 핸디무 고배당 직격"
+        elif m_mk == "handicap" and ((m_sd == "away" and (m_ln or 0.0) < 0) or (m_sd == "home" and (m_ln or 0.0) > 0)):
+            role_ko = "정배 대승거품 역이용 플핸 승부처"
+        elif m_mk == "handicap":
+            role_ko = "다득점 깊은 마핸 직격" if abs(m_ln or 1.0) >= 2.0 else "완승 마핸 승부처"
+        elif m_sd == "draw":
             role_ko = "공수상쇄 무승부 직격"
         elif board.get("board_fav") not in (winner_side, "neutral"):
             role_ko = "정배균열 역배 단통"
         else:
             role_ko = "단통 주력 승부처"
 
+        # Transparent TOP 10 ordering combining domain superiority, Stage-4 market flow, and strike value
+        conviction_val = round(float(net_domain_edge + m_align_delta) + best_strike_val, 2)
+
         mgr_reason = _clean_text([
             dom_cmp["summary_ko"],
             ground["trace_ko"],
-            f"예상 스코어 {exp_score_str} 직격 승부처 {m_opt['raw_pick']}({m_opt['decimal_odds']:.2f}배) 정면 선택",
+            f"열린 전 선택지(일반·±핸디승무패) 대조 결과 예상 스코어 {exp_score_str} 최적 가치 타점 {m_opt['raw_pick']}({m_opt['decimal_odds']:.2f}배·{role_ko}) 정면 선택",
             m_mkt_note,
         ])
 
@@ -1609,8 +2176,9 @@ def _build_toto14_slate(
             continue
 
         prim_mark = _mark_from_score(hg, ag)
+        local_grid = _build_local_score_neighborhood(hg, ag, ch, ca, hev, aev)
         sec_mark: Optional[str] = None
-        for sh, sa in ground["scenario_scores"][1:]:
+        for sh, sa in local_grid[1:]:
             cand_m = _mark_from_score(sh, sa)
             if cand_m != prim_mark:
                 sec_mark = cand_m
@@ -1681,7 +2249,7 @@ def analyze_full_round(
     t_dossiers = toto_dossiers if isinstance(toto_dossiers, dict) else {}
 
     proto_results: List[Dict[str, Any]] = []
-    top3_pool: List[Tuple[Tuple[int, int, int], str]] = []
+    top3_pool: List[Tuple[Tuple[int, float, int], str]] = []
     mgr_pool: List[Dict[str, Any]] = []
 
     for pm in (proto_matches or []):
@@ -1707,8 +2275,8 @@ def analyze_full_round(
 
     mgr_pool.sort(
         key=lambda m: (
-            -int(m.get("conviction_score") or 0),
-            -float(m.get("decimal_odds") or 0),
+            -float(m.get("conviction_score") or 0.0),
+            -float(m.get("decimal_odds") or 0.0),
             int(m.get("kickoff_ts") or 0),
         )
     )
